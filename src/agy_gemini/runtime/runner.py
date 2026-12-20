@@ -181,6 +181,12 @@ def prune_idle_browser() -> bool:
             if active_runs():
                 return False
             with config.file_lock(config.CACHE_DIR / "browser-probe.lock", blocking=False):
+                try:
+                    from agy_gemini.browser import usage
+
+                    usage.refresh_usage_if_stale()
+                except Exception as e:
+                    config.debug(f"pre-prune usage refresh skipped: {e}")
                 chrome.prune_idle_tabs()
                 verify_flag = config.CACHE_DIR / "verify-visible.flag"
                 if verify_flag.exists() and config.headless_browser_enabled():

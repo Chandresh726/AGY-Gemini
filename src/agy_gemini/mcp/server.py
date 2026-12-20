@@ -369,6 +369,7 @@ async def usage_endpoint(request: Request) -> Response:
             usage.fetch_usage,
             force_refresh=refresh,
             ensure_running=ensure_browser,
+            allow_stale=not refresh,
         )
     except usage.UsageError as exc:
         return JSONResponse({"error": str(exc)}, status_code=503)

@@ -382,6 +382,7 @@ def fetch_usage(
     force_refresh: bool = False,
     timeout: float = 20.0,
     ensure_running: bool = False,
+    allow_stale: bool = False,
 ) -> UsageSnapshot:
     """Read Gemini usage limits from https://gemini.google.com/usage using a temporary CDP tab."""
     ttl = usage_cache_ttl()
@@ -406,6 +407,14 @@ def fetch_usage(
             if not chrome.cdp_up():
                 if ensure_running:
                     chrome.ensure_browser()
+                elif allow_stale and not force_refresh:
+                    stale = _read_cache(max_age=None)
+                    if stale is not None:
+                        return dataclasses.replace(stale, source="stale")
+                    raise UsageError(
+                        "Bridge browser is not running and no cached usage snapshot exists yet. "
+                        "Start it with `agy-gemini browser open` or send a prompt first."
+                    )
                 else:
                     raise UsageError(
                         "Bridge browser is not running. Start it with `agy-gemini browser open` or send a prompt first."
@@ -454,6 +463,26 @@ def fetch_usage(
                 br.close(close_target=True)
 
 
+def refresh_usage_if_stale(*, min_age: float | None = None, timeout: float = 12.0) -> bool:
+    """Best-effort cache refresh while the bridge browser is already running.
+
+    Only runs when usage tracking has been opted into (a cache file already exists
+    or AGY_GEMINI_USAGE_PROVIDER_ID is configured), never launches Chrome, and never raises.
+    """
+    if not (config.USAGE_CACHE.exists() or usage_provider_id()):
+        return False
+    if not chrome.cdp_up():
+        return False
+    ttl = usage_cache_ttl() if min_age is None else max(0.0, float(min_age))
+    if ttl > 0 and _read_cache(max_age=ttl) is not None:
+        return False
+    try:
+        fetch_usage(force_refresh=True, timeout=timeout, ensure_running=False)
+        return True
+    except Exception:
+        return False
+
+
 def _fmt_pct(pct: float | None) -> str:
     if pct is None:
         return "—"
@@ -496,7 +525,11 @@ def format_markdown(snap: UsageSnapshot) -> str:
         lines.append((snap.raw_text or "(empty)")[:800])
         lines.append("```")
 
-    freshness = "cached" if snap.source == "cache" else "live"
+    freshness = (
+        "cached — bridge browser idle"
+        if snap.source == "stale"
+        else ("cached" if snap.source == "cache" else "live")
+    )
     lines.append("")
     lines.append(f"_Fetched {snap.fetched_at} ({freshness}). Run `/usage refresh` to force a live check._")
     return "\n".join(lines)
