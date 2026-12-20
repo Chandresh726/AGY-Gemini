@@ -95,6 +95,7 @@ ACTIVE_DIR = CACHE_DIR / "active"
 CLI_LAST_DIR = CACHE_DIR / "cli-last"
 AGENT_LOG = CACHE_DIR / "agent.log"
 ACCOUNT_CACHE = CACHE_DIR / "accounts.json"
+USAGE_CACHE = CACHE_DIR / "usage.json"
 BROWSER_LOG = CACHE_DIR / "browser.log"
 BROWSER_PID = CACHE_DIR / "browser.pid"
 WARM_TAB_FILE = CACHE_DIR / "warm-tab.json"
@@ -651,6 +652,8 @@ def documented_keys() -> tuple[tuple[str, str], ...]:
         ("AGY_GEMINI_CHAT_FOOTER", "0"),
         ("AGY_GEMINI_CLIENT_FS", "0"),
         ("AGY_GEMINI_CLIENT_TERMINAL", "0"),
+        ("AGY_GEMINI_USAGE_CACHE_TTL", "90"),
+        ("AGY_GEMINI_USAGE_PROVIDER_ID", ""),
         ("AGY_GEMINI_CACHE", str(CACHE_DIR)),
     )
 

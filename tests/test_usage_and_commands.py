@@ -1,0 +1,245 @@
+"""Tests for browser.usage, runtime.commands, ACP /usage interception, HTTP /usage route, and CLI usage."""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import io
+import json
+import shutil
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import tests  # noqa: F401
+from agy_gemini.browser import usage
+from agy_gemini.cli import commands as cli_commands
+from agy_gemini.core import config
+from agy_gemini.runtime import acp, commands, runner
+
+SAMPLE_GEMINI_USAGE_TEXT = """\
+Usage limits
+PRO
+
+Your plan's limits determine how much you can use Gemini over time. Advanced models and features can take up more usage. Learn more
+
+Updated just now
+
+Current usage
+info
+32% used
+Resets at 9:38 pm
+Weekly limit
+Resets on 26 Dec at 2:38 pm
+15% used
+Get 5x more usage with AI Ultra
+₹6,500/month
+Upgrade
+Usage settings
+Extra usage
+Off
+arrow_forward_ios
+"""
+
+
+class TestUsageParsingAndFormatting(unittest.TestCase):
+    def setUp(self) -> None:
+        self.ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+        self.now = datetime.datetime(2026, 12, 20, 18, 10, 0, tzinfo=self.ist)
+
+    def test_parse_reset_time_variants(self) -> None:
+        # Same day later in evening: 9:38 pm IST -> 16:08Z
+        self.assertEqual(usage.parse_reset_time("Resets at 9:38 pm", now=self.now), "2026-12-20T16:08:00Z")
+        # Earlier time rolls to next day: 2:00 pm IST -> next day 08:30Z
+        self.assertEqual(usage.parse_reset_time("Resets at 2:00 pm", now=self.now), "2026-12-21T08:30:00Z")
+        # Day-first explicit date: 26 Dec at 2:38 pm IST -> 09:08Z
+        self.assertEqual(usage.parse_reset_time("Resets on 26 Dec at 2:38 pm", now=self.now), "2026-12-26T09:08:00Z")
+        # Month-first explicit date
+        self.assertEqual(usage.parse_reset_time("Resets on Dec 26, 2:38 pm", now=self.now), "2026-12-26T09:08:00Z")
+        # Year rollover from Dec to Jan
+        self.assertEqual(usage.parse_reset_time("Resets on 3 Jan at 10:00 am", now=self.now), "2027-01-03T04:30:00Z")
+        # Relative duration
+        self.assertEqual(usage.parse_reset_time("Resets in 2 hr 15 min", now=self.now), "2026-12-20T14:55:00Z")
+
+    def test_parse_real_gemini_usage_page(self) -> None:
+        snap = usage.parse_usage_text(
+            SAMPLE_GEMINI_USAGE_TEXT,
+            account="user@example.com",
+            now=self.now,
+            source="live",
+        )
+        self.assertEqual(snap.plan, "PRO")
+        self.assertEqual(snap.account, "user@example.com")
+        self.assertEqual(snap.extra_usage, "Off")
+        self.assertEqual(len(snap.windows), 2)
+
+        w_sess, w_week = snap.windows
+        self.assertEqual(w_sess.id, "session")
+        self.assertEqual(w_sess.kind, "session")
+        self.assertEqual(w_sess.used_percent, 32.0)
+        self.assertEqual(w_sess.resets_at, "2026-12-20T16:08:00Z")
+
+        self.assertEqual(w_week.id, "weekly")
+        self.assertEqual(w_week.kind, "weekly")
+        self.assertEqual(w_week.used_percent, 15.0)
+        self.assertEqual(w_week.resets_at, "2026-12-26T09:08:00Z")
+
+    def test_parse_remaining_and_future_generic_window(self) -> None:
+        text = "Daily limit\n70% remaining\nResets in 4 hours\n"
+        snap = usage.parse_usage_text(text, now=self.now)
+        self.assertEqual(len(snap.windows), 1)
+        self.assertEqual(snap.windows[0].kind, "other")
+        self.assertEqual(snap.windows[0].used_percent, 30.0)
+        self.assertEqual(snap.windows[0].resets_at, "2026-12-20T16:40:00Z")
+
+    def test_t3_quota_payload_schema(self) -> None:
+        snap = usage.parse_usage_text(SAMPLE_GEMINI_USAGE_TEXT, account="user@example.com", now=self.now)
+        payload = usage.to_t3_quota_payload(snap, provider_instance_id="agy-gemini")
+        self.assertEqual(payload["version"], 1)
+        self.assertEqual(len(payload["accounts"]), 1)
+        acct = payload["accounts"][0]
+        self.assertEqual(acct["id"], "user@example.com")
+        self.assertEqual(acct["label"], "Gemini Web (PRO)")
+        self.assertEqual(acct["providerInstanceId"], "agy-gemini")
+        self.assertEqual(len(acct["windows"]), 2)
+        self.assertEqual(acct["windows"][0]["kind"], "session")
+        self.assertEqual(acct["windows"][0]["usedPercent"], 32.0)
+        self.assertEqual(acct["windows"][0]["resetsAt"], "2026-12-20T16:08:00Z")
+
+        payload_unbound = usage.to_t3_quota_payload(snap, provider_instance_id="")
+        self.assertNotIn("providerInstanceId", payload_unbound["accounts"][0])
+
+    def test_markdown_and_text_formatters(self) -> None:
+        snap = usage.parse_usage_text(SAMPLE_GEMINI_USAGE_TEXT, account="user@example.com", now=self.now)
+        md = usage.format_markdown(snap)
+        self.assertIn("### Gemini Usage Limits", md)
+        self.assertIn("32%", md)
+        self.assertIn("68%", md)
+        self.assertIn("15%", md)
+        self.assertIn("/usage refresh", md)
+
+        txt = usage.format_text(snap)
+        self.assertIn("Gemini Usage Limits (PRO)", txt)
+        self.assertIn("Current usage", txt)
+        self.assertIn("Weekly limit", txt)
+
+
+class TestACPSlashCommands(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="agyg-cmd-"))
+        self.ws = self.tmp / "ws"
+        self.ws.mkdir()
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_registry_advertises_new_and_usage(self) -> None:
+        advertised = commands.available_commands_payload()
+        names = [c["name"] for c in advertised]
+        self.assertIn("new", names)
+        self.assertIn("usage", names)
+        usage_entry = next(c for c in advertised if c["name"] == "usage")
+        self.assertIn("input", usage_entry)
+
+    def test_match_local_command_distinguishes_forwarded_vs_local(self) -> None:
+        self.assertIsNone(commands.match_local_command("/new hello"))
+        self.assertIsNone(commands.match_local_command("hello /usage"))
+        self.assertIsNone(commands.match_local_command("/unknown"))
+
+        m1 = commands.match_local_command("/usage")
+        self.assertIsNotNone(m1)
+        assert m1 is not None
+        self.assertEqual(m1[0].name, "usage")
+        self.assertEqual(m1[1], "")
+
+        m2 = commands.match_local_command("  /USAGE refresh  ")
+        self.assertIsNotNone(m2)
+        assert m2 is not None
+        self.assertEqual(m2[0].name, "usage")
+        self.assertEqual(m2[1], "refresh")
+
+    def test_acp_session_prompt_intercepts_usage_without_ai_turn(self) -> None:
+        sent: list[dict] = []
+
+        async def fake_send(msg: dict) -> None:
+            sent.append(msg)
+
+        snap = usage.parse_usage_text(SAMPLE_GEMINI_USAGE_TEXT, account="user@example.com")
+        sid = "agyg-usage-test1"
+        sess = runner.Session(id=sid, cwd=str(self.ws), model="deep")
+        acp.sessions[sid] = sess
+        self.addCleanup(lambda: acp.sessions.pop(sid, None))
+
+        with mock.patch.object(acp, "send", side_effect=fake_send), \
+             mock.patch.object(usage, "fetch_usage", return_value=snap) as fetch_mock, \
+             mock.patch.object(runner, "run_turn") as run_turn_mock, \
+             mock.patch.object(acp, "_ensure_server_running") as srv_mock:
+            asyncio.run(acp.handle({
+                "id": 42,
+                "method": "session/prompt",
+                "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "/usage refresh"}]},
+            }))
+
+        fetch_mock.assert_called_once_with(force_refresh=True, ensure_running=True)
+        run_turn_mock.assert_not_called()
+        srv_mock.assert_not_called()
+
+        chunks = [m for m in sent if m.get("method") == "session/update" and m["params"]["update"]["sessionUpdate"] == "agent_message_chunk"]
+        self.assertEqual(len(chunks), 1)
+        self.assertIn("32%", chunks[0]["params"]["update"]["content"]["text"])
+        replies = [m for m in sent if m.get("id") == 42]
+        self.assertEqual(replies[0]["result"], {"stopReason": "end_turn"})
+
+
+class TestUsageHTTPAndCLI(unittest.TestCase):
+    def test_http_usage_route_localhost_and_remote_guard(self) -> None:
+        from agy_gemini.mcp import server
+
+        snap = usage.parse_usage_text(SAMPLE_GEMINI_USAGE_TEXT, account="user@example.com")
+
+        # Non-localhost must be rejected with 403
+        remote_req = SimpleNamespace(client=SimpleNamespace(host="100.64.0.5"), query_params={})
+        resp_403 = asyncio.run(server.usage_endpoint(remote_req))
+        self.assertEqual(resp_403.status_code, 403)
+
+        # Localhost returns T3 Code schema
+        local_req = SimpleNamespace(
+            client=SimpleNamespace(host="127.0.0.1"),
+            query_params={"providerInstanceId": "agy-gemini"},
+        )
+        with mock.patch.object(usage, "fetch_usage", return_value=snap) as fetch_mock:
+            resp_200 = asyncio.run(server.usage_endpoint(local_req))
+        self.assertEqual(resp_200.status_code, 200)
+        fetch_mock.assert_called_once_with(force_refresh=False, ensure_running=False)
+        body = json.loads(resp_200.body.decode("utf-8"))
+        self.assertEqual(body["version"], 1)
+        self.assertEqual(body["accounts"][0]["providerInstanceId"], "agy-gemini")
+
+        # UsageError returns 503
+        with mock.patch.object(usage, "fetch_usage", side_effect=usage.UsageError("browser stopped")):
+            resp_503 = asyncio.run(server.usage_endpoint(local_req))
+        self.assertEqual(resp_503.status_code, 503)
+
+    def test_cli_usage_url_and_t3_json(self) -> None:
+        buf = io.StringIO()
+        with mock.patch.object(config, "server_settings", return_value={"PORT": 8791}), \
+             redirect_stdout(buf):
+            rc = cli_commands.cmd_usage(["--url", "--provider-id", "my-agy"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue().strip(), "http://127.0.0.1:8791/usage?providerInstanceId=my-agy")
+
+        snap = usage.parse_usage_text(SAMPLE_GEMINI_USAGE_TEXT, account="user@example.com")
+        buf2 = io.StringIO()
+        with mock.patch.object(usage, "fetch_usage", return_value=snap), redirect_stdout(buf2):
+            rc2 = cli_commands.cmd_usage(["--t3", "--provider-id", "my-agy"])
+        self.assertEqual(rc2, 0)
+        parsed = json.loads(buf2.getvalue())
+        self.assertEqual(parsed["version"], 1)
+        self.assertEqual(parsed["accounts"][0]["providerInstanceId"], "my-agy")
+
+
+if __name__ == "__main__":
+    unittest.main()

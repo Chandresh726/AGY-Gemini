@@ -274,6 +274,13 @@ COMMANDS: dict[str, CommandSpec] = {
         "Also starts automatically when `agy-gemini` runs with no arguments and non-tty stdin.",
         _cmd_acp,
     ),
+    "usage": CommandSpec(
+        "Use", "show Gemini session & weekly usage limits (or T3 Code HTTP quota URL/JSON)",
+        "Usage: agy-gemini usage [-r|--refresh] [--json | --t3] [--provider-id ID] [--url] [--no-launch]\n\n"
+        "Reads https://gemini.google.com/usage over CDP without consuming an AI turn.\n"
+        "Use --url to get the localhost HTTP quota source endpoint for T3 Code (Settings -> Providers -> Usage providers).",
+        _lazy("cli.commands", "cmd_usage"),
+    ),
     "bridge": CommandSpec(
         "Use", "run the low-level browser bridge directly",
         "Usage: agy-gemini bridge [-C DIR] [--model MODEL] [--task] [--new] [--window MIN] [--timeout SEC]\n"

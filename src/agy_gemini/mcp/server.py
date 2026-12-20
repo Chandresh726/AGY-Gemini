@@ -352,6 +352,33 @@ async def health(request: Request) -> Response:
     return JSONResponse({"ok": True, "app": "agy-gemini"})
 
 
+@mcp.custom_route("/usage", methods=["GET"])
+async def usage_endpoint(request: Request) -> Response:
+    host = (request.client.host if request.client else "") or ""
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        return JSONResponse({"error": "localhost only"}, status_code=403)
+    from agy_gemini.browser import usage
+
+    params = request.query_params
+    refresh = str(params.get("refresh") or "").strip().lower() in ("1", "true", "yes")
+    ensure_browser = str(params.get("launch") or "").strip().lower() in ("1", "true", "yes")
+    provider_id = params.get("providerInstanceId")
+    fmt = str(params.get("format") or "t3").strip().lower()
+    try:
+        snap = await asyncio.to_thread(
+            usage.fetch_usage,
+            force_refresh=refresh,
+            ensure_running=ensure_browser,
+        )
+    except usage.UsageError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=503)
+    except Exception as exc:
+        return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
+    if fmt == "raw":
+        return JSONResponse(snap.to_dict())
+    return JSONResponse(usage.to_t3_quota_payload(snap, provider_instance_id=provider_id))
+
+
 # ---------------------------------------------------------------- path confinement
 def _matching_root(full: str) -> tuple[str, str] | None:
     for prefix, root in sorted(_sandbox_roots(), key=lambda pair: len(pair[1]), reverse=True):

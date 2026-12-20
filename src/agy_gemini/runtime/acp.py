@@ -17,7 +17,7 @@ from agy_gemini import VERSION
 from agy_gemini.core import config
 from agy_gemini.core.winplat import utf8_stdio
 from agy_gemini.mcp import client_proxy
-from agy_gemini.runtime import chats, runner
+from agy_gemini.runtime import chats, commands, runner
 from agy_gemini.runtime.runner import Session, Sink, valid_sid
 
 KIND = {
@@ -75,7 +75,7 @@ async def text_update(sid: str, kind: str, text: str) -> None:
 
 async def _emit_available_commands(sid: str) -> None:
     await notify(sid, {"sessionUpdate": "available_commands_update",
-                       "availableCommands": [{"name": "new", "description": "Start a fresh Gemini conversation thread (rolls over context)"}]})
+                       "availableCommands": commands.available_commands_payload()})
 
 
 async def call_client(method: str, params: dict | None = None, timeout: float = 60.0):
@@ -443,6 +443,12 @@ async def handle(msg: dict) -> None:
                 return await reply(error={"code": -32000, "message": "a task is already running in this session"})
             text = prompt_text(p.get("prompt"))
             if not text.strip():
+                return await reply({"stopReason": "end_turn"})
+            if (local_cmd := commands.match_local_command(text)) is not None:
+                cmd, cmd_args = local_cmd
+                assert cmd.handler is not None
+                output = await cmd.handler(s, cmd_args)
+                await text_update(sid, "agent_message_chunk", output)
                 return await reply({"stopReason": "end_turn"})
             with config.file_lock(config.SESS_DIR / f"{sid}.lock", blocking=False):
                 prev_mcp, prev_kind = s.mcp_servers, s.client_kind

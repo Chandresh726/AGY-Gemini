@@ -998,6 +998,49 @@ def cmd_chats(argv: list[str]) -> int:
     return 2
 
 
+def cmd_usage(argv: list[str]) -> int:
+    from agy_gemini.browser import usage
+
+    p = argparse.ArgumentParser(prog="agy-gemini usage", description="Read Gemini session and weekly usage limits.")
+    p.add_argument("-r", "--refresh", action="store_true", help="bypass cache and fetch live from Gemini")
+    p.add_argument("--json", action="store_true", help="print normalized usage JSON")
+    p.add_argument("--t3", action="store_true", help="print T3 Code HTTP quota source JSON (version 1)")
+    p.add_argument("--provider-id", default=None, help="override providerInstanceId in --t3 / --url output")
+    p.add_argument("--url", action="store_true", help="print the localhost HTTP quota source URL for T3 Code")
+    p.add_argument("--no-launch", action="store_true", help="do not auto-launch the bridge browser if stopped")
+    try:
+        args = p.parse_args(argv)
+    except SystemExit as e:
+        return int(e.code) if isinstance(e.code, int) else 2
+
+    if args.url:
+        port = config.server_settings()["PORT"]
+        pid = (args.provider_id if args.provider_id is not None else usage.usage_provider_id()).strip()
+        url = f"http://127.0.0.1:{port}/usage"
+        if pid:
+            import urllib.parse
+            url += "?" + urllib.parse.urlencode({"providerInstanceId": pid})
+        print(url)
+        return 0
+
+    try:
+        snap = usage.fetch_usage(force_refresh=args.refresh, ensure_running=not args.no_launch)
+    except usage.UsageError as exc:
+        print(f"agy-gemini usage: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"agy-gemini usage: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+    if args.t3:
+        print(json.dumps(usage.to_t3_quota_payload(snap, provider_instance_id=args.provider_id), indent=2))
+    elif args.json:
+        print(json.dumps(snap.to_dict(), indent=2))
+    else:
+        print(usage.format_text(snap))
+    return 0
+
+
 def cmd_version(argv: list[str]) -> int:
     if not argv:
         print(f"AGY-Gemini {VERSION}")
