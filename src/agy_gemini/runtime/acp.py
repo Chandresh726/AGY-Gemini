@@ -196,8 +196,16 @@ def prompt_text(blocks: list) -> str:
     return "\n\n".join(p for p in parts if p).strip()
 
 
+def _unwrap_tool(rec: dict) -> tuple[str, dict, bool]:
+    tool, a = str(rec.get("tool") or "?"), rec.get("args") or {}
+    if tool == "tool_call" and isinstance(a, dict) and isinstance(a.get("name"), str) and a["name"].strip():
+        inner = a.get("arguments")
+        return a["name"].strip(), (inner if isinstance(inner, dict) else {}), True
+    return tool, (a if isinstance(a, dict) else {}), False
+
+
 def tool_title(rec: dict) -> tuple[str, list]:
-    tool, a = rec.get("tool", "?"), rec.get("args") or {}
+    tool, a, unwrapped = _unwrap_tool(rec)
     if tool == "run_command":
         return f"$ {a.get('command', '')[:200]}", []
     if tool in ("search", "glob"):
@@ -208,6 +216,8 @@ def tool_title(rec: dict) -> tuple[str, list]:
         return f"ask_user: {str(a.get('message') or '')[:120]}", []
     path = a.get("path") or a.get("cwd")
     locs = [{"path": path}] if path and (str(path).startswith("/") or re.match(r"^[A-Za-z]:[\\/]", str(path))) else []
+    if unwrapped:
+        return tool, locs
     return f"{tool} {path or ''}".strip(), locs
 
 
@@ -223,6 +233,7 @@ def tool_content(rec: dict) -> list:
 class ACPSink(Sink):
     def __init__(self, sid: str) -> None:
         self.sid, self.error_message, self._last_plan_step = sid, None, ""
+        self._plan_only_ids: set = set()
 
     async def progress(self, line: str) -> None:
         is_prog, body = runner.strip_progress(line)
@@ -251,21 +262,28 @@ class ACPSink(Sink):
                 if note and note != self._last_plan_step:
                     self._last_plan_step = note
                     await text_update(self.sid, "agent_thought_chunk", f"[plan] {note}\n")
+                self._plan_only_ids.add(rec.get("id"))
+                return
+        tool_name, raw_input, _ = _unwrap_tool(rec)
         title, locs = tool_title(rec)
         await notify(self.sid, {
             "sessionUpdate": "tool_call", "toolCallId": f"agyg-{rec.get('id')}", "title": title,
-            "kind": KIND.get(rec.get("tool"), "other"), "status": "in_progress",
-            "locations": locs, "content": tool_content(rec), "rawInput": rec.get("args"),
+            "kind": KIND.get(tool_name, "other"), "status": "in_progress",
+            "locations": locs, "content": tool_content(rec), "rawInput": raw_input,
         })
 
     async def tool_end(self, rec: dict) -> None:
+        if rec.get("id") in self._plan_only_ids:
+            self._plan_only_ids.discard(rec.get("id"))
+            return
         preview = rec.get("preview") or ""
+        raw_output = rec.get("raw_output")
         content = [{"type": "content", "content": {"type": "text", "text": preview}}] if preview else []
         await notify(self.sid, {
             "sessionUpdate": "tool_call_update", "toolCallId": f"agyg-{rec.get('id')}",
             "status": "completed" if rec.get("ok") else "failed",
             **({"content": content} if rec.get("tool") not in ("edit_file", "write_file") else {}),
-            "rawOutput": {"preview": preview},
+            "rawOutput": raw_output if raw_output is not None else {"preview": preview},
         })
 
     async def answer(self, text: str, chat: str | None) -> None:

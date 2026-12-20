@@ -480,6 +480,85 @@ class TestClientIntegration(unittest.TestCase):
         self.assertTrue(any(r.get("tool") == "delegate_task" and r.get("sid") == "agyg-sub2" for r in lines))
         self.assertTrue((self.tmp / "activity-ts" / "agyg-sub2.ts").exists())
 
+    def test_proxied_structured_output_images_tool_call_unwrap_and_plan_dedup(self) -> None:
+        from agy_gemini.mcp import server
+
+        # 1. _build_client_tool_result preserves ImageContent natively and extracts structured raw_output
+        png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode("ascii")
+        preview_res = {
+            "content": [
+                {"type": "text", "text": json.dumps({"width": 728, "contentHeight": 420})},
+                {"type": "image", "data": png_b64, "mimeType": "image/png"},
+            ],
+            "isError": False,
+        }
+        contents, preview_text, raw_out = server._build_client_tool_result(preview_res)
+        self.assertEqual(len(contents), 2)
+        self.assertEqual(contents[0].type, "text")
+        self.assertEqual(contents[1].type, "image")
+        self.assertEqual(contents[1].data, png_b64)
+        self.assertEqual(contents[1].mime_type, "image/png")
+        self.assertNotIn(png_b64, preview_text)
+        self.assertIn("[image: image/png]", preview_text)
+        self.assertEqual(raw_out, {"width": 728, "contentHeight": 420})
+
+        # Oversized dict keeps UI metadata keys (htmlRender / toolIcon) in raw_output
+        big_render = {
+            "htmlRender": {"attachmentId": "att-1", "title": "Chart", "height": 500},
+            "message": "Shown above",
+            "blob": "x" * 20_000,
+        }
+        _, _, slim_out = server._build_client_tool_result({
+            "content": [{"type": "text", "text": json.dumps(big_render)}],
+            "isError": False,
+        })
+        self.assertEqual(slim_out, {"htmlRender": {"attachmentId": "att-1", "title": "Chart", "height": 500}, "message": "Shown above"})
+
+        # 2. ACPSink unwraps tool_call(name=...) and forwards raw_output verbatim in rawOutput
+        sent: list[dict] = []
+
+        async def fake_send(msg: dict) -> None:
+            sent.append(msg)
+
+        async def run_sink() -> None:
+            sink = acp.ACPSink("agyg-ui1")
+            await sink.tool_start({
+                "id": "r1",
+                "tool": "tool_call",
+                "args": {
+                    "name": "html_render",
+                    "arguments": {"path": "C:/tmp/viz.html", "title": "Chart", "height": 500},
+                },
+            })
+            await sink.tool_end({
+                "id": "r1",
+                "tool": "tool_call",
+                "ok": True,
+                "preview": json.dumps({"htmlRender": {"attachmentId": "att-1", "title": "Chart", "height": 500}}),
+                "raw_output": {"htmlRender": {"attachmentId": "att-1", "title": "Chart", "height": 500}},
+            })
+            # 3. update_plan emits native plan update without duplicate tool_call / tool_call_update rows
+            await sink.tool_start({
+                "id": "p1",
+                "tool": "update_plan",
+                "args": {"entries": [{"content": "Step A", "status": "in_progress", "priority": "high"}]},
+            })
+            await sink.tool_end({"id": "p1", "tool": "update_plan", "ok": True, "preview": "Published plan (1 step)."})
+
+        with mock.patch.object(acp, "send", side_effect=fake_send):
+            asyncio.run(run_sink())
+
+        updates = [m["params"]["update"] for m in sent if m.get("method") == "session/update"]
+        tc = [u for u in updates if u.get("sessionUpdate") == "tool_call"]
+        tcu = [u for u in updates if u.get("sessionUpdate") == "tool_call_update"]
+        self.assertEqual(len(tc), 1)
+        self.assertEqual(tc[0]["title"], "html_render")
+        self.assertEqual(tc[0]["rawInput"], {"path": "C:/tmp/viz.html", "title": "Chart", "height": 500})
+        self.assertEqual(tc[0]["locations"], [{"path": "C:/tmp/viz.html"}])
+        self.assertEqual(len(tcu), 1)
+        self.assertEqual(tcu[0]["rawOutput"], {"htmlRender": {"attachmentId": "att-1", "title": "Chart", "height": 500}})
+        self.assertTrue(any(u.get("sessionUpdate") == "plan" and u["entries"][0]["content"] == "Step A" for u in updates))
+
 
 if __name__ == "__main__":
     unittest.main()

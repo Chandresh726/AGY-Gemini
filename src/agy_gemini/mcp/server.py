@@ -35,7 +35,7 @@ from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, Re
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import CallToolResult, TextContent, Tool as MCPTool, ToolAnnotations
+from mcp.types import AudioContent, CallToolResult, ImageContent, TextContent, Tool as MCPTool, ToolAnnotations
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
@@ -158,15 +158,75 @@ def _instructions() -> str:
     return f"Sandboxed Windows workspace at {roots_note} ({'network on' if ALLOW_NETWORK else 'no network'}). " + bridge_help
 
 
+_RAW_OUTPUT_MAX = 16_000
+_UI_METADATA_KEYS = ("htmlRender", "toolIcon", "message", "value")
+
+
+def _extract_raw_output(res: dict, text_parts: list[str]):
+    candidate = res.get("structuredContent")
+    if candidate is None:
+        for chunk in reversed(text_parts):
+            s = chunk.strip()
+            if not s or s[0] not in "{[":
+                continue
+            try:
+                parsed = json.loads(s)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(parsed, (dict, list)):
+                candidate = parsed
+                break
+    if not isinstance(candidate, (dict, list)):
+        return None
+    try:
+        encoded = json.dumps(candidate, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return None
+    if len(encoded) <= _RAW_OUTPUT_MAX:
+        return candidate
+    if isinstance(candidate, dict):
+        slim = {k: candidate[k] for k in _UI_METADATA_KEYS if k in candidate}
+        if slim and len(json.dumps(slim, ensure_ascii=False)) <= _RAW_OUTPUT_MAX:
+            return slim
+    return None
+
+
+def _build_client_tool_result(res: dict) -> tuple[list, str, object]:
+    contents: list = []
+    text_parts: list[str] = []
+    preview_parts: list[str] = []
+    for item in (res.get("content") if isinstance(res.get("content"), list) else ()):
+        if not isinstance(item, dict):
+            continue
+        itype = item.get("type")
+        if itype == "text" and isinstance(item.get("text"), str):
+            text_parts.append(item["text"])
+            preview_parts.append(item["text"])
+            contents.append(TextContent(type="text", text=_truncate(item["text"])))
+        elif itype == "image" and isinstance(item.get("data"), str) and isinstance(item.get("mimeType"), str):
+            contents.append(ImageContent(type="image", data=item["data"], mimeType=item["mimeType"]))
+            preview_parts.append(f"[image: {item['mimeType']}]")
+        elif itype == "audio" and isinstance(item.get("data"), str) and isinstance(item.get("mimeType"), str):
+            contents.append(AudioContent(type="audio", data=item["data"], mimeType=item["mimeType"]))
+            preview_parts.append(f"[audio: {item['mimeType']}]")
+        else:
+            dumped = json.dumps(item, ensure_ascii=False)
+            preview_parts.append(dumped)
+            contents.append(TextContent(type="text", text=_truncate(dumped)))
+    if res.get("structuredContent") is not None and not contents:
+        dumped = json.dumps(res["structuredContent"], ensure_ascii=False, indent=2)
+        preview_parts.append(dumped)
+        contents.append(TextContent(type="text", text=_truncate(dumped)))
+    if not contents:
+        dumped = json.dumps(res, ensure_ascii=False, indent=2)
+        preview_parts.append(dumped)
+        contents.append(TextContent(type="text", text=_truncate(dumped)))
+    preview = _truncate("\n".join(preview_parts))
+    return contents, preview, _extract_raw_output(res, text_parts)
+
+
 def _format_client_tool_result(res: dict) -> str:
-    parts = [
-        item["text"] if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)
-        else json.dumps(item, ensure_ascii=False)
-        for item in (res.get("content") if isinstance(res.get("content"), list) else ())
-    ]
-    if res.get("structuredContent") is not None and not parts:
-        parts.append(json.dumps(res["structuredContent"], ensure_ascii=False, indent=2))
-    return _truncate("\n".join(parts) if parts else json.dumps(res, ensure_ascii=False, indent=2))
+    return _build_client_tool_result(res)[1]
 
 
 def _inject_session_id_schema(schema: dict | None, key: str = "session_id") -> dict:
@@ -252,9 +312,11 @@ class ProxyMCPServer(MCPServer):
                 br = _require_bridge(hint, sid=sid, sid_key=sid_key, tool_label=name,
                                      missing_detail=f"providing {orig_name!r} (server {srv_name!r})", require_mcp=True)
                 res = await asyncio.to_thread(client_proxy.call_tool, br, orig_name, args, server=srv_name)
-                text, is_err = _format_client_tool_result(res), bool(res.get("isError"))
-                activity(id=call_id, tool=name, phase="end", ok=not is_err, preview=text[:2000])
-                return CallToolResult(content=[TextContent(type="text", text=text)], is_error=is_err)
+                contents, preview_text, raw_output = _build_client_tool_result(res)
+                is_err = bool(res.get("isError"))
+                extra = {"raw_output": raw_output} if raw_output is not None else {}
+                activity(id=call_id, tool=name, phase="end", ok=not is_err, preview=preview_text[:2000], **extra)
+                return CallToolResult(content=contents, is_error=is_err)
             except BaseException as exc:
                 _tool_fail(call_id, name, exc)
         finally:
