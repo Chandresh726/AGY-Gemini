@@ -1,0 +1,1162 @@
+"""agy-gemini bridge: send a project question/task to the Gemini web app over CDP and collect the answer."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from agy_gemini.browser import chrome
+from agy_gemini.browser.chrome import (
+    Browser, EDITOR_READY_JS as _EDITOR_READY_JS, WARM_SESSION,
+    claim_warm_tab, ensure_browser, gemini_chat_url, prewarm_tab, release_warm_tab,
+)
+from agy_gemini.browser.gemini_ui import (
+    _GOOGLE_VERIFICATION_URL,
+    _MAX_PASTE_BYTES,
+    _PICKER_BTN_RE,
+    _PROMPT_BOX_RE,
+    _READ_PICKER_MODES_JS,
+    _TASK_BTN_RE,
+    _detect_upgrade_modal,
+    _dismiss_upgrade_modal,
+    _mode_matches,
+    _read_picker_mode,
+    _visible_dialog,
+    extract_limit_message,
+    parse_picker_modes,
+    read_picker_modes,
+)
+from agy_gemini.core import config
+from agy_gemini.core.winplat import utf8_stdio
+from agy_gemini.runtime import chats, inbox, runner
+
+MODELS = config.MODEL_PICKER_LABELS
+
+
+class BridgeError(RuntimeError):
+    exit_code = 1
+
+
+class PlanError(BridgeError):
+    exit_code = 5
+
+
+class ConnectorError(BridgeError):
+    exit_code = 6
+
+
+class UsageLimitError(BridgeError):
+    exit_code = 7
+
+
+class ServerError(BridgeError):
+    exit_code = 8
+
+
+class SignedOutError(BridgeError):
+    exit_code = 1
+
+
+class GoogleVerificationError(BridgeError):
+    exit_code = runner.GOOGLE_VERIFICATION_EXIT
+
+
+class OutsideSandboxError(BridgeError):
+    exit_code = 2
+
+
+# ---------------------------------------------------------------- settings & helpers
+def account_default() -> str:
+    return (os.environ.get("AGY_GEMINI_ACCOUNT") or "").strip()
+
+
+def connector_name() -> str:
+    return (os.environ.get("AGY_GEMINI_CONNECTOR") or config.DEFAULT_CONNECTOR).strip() or config.DEFAULT_CONNECTOR
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(name, "") or default))
+    except ValueError:
+        return default
+
+
+PAGE_LOAD_WAIT = _env_int("AGY_GEMINI_PAGE_WAIT", 60)
+TASK_TOGGLE_WAIT = _env_int("AGY_GEMINI_TASK_WAIT", 30)
+TASK_TOGGLE_KNOWN_ABSENT_WAIT = 3
+_norm_url = chrome.normalize_url
+
+
+def no_tools_re(name: str | None = None) -> re.Pattern:
+    words = (name or connector_name()).split()
+    conn = "|".join(dict.fromkeys([*(["[\\s_-]+".join(re.escape(w) for w in words)] if words else []), "mcp"]))
+    return re.compile(
+        r"tool calls? remaining|no (\S+ ){0,3}tool( call)?s? (are |is )?(available|accessible)"
+        r"|(tool execution|tools?\b[^.]{0,80}?) (isn't|is not|aren't|are not) available"
+        rf"|(can't|cannot|can not|unable to) (access|reach|use) (the )?(vm|({conn})(.?mcp)?|workspace|project|tools)"
+        rf"|don't have access to (a |the )?(vm|{conn}|tools)",
+        re.I,
+    )
+
+
+def log(msg: str) -> None:
+    print(f"[agy-gemini {time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+
+
+def _git_exclude_path(project: Path) -> Path | None:
+    git_entry = project / ".git"
+    if config.is_junction_or_symlink(git_entry):
+        return None
+    if git_entry.is_file():
+        try:
+            line = git_entry.read_text(encoding="utf-8", errors="replace").strip()
+            if not line.lower().startswith("gitdir:"):
+                return None
+            gitdir = Path(line.split(":", 1)[1].strip())
+            if not gitdir.is_absolute():
+                gitdir = (project / gitdir).resolve()
+            excl = gitdir / "info" / "exclude"
+            return excl if excl.parent.is_dir() else None
+        except OSError:
+            return None
+    if git_entry.is_dir():
+        info = git_entry / "info"
+        return (info / "exclude") if (not config.is_junction_or_symlink(info) and info.is_dir()) else None
+    return None
+
+
+def _ensure_git_exclude(project: Path) -> None:
+    try:
+        excl = _git_exclude_path(project)
+        if excl is None:
+            return
+        existing = excl.read_text(encoding="utf-8", errors="replace") if excl.exists() else ""
+        if f"/{config.STATE_FOLDER}/questions/" not in existing:
+            with open(excl, "a", encoding="utf-8", newline="\n") as f:
+                f.write(f"\n# agy-gemini bridge\n/{config.STATE_FOLDER}/questions/\n/{config.STATE_FOLDER}/answers/\n"
+                        f"/{config.STATE_FOLDER}/bridge.json*\n/{config.STATE_FOLDER}/.lock\n")
+    except (OSError, RuntimeError):
+        pass
+
+
+def _turn_session(st: dict, qid: str) -> dict:
+    smap = st.get("sessions")
+    if isinstance(smap, dict) and isinstance(smap.get(qid), dict):
+        return smap[qid]
+    return st["session"] if isinstance(st.get("session"), dict) else {}
+
+
+def _save_turn_session(st: dict, qid: str, sess: dict, *, update_shared: bool = True) -> None:
+    smap = st.get("sessions")
+    if not isinstance(smap, dict):
+        smap = st["sessions"] = {}
+    smap[qid] = sess
+    if update_shared:
+        st["session"] = sess
+    inbox.prune_state(st)
+
+
+def _emit_progress_delta(previous: str, current: str, *, flush: bool = False) -> tuple[str, str]:
+    cur = (current or "").strip()
+    if not cur:
+        return previous, ""
+    delta = cur[len(previous):] if (previous and cur.startswith(previous)) else (
+        cur.split(previous, 1)[1] if (previous and previous in cur) else cur)
+    delta = delta.lstrip()
+    if not delta:
+        return cur, ""
+    if flush or len(delta) >= 120 or "\n\n" in delta or (delta.endswith((".", "!", "?", "\n")) and len(delta) >= 40):
+        return cur, delta.strip()
+    return previous, ""
+
+
+def _log_progress(text: str) -> None:
+    if text:
+        print(f"[progress] {text.replace(chr(13) + chr(10), chr(10)).replace(chr(10), chr(92) + 'n')}", file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------- sandbox mapping & prompt
+def _project_arg(project: Path) -> str:
+    shown = config.to_model_path(str(project))
+    if shown is None:
+        raise OutsideSandboxError(
+            f"{project} is outside the folder the MCP server shares with the model ({config.sandbox_root()}), "
+            "so the model can't see it. Use a folder inside it, or switch the server to full access.")
+    return shown.replace("\\", "/")
+
+
+def prompt_text(project: Path, qid: str, question: str, window: float, session_id: str = "") -> str:
+    meta = [qid, *([f"sid: {session_id}"] if session_id else []), f"project: {_project_arg(project)}",
+            *([f"window={window:g}m"] if window > 0 else []), "submit_answer"]
+    return f"[{' | '.join(meta)}]\n\n{question}"
+
+
+# ---------------------------------------------------------------- server health
+_PUBLIC_HEALTH_CACHE = config.CACHE_DIR / "public-health.json"
+_PUBLIC_HEALTH_TTL_S = 60.0
+
+
+def check_mcp_server() -> None:
+    if os.environ.get("AGY_GEMINI_SKIP_SERVER_CHECK") == "1":
+        return
+    settings = config.server_settings()
+    port, public_url = settings["PORT"], settings["PUBLIC_URL"]
+    if os.environ.get("AGY_GEMINI_SKIP_LOCAL_HEALTH") != "1":
+        local_url = f"http://127.0.0.1:{port}/health"
+        if not config.http_health_ok(local_url, timeout=3.0, use_proxy=False, expect_app="agy-gemini"):
+            raise ServerError(f'No AGY-Gemini MCP server is answering at {local_url}. Start it with "agy-gemini server start".')
+    if not public_url or public_url.rstrip("/") == f"http://127.0.0.1:{port}":
+        return
+    cached = config.read_json(_PUBLIC_HEALTH_CACHE, {})
+    if isinstance(cached, dict) and cached.get("url") == public_url and (time.time() - float(cached.get("ts") or 0)) < _PUBLIC_HEALTH_TTL_S:
+        return
+    if not config.http_health_ok(f"{public_url}/health", timeout=4.0,
+                                 use_proxy=(os.environ.get("AGY_GEMINI_STRIP_PROXY") != "1"), expect_app="agy-gemini"):
+        raise ServerError(f'The server is running but {public_url} doesn\'t reach AGY-Gemini; check the tunnel ("agy-gemini tunnel status").')
+    try:
+        config.write_json(_PUBLIC_HEALTH_CACHE, {"url": public_url, "ts": time.time()}, fsync=False)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- Gemini page automation
+def _dismiss_apps_promo(br: Browser) -> dict | None:
+    dialog = _visible_dialog(br)
+    if not dialog or "get quick info from your email, calendar and photos" not in dialog.get("text", "").lower():
+        return dialog
+    br.run("click", br.ref(r'button "Not now"'))
+    log("dismissed the Google Apps promotion")
+    return None
+
+
+def _select_mode(br: Browser, want: str, alias: str | None = None, account: str = "") -> tuple[bool, str, bool]:
+    picker_ref, snap = None, ""
+    for attempt in range(10):
+        snap = br.run("snapshot", "-i")
+        if (m_btn := re.search(_PICKER_BTN_RE + r'[^\n]*?\bref=(e\d+)', snap)):
+            picker_ref = "@" + m_btn.group(1)
+            break
+        if attempt < 9:
+            time.sleep(1.0)
+    if not picker_ref:
+        raise RuntimeError(f"couldn't find {_PICKER_BTN_RE!r} on the page")
+    current = _read_picker_mode(snap)
+    if _mode_matches(current, want, alias):
+        return True, current, False
+
+    br.run("click", picker_ref)
+    try:
+        br.wait_fn("!!document.querySelector('[role=\"menuitemradio\"]')", 2500)
+    except Exception:
+        time.sleep(0.2)
+    try:
+        raw_modes = br.eval(_READ_PICKER_MODES_JS)
+        if (parsed_modes := parse_picker_modes(raw_modes if isinstance(raw_modes, list) else [])):
+            _update_account_info(account, modes_catalog=parsed_modes, modes_checked=int(time.time()))
+    except Exception:
+        pass
+
+    want_alt = want.replace(" and ", " & ") if " and " in want else want.replace(" & ", " and ")
+    item = re.search(rf'menuitemradio "(?:Selected )?(?:{re.escape(want)}|{re.escape(want_alt)})\b([^"]*)"[^\n]*?\bref=(e\d+)',
+                     br.run("snapshot", "-i"), re.I)
+    if item and item.group(1).split() and item.group(1).split()[-1].lower() != want.lower():
+        alias = item.group(1).split()[-1]
+    try:
+        br.run("click", "@" + item.group(2)) if item else br.run("find", "text", want, "click")
+    except RuntimeError:
+        br.run("press", "Escape", check=False)
+        return False, current, False
+    try:
+        br.wait_fn("!document.querySelector('[role=\"menuitemradio\"]') || !!document.querySelector('[role=\"dialog\"],[role=\"alertdialog\"]')", 2500)
+    except Exception:
+        time.sleep(0.2)
+
+    for i in range(8):
+        snap = br.run("snapshot", "-i")
+        picked = _read_picker_mode(snap)
+        if not re.search(r"\bmenuitemradio\b", snap) and picked and _mode_matches(picked, want, alias):
+            return True, picked, False
+        is_upgrade, not_now_ref = _detect_upgrade_modal(snap, _visible_dialog(br))
+        if is_upgrade:
+            _dismiss_upgrade_modal(br, not_now_ref)
+            return False, _read_picker_mode(br.run("snapshot", "-i", check=False)) or current, True
+        if i < 7:
+            time.sleep(0.25)
+    picked = _read_picker_mode(snap)
+    return _mode_matches(picked, want, alias), picked or current, False
+
+
+def check_account(br: Browser, account: str) -> str:
+    js = '[...document.querySelectorAll("a[aria-label^=\\"Google Account\\"]")].map(a=>a.getAttribute("aria-label")).join(" ")'
+    shown = ""
+    for i in range(10):
+        if (shown := br.eval(js) or ""):
+            break
+        if i >= 2 and br.eval(chrome.SIGNED_OUT_JS):
+            raise SignedOutError("No Google account is signed in to the bridge browser. Run `agy-gemini browser open`, sign in at gemini.google.com, then try again.")
+        time.sleep(1)
+    m = re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", shown)
+    shown_email = m.group(0) if m else shown.strip()
+    if not account:
+        log("account: detected in browser (set AGY_GEMINI_ACCOUNT to pin one)")
+        return shown_email
+    if account.lower() not in shown.lower():
+        if shown_email:
+            raise RuntimeError(
+                f"The bridge browser is signed in as {shown_email}, but AGY-Gemini is set to use {account} (AGY_GEMINI_ACCOUNT). "
+                f"To use {shown_email}, run: agy-gemini account use {shown_email}  To keep {account}, run `agy-gemini browser open` and sign it in again.")
+        raise RuntimeError(f"Couldn't see which Google account Gemini opened (expected {account}). Run `agy-gemini browser open` and check that it's signed in.")
+    return shown_email or account
+
+
+def detect_signed_in_account() -> str | None:
+    gem_tab = next((p for p in chrome.cdp_pages() if "gemini.google.com" in str(p.get("url") or "")), None)
+    if not gem_tab or not gem_tab.get("id"):
+        return None
+    br = Browser(session="agyg-account-check")
+    br.attach_target(str(gem_tab["id"]))
+    js = ('location.hostname === "accounts.google.com" ? "__SIGNIN__" : '
+          '[...document.querySelectorAll("a[aria-label^=\\"Google Account\\"]")].map(a=>a.getAttribute("aria-label")).join(" ")')
+    try:
+        for attempt in range(3):
+            try:
+                shown = br.eval(js) or ""
+            except Exception:
+                return None
+            if shown == "__SIGNIN__":
+                return None
+            if shown and (m := re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", str(shown))):
+                return m.group(0)
+            if attempt < 2:
+                time.sleep(0.5)
+        return None
+    finally:
+        br.close(close_target=False)
+
+
+def _find_connector_item(br: Browser, connector: str, tries: int = 12, delay: float = 0.25) -> tuple[str | None, list[str]]:
+    pat = re.compile(rf'(?:menuitem|option) "{re.escape(connector)}"[^\n]*?\bref=(e\d+)', re.I)
+    if tries > 1 and hasattr(br, "wait_fn"):
+        try:
+            br.wait_fn("!!document.querySelector('[role=\"menuitem\"],[role=\"option\"]')", 2500)
+        except Exception:
+            pass
+    items: list[str] = []
+    for i in range(tries):
+        snap = br.run("snapshot", "-i")
+        if (m := pat.search(snap)):
+            return "@" + m.group(1), items
+        items = list(dict.fromkeys(re.findall(r'(?:menuitem|option) "([^"]+)"', snap)))
+        if i + 1 < tries:
+            time.sleep(delay)
+    return None, items
+
+
+def _type_connector(br: Browser, box: str, connector: str, *, tries: int = 12, delay: float = 0.25) -> tuple[str | None, list[str]]:
+    typed = "@" + (connector.split()[0] if connector.split() else connector)
+    for attempt in range(2):
+        br.run("click", box)
+        br.run("press", "Control+a")
+        br.run("press", "Backspace")
+        br.run("type", box, typed)
+        conn_ref, seen = _find_connector_item(br, connector, tries=tries, delay=delay)
+        if conn_ref or seen or attempt == 1:
+            return conn_ref, seen
+        time.sleep(0.8)
+    return None, []
+
+
+def _is_google_verification_url(url: str) -> bool:
+    return bool(re.match(_GOOGLE_VERIFICATION_URL, url or ""))
+
+
+def _check_google_verification(url: str) -> None:
+    if _is_google_verification_url(url):
+        raise GoogleVerificationError(runner.GOOGLE_VERIFICATION_HINT)
+
+
+def _recover_google_verification(br: Browser, target_url: str) -> bool:
+    if not config.auto_open_verify_enabled():
+        return False
+    wait_s = config.verify_wait_seconds()
+    try:
+        with config.file_lock(config.CACHE_DIR / "verification.lock", timeout=wait_s + 30):
+            live_url = br.run("get", "url", check=False)
+            if live_url and not _is_google_verification_url(live_url) and br.eval(_EDITOR_READY_JS):
+                return True
+            if chrome.running_headless() is False and (not live_url or _is_google_verification_url(live_url)):
+                try:
+                    br.run("tab", "new", target_url)
+                    cur = br.run("get", "url", check=False)
+                    if cur and not _is_google_verification_url(cur) and br.eval(_EDITOR_READY_JS):
+                        return True
+                except (RuntimeError, subprocess.SubprocessError):
+                    pass
+            _log_progress("Google verification appeared — opening Chrome on your PC. Complete the check and AGY-Gemini will resume automatically.")
+            if chrome.running_headless() is True:
+                br.close(close_target=False)
+                chrome.stop_browser()
+                chrome.ensure_browser(visible=True)
+                try:
+                    config.write_private(config.CACHE_DIR / "verify-visible.flag", f"{time.time():.3f}\n")
+                except OSError:
+                    pass
+                br.run("tab", "new", target_url)
+            elif not live_url:
+                br.run("tab", "new", target_url)
+            deadline = time.monotonic() + wait_s
+            while time.monotonic() < deadline:
+                cur = br.run("get", "url", check=False)
+                if cur and not _is_google_verification_url(cur) and br.eval(_EDITOR_READY_JS) is True:
+                    _log_progress("Google verification completed — resuming automatically.")
+                    return True
+                time.sleep(1.5)
+    except (OSError, TimeoutError, RuntimeError, subprocess.SubprocessError) as exc:
+        log(f"verification recovery did not complete: {exc}")
+    return False
+
+
+def _wait_for_gemini_editor(br: Browser, *, target_url: str = "", allow_recovery: bool = False) -> None:
+    br.wait_fn(f"({_EDITOR_READY_JS}) || new RegExp({json.dumps(_GOOGLE_VERIFICATION_URL)}).test(location.href)", 30000)
+    if _is_google_verification_url(br.run("get", "url", check=False)):
+        if allow_recovery and _recover_google_verification(br, target_url or gemini_chat_url("")):
+            return
+        raise GoogleVerificationError(runner.GOOGLE_VERIFICATION_HINT)
+
+
+def wait_page_loaded(br: Browser, timeout_s: int | None = None) -> bool:
+    timeout_s = timeout_s or _env_int("AGY_GEMINI_PAGE_WAIT", PAGE_LOAD_WAIT)
+    try:
+        br.wait_fn('document.readyState === "complete"', timeout_s * 1000)
+        return True
+    except (RuntimeError, subprocess.TimeoutExpired):
+        log(f"the Gemini page is still loading after {timeout_s}s; carrying on")
+        return False
+
+
+def _account_info(account: str) -> dict:
+    info = config.account_cache_data().get((account or "default").lower())
+    return info if isinstance(info, dict) else {}
+
+
+def _update_account_info(account: str, **values) -> None:
+    try:
+        data = config.account_cache_data()
+        key = (account or "default").lower()
+        entry = data.get(key) if isinstance(data.get(key), dict) else {}
+        entry.update(values)
+        data[key] = entry
+        config.write_json(config.ACCOUNT_CACHE, data)
+    except OSError:
+        pass
+
+
+def _task_mode_known(account: str) -> bool | None:
+    v = _account_info(account).get("task_mode")
+    return v if isinstance(v, bool) else None
+
+
+def remember_plan(account: str, paid: bool) -> None:
+    _update_account_info(account, plan="paid" if paid else "free", plan_checked=int(time.time()))
+
+
+def find_task_toggle(br: Browser, account: str = "", wait_s: int | None = None) -> str | None:
+    known = _task_mode_known(account)
+    if wait_s is None:
+        wait_s = TASK_TOGGLE_KNOWN_ABSENT_WAIT if known is False else TASK_TOGGLE_WAIT
+    if (ref := br.try_ref(_TASK_BTN_RE, tries=max(1, int(wait_s)), delay=1.0)):
+        if known is not True:
+            _update_account_info(account, task_mode=True)
+        return ref
+    if known is not True:
+        _update_account_info(account, task_mode=False)
+    return None
+
+
+_TASK_SELECTED_JS = (
+    '[...document.querySelectorAll("button[aria-pressed=true],[role=tab][aria-selected=true]")]'
+    '.some(b => b.innerText.trim() === "Task") || /describe (a )?task/i.test('
+    '(document.querySelector(".ql-editor,[role=\\"textbox\\"]")?.dataset?.placeholder || "")'
+    ' || (document.querySelector(".ql-editor,[role=\\"textbox\\"]")?.getAttribute("aria-label") || ""))'
+)
+
+
+def _enter_task_mode(br: Browser, task_btn: str) -> None:
+    br.run("click", task_btn)
+    try:
+        br.wait_fn(_TASK_SELECTED_JS, 8000)
+    except (RuntimeError, subprocess.TimeoutExpired):
+        _dismiss_apps_promo(br)
+        if not br.eval(_TASK_SELECTED_JS):
+            br.run("click", br.ref(_TASK_BTN_RE))
+        br.wait_fn(_TASK_SELECTED_JS, 15000)
+
+
+def _resolve_mode_target(model: str, account: str) -> tuple[str, str | None]:
+    key = (model or "").strip().lower()
+    if (cached := config.cached_mode_entry(key, account)):
+        return str(cached["label"]), (str(cached.get("model_name") or "") or None)
+    if key in MODELS:
+        return MODELS[key], None
+    raise PlanError(f'Unknown Gemini model "{model}". Run `agy-gemini model refresh` to see available models.')
+
+
+_COMPOSER_SELECTOR = '.ql-editor,[role="textbox"][aria-label="Ask Gemini"],[role="textbox"][aria-label="Enter a prompt for Gemini"],[role="textbox"][aria-label*="Describe"]'
+_SUBMIT_STATE_JS = (
+    f'(()=>{{const ed=document.querySelector({json.dumps(_COMPOSER_SELECTOR)});'
+    'const composer=(ed?.innerText||"").trim();'
+    'const generating=!!document.querySelector("button[aria-label*=\\"Stop\\"]");'
+    'const sendBtn=document.querySelector(\'button[aria-label*="Send message"],button[aria-label="Send"]\');'
+    'const canSend=!!(sendBtn&&!sendBtn.disabled&&sendBtn.getAttribute("aria-disabled")!=="true");'
+    + chrome.VISIBLE_DIALOG_JS + chrome.BANNERS_JS +
+    'return {url:location.href,composer,generating,canSend,dialog,banners};})()'
+)
+_CLICK_SEND_JS = (
+    '(()=>{const b=document.querySelector(\'button[aria-label*="Send message"],button[aria-label="Send"]\');'
+    'if(b&&!b.disabled&&b.getAttribute("aria-disabled")!=="true"){b.click();return true;}return false;})()'
+)
+
+
+def _submit_state(br: Browser) -> dict:
+    res = br.eval(_SUBMIT_STATE_JS)
+    if not isinstance(res, dict):
+        return {"url": "", "composer": "", "generating": False, "canSend": False, "dialog": None, "banners": []}
+    return {
+        "url": str(res.get("url") or ""), "composer": str(res.get("composer") or ""),
+        "generating": bool(res.get("generating")), "canSend": bool(res.get("canSend")),
+        "dialog": res.get("dialog") if isinstance(res.get("dialog"), dict) else None,
+        "banners": [str(x) for x in res["banners"]] if isinstance(res.get("banners"), list) else [],
+    }
+
+
+def _accepted(state: dict, *, resume_chat: bool, before_composer: str) -> bool:
+    return bool(state.get("generating") or (not resume_chat and re.search(r"/app/[0-9a-f]+", state.get("url") or ""))
+                or (resume_chat and before_composer and not state.get("composer")))
+
+
+def _prompt_still_in_composer(state: dict, marker: str) -> bool:
+    comp = (state.get("composer") or "").strip()
+    return bool(comp) and (not marker or marker in comp)
+
+
+def _submit_prompt(br: Browser, *, qid: str, resume_chat: bool, timeout_s: float = 60.0) -> str:
+    before = _submit_state(br)
+    before_composer = before["composer"]
+    marker = f"Question {qid}" if f"Question {qid}" in before_composer else before_composer[:40]
+    br.activate_composer()
+    br.run("press", "Enter")
+
+    deadline, first_check = time.monotonic() + timeout_s, time.monotonic()
+    retried_send, retried_send_at, retried_dom, last_state = False, 0.0, False, before
+    delays, idx = (0.35, 0.75, 1.0), 0
+    while True:
+        time.sleep(delays[min(idx, len(delays) - 1)])
+        idx += 1
+        st = _submit_state(br)
+        _check_google_verification(st["url"])
+        last_state = st
+        if _accepted(st, resume_chat=resume_chat, before_composer=before_composer):
+            return st["url"] or br.run("get", "url")
+        if (limit_msg := extract_limit_message(*st["banners"])):
+            raise UsageLimitError(f'Gemini usage limit reached: "{limit_msg}"')
+        unsent = _prompt_still_in_composer(st, marker)
+        if not retried_send and unsent and not st["dialog"] and st["canSend"] and time.monotonic() - first_check >= 3.0:
+            clicked, used_dom = False, False
+            if (send_ref := br.try_ref(r'button "Send message"', tries=2, delay=0.25)):
+                try:
+                    br.run("click", send_ref)
+                    clicked = True
+                except RuntimeError:
+                    pass
+            if not clicked:
+                clicked = used_dom = bool(br.eval(_CLICK_SEND_JS))
+            if clicked:
+                log(f"{qid}: Enter did not submit; retried via Send button")
+                retried_send, retried_send_at, retried_dom = True, time.monotonic(), used_dom
+                continue
+        elif retried_send and not retried_dom and unsent and not st["dialog"] and st["canSend"] and time.monotonic() - retried_send_at >= 3.0:
+            if br.eval(_CLICK_SEND_JS):
+                log(f"{qid}: Send button click did not submit; retried via DOM click")
+            retried_dom = True
+            continue
+        if time.monotonic() >= deadline:
+            break
+
+    url = last_state["url"] or ""
+    banners = "; ".join(b[:120] for b in last_state["banners"][:2])
+    dlg = last_state["dialog"]
+    dlg_desc = f" Dialog: {str(dlg.get('heading') or '').strip() or ' '.join(str(dlg.get('text') or '').split())[:160]}." if dlg else ""
+    if _prompt_still_in_composer(last_state, marker):
+        status = f"Prompt stayed in composer (not submitted; Enter{' + Send button' if retried_send else ''} did not clear it)."
+    elif not last_state["composer"]:
+        status = f"Prompt cleared from composer, but Gemini did not start responding or assign a chat URL within {timeout_s:.0f}s (url={url or 'unknown'})."
+    else:
+        status = f"Submission state unclear after {timeout_s:.0f}s (url={url or 'unknown'})."
+    raise BridgeError(f"{status}{dlg_desc}{f' Banner: {banners}.' if banners else ''}")
+
+
+def _prepare_paste_text(project: Path, qid: str, question: str, window: float,
+                        *, max_bytes: int = _MAX_PASTE_BYTES, session_id: str = "") -> str:
+    text = prompt_text(project, qid, question, window, session_id=session_id)
+    if len(text.encode("utf-8")) > max_bytes:
+        short_q = (f"The full question is saved at {_project_arg(project)}/{config.STATE_FOLDER}/questions/{qid}.md "
+                   "(too long to paste directly). Read it completely with read_file before answering.")
+        text = prompt_text(project, qid, short_q, window, session_id=session_id)
+    return text
+
+
+_ATTACHED_IMAGE_RE = re.compile(r'\[Attached (?:image|audio|media) [^\]]*?saved at:\s*([^\]\r\n]+?)\]', re.I)
+_FILE_URI_IMG_RE = re.compile(r'\((?:attached|see):?\s*(file://[^)\s]+)\)', re.I)
+_IMAGE_EXTS = set(config.MEDIA_EXTS)
+
+
+def _extract_attached_images(question: str) -> list[str]:
+    candidates = [m.group(1).strip().strip("\"'") for m in _ATTACHED_IMAGE_RE.finditer(question or "")]
+    candidates += [config.file_uri_to_path(m.group(1)) for m in _FILE_URI_IMG_RE.finditer(question or "")]
+    found, seen = [], set()
+    for raw in candidates:
+        if not raw or (pth := Path(raw)).suffix.lower() not in _IMAGE_EXTS:
+            continue
+        try:
+            if pth.is_file() and (key := os.path.normcase(str(pth.resolve()))) not in seen:
+                seen.add(key)
+                found.append(str(pth.resolve()))
+        except OSError:
+            continue
+    return found
+
+
+_UPLOAD_READY_JS = (
+    "(()=>{const hasPreview=!!document.querySelector('uploader-file-preview img,.file-preview img,"
+    "[data-test-id*=\"image\"] img,img[src^=\"blob:\"],img[src^=\"data:image/\"],"
+    "button[aria-label*=\"Remove file\"],button[aria-label*=\"Remove image\"],button[aria-label*=\"Remove attachment\"]');"
+    "const busy=[...document.querySelectorAll('uploader-file-preview mat-progress-spinner,uploader-file-preview mat-progress-bar,.file-preview mat-progress-spinner')]"
+    ".some(el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none';});"
+    "const sendBtn=[...document.querySelectorAll('button[aria-label=\"Send message\"],button.send-button')].find(b=>{const r=b.getBoundingClientRect();return r.width>0&&r.height>0;});"
+    "return {hasPreview,busy,canSend:!!(sendBtn&&!sendBtn.disabled&&sendBtn.getAttribute('aria-disabled')!=='true')};})()"
+)
+
+
+def _wait_for_upload_ready(br: Browser, timeout_s: float = 15.0) -> bool:
+    deadline, seen = time.monotonic() + timeout_s, False
+    while time.monotonic() < deadline:
+        if isinstance(st := br.eval(_UPLOAD_READY_JS), dict):
+            seen = seen or bool(st.get("hasPreview"))
+            if seen and not st.get("busy") and st.get("canSend"):
+                return True
+        time.sleep(0.4)
+    return seen
+
+
+def _paste_prompt(br: Browser, text: str) -> None:
+    paste_js = (
+        f"(()=>{{const el=document.querySelector({json.dumps(_COMPOSER_SELECTOR)})||document.activeElement;"
+        "if(!el||(!el.isContentEditable&&el.tagName!=='TEXTAREA'))return false;el.focus();"
+        f"const dt=new DataTransfer();dt.setData('text/plain',{json.dumps(text)});"
+        "el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true}));return true;})()"
+    )
+    if br.eval(paste_js) is not True:
+        br.activate_composer()
+        br.run("keyboard", "inserttext", re.sub(r"\s*\n+\s*", " ", text))
+    tail = next((ln.strip() for ln in reversed((text or "").splitlines()) if ln.strip()), "")
+    marker = tail[-24:] if tail else ""
+    time.sleep(0.05)
+    has_end = br.eval(f"(()=>{{const el=document.querySelector({json.dumps(_COMPOSER_SELECTOR)})||document.activeElement;"
+                      f"return !!(el&&(el.innerText||'').includes({json.dumps(marker)}));}})()") if marker else True
+    if has_end is not True:
+        br.activate_composer()
+        br.run("keyboard", "inserttext", re.sub(r"\s*\n+\s*", " ", text))
+        time.sleep(0.15)
+
+
+def _pace_new_tab() -> None:
+    cooldown = config.new_tab_cooldown()
+    if cooldown <= 0:
+        return
+    stamp = config.CACHE_DIR / "last-new-tab.ts"
+    try:
+        if stamp.exists() and (rem := cooldown - (time.time() - float(stamp.read_text(encoding="utf-8").strip()))) > 0:
+            time.sleep(min(rem, cooldown))
+    except (OSError, ValueError):
+        pass
+    try:
+        config.write_private(stamp, f"{time.time():.3f}\n", fsync=False)
+    except OSError:
+        pass
+
+
+def start_chat(br: Browser, project: Path, qid: str, question: str, window: float, model: str | None,
+               task: bool = False, account: str | None = None, connector: str | None = None,
+               *, reuse_tab: bool = False, resume_chat: str | None = None,
+               persistent_chat: bool = False, session_id: str = "") -> tuple[str, dict]:
+    with config.file_lock(config.CACHE_DIR / "browser-probe.lock", timeout=120):
+        return _start_chat_locked(br, project, qid, question, window, model, task=task, account=account,
+                                  connector=connector, reuse_tab=reuse_tab, resume_chat=resume_chat,
+                                  persistent_chat=persistent_chat, session_id=session_id)
+
+
+def _start_chat_locked(br: Browser, project: Path, qid: str, question: str, window: float, model: str | None,
+                       task: bool = False, account: str | None = None, connector: str | None = None,
+                       *, reuse_tab: bool = False, resume_chat: str | None = None,
+                       persistent_chat: bool = False, session_id: str = "") -> tuple[str, dict]:
+    account = account_default() if account is None else account
+    connector = connector or connector_name()
+    ensure_browser()
+    target_url = resume_chat or gemini_chat_url(account)
+    if not reuse_tab:
+        _pace_new_tab()
+        br.run("tab", "new", target_url)
+        try:
+            _wait_for_gemini_editor(br, target_url=target_url, allow_recovery=True)
+        except GoogleVerificationError:
+            raise
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            if resume_chat:
+                raise BridgeError("The saved Gemini conversation did not load. Check it in the dedicated browser profile.") from exc
+            raise
+    else:
+        if _is_google_verification_url(br.run("get", "url", check=False)) and not _recover_google_verification(br, target_url):
+            raise GoogleVerificationError(runner.GOOGLE_VERIFICATION_HINT)
+        log("reusing open Gemini conversation tab" if resume_chat else "reusing pre-loaded Gemini tab")
+
+    shown_email = check_account(br, account)
+    _dismiss_apps_promo(br)
+    if resume_chat:
+        want_id = chrome.conversation_id(resume_chat)
+        landed = br.run("get", "url")
+        if chrome.conversation_id(landed) != want_id:
+            time.sleep(1.5)
+            landed = br.run("get", "url")
+        if chrome.conversation_id(landed) != want_id:
+            raise BridgeError(f"The saved Gemini conversation could not be reopened (landed on {landed or 'unknown URL'}).")
+        if shown_email.casefold() != account.casefold():
+            raise BridgeError("The saved Gemini conversation opened under a different Google account.")
+        if br.eval('!!document.querySelector(\'button[aria-label*="Stop"]\')'):
+            log("saved Gemini conversation is still finishing a prior turn; waiting up to 30s...")
+            busy_deadline = time.monotonic() + 30.0
+            while time.monotonic() < busy_deadline:
+                time.sleep(1.5)
+                if not br.eval('!!document.querySelector(\'button[aria-label*="Stop"]\')'):
+                    break
+            else:
+                raise BridgeError("The saved Gemini conversation is still responding. Try again once it finishes.")
+        log(f"resuming Gemini conversation for {qid}")
+
+    if re.fullmatch(r"[^\s@]+@[^\s@]+", shown_email):
+        log(f"chat account: {shown_email}")
+    elif persistent_chat:
+        raise BridgeError("Could not verify the Google account for this conversation. Check the dedicated Gemini browser profile.")
+
+    if model:
+        want, alias = _resolve_mode_target(model, shown_email or account)
+        ok, current, asked_upgrade = _select_mode(br, want, alias=alias, account=shown_email or account)
+        if asked_upgrade:
+            raise PlanError(f'This Google account can\'t use "{want}": Gemini asks to upgrade. Run `agy-gemini model refresh` to see available models.')
+        if not ok:
+            raise PlanError(f'This Google account can\'t use "{want}": mode stayed on "{current or "unknown"}". Run `agy-gemini model refresh` to see available models.')
+        log(f"model: {current}")
+    if task and not resume_chat:
+        if (task_btn := find_task_toggle(br, shown_email or account)):
+            _enter_task_mode(br, task_btn)
+            log("mode: Task")
+        elif _task_mode_known(shown_email or account):
+            log(f"the Task switch didn't load within {TASK_TOGGLE_WAIT}s (slow connection?); using Chat for this chat")
+        else:
+            log("this account has no Task mode; using Chat")
+
+    if (dlg := _dismiss_apps_promo(br)):
+        h, b = dlg.get("heading") or "", " ".join((dlg.get("text") or "").split())[:300]
+        raise RuntimeError(f"A dialog is covering the Gemini page: {f'{h}: {b}' if h and not b.startswith(h) else (b or h or 'unknown dialog')}")
+
+    box = br.ref(_PROMPT_BOX_RE)
+    conn_ref, seen_items = _type_connector(br, box, connector, tries=10, delay=0.8)
+    if not conn_ref:
+        extra = f" Available menu items: {', '.join(seen_items)}" if seen_items else " No menu items appeared."
+        raise ConnectorError(f'No connector named "{connector}" in this account\'s Gemini. Add it with "agy-gemini setup", or set AGY_GEMINI_CONNECTOR.{extra}')
+    br.run("click", conn_ref)
+    _paste_prompt(br, _prepare_paste_text(project, qid, question, window, session_id=session_id))
+    if (attached_imgs := _extract_attached_images(question)):
+        if br.upload_files(attached_imgs):
+            ready = _wait_for_upload_ready(br, timeout_s=15.0)
+            log(f"{qid}: attached {len(attached_imgs)} image(s) to Gemini composer (preview_ready={ready})")
+            br.eval('document.querySelector(".ql-editor,[contenteditable=true]")?.focus()')
+            time.sleep(0.2)
+        else:
+            log(f"{qid}: could not upload attached image(s) via composer file input; continuing with text")
+    prev = br.poll_state() if resume_chat else {}
+    if resume_chat and chrome.conversation_id(prev["url"]) != chrome.conversation_id(resume_chat):
+        raise BridgeError("Gemini navigated away from the saved conversation before the follow-up could be sent.")
+    return _submit_prompt(br, qid=qid, resume_chat=bool(resume_chat), timeout_s=60.0), prev
+
+
+def probe_account(account: str | None = None, connector: str | None = None) -> dict:
+    try:
+        with config.file_lock(config.CACHE_DIR / "browser-probe.lock"):
+            return _probe_account(account, connector)
+    finally:
+        runner.prune_idle_browser()
+
+
+def _probe_account(account: str | None, connector: str | None) -> dict:
+    account = account_default() if account is None else account
+    connector = connector or connector_name()
+    ensure_browser()
+    br = Browser(session="agyg-probe")
+    br.run("tab", "new", gemini_chat_url(account))
+    try:
+        _wait_for_gemini_editor(br)
+        wait_page_loaded(br)
+        shown_account = check_account(br, account)
+        url = br.run("get", "url", check=False)
+        m_prefix = re.match(r"(https://[^/]+/u/\d+)", url) or re.match(r"(https://[^/]+)", url)
+        catalog = read_picker_modes(br)
+        acct_key = shown_account or account
+        modes = {str(e["id"]): not bool(e.get("locked")) for e in catalog if e.get("id")} if catalog else {"auto": True}
+        if catalog:
+            _update_account_info(acct_key, modes_catalog=catalog, modes_checked=int(time.time()))
+        task_mode = bool(find_task_toggle(br, acct_key, wait_s=TASK_TOGGLE_WAIT))
+        has_connector = False
+        if (box := br.try_ref(_PROMPT_BOX_RE, tries=3, delay=0.5)):
+            conn_ref, _ = _type_connector(br, box, connector, tries=8, delay=0.5)
+            has_connector = bool(conn_ref)
+            for cmd in (("press", "Escape"), ("click", box), ("press", "Control+a"), ("press", "Backspace")):
+                br.run(*cmd, check=False)
+        return {
+            "account": shown_account, "modes": modes,
+            "models": [m for m in catalog if not m["locked"]], "locked_models": [m for m in catalog if m["locked"]],
+            "task_mode": task_mode, "connector": has_connector,
+            "url_prefix": m_prefix.group(1) if m_prefix else "https://gemini.google.com",
+        }
+    finally:
+        br.run("tab", "close", check=False)
+
+
+# ---------------------------------------------------------------- turn orchestration
+def _new_session_entry(st: dict, qid: str, window: float) -> None:
+    _save_turn_session(st, qid, inbox.new_session(window), update_shared=(window > 0 or not st.get("session")))
+    if qid not in (delivered := st.setdefault("delivered", [])):
+        delivered.append(qid)
+
+
+def _record_chat_url(project: Path, qid: str, url: str, window: float) -> None:
+    with inbox.lock(project):
+        st = inbox.read_state(project)
+        ts = _turn_session(st, qid)
+        ts["chat"] = url
+        _save_turn_session(st, qid, ts, update_shared=(window > 0))
+        inbox.write_state(project, st)
+
+
+def _prepare_question(project: Path, question: str, a: argparse.Namespace) -> tuple[str | None, bool, dict]:
+    with inbox.lock(project):
+        st = inbox.read_state(project)
+        try:
+            prev_next = int(st.get("next", 1)) - 1
+        except (TypeError, ValueError):
+            prev_next = 0
+        qid = f"q{max(inbox.question_ids(project) + [prev_next]) + 1}"
+        st["next"] = int(qid[1:]) + 1
+        inbox.write_question(project, qid, question + "\n")
+        fresh = bool(a.new) or not inbox.alive(st.get("session"), time.time())
+        if fresh and a.queue_only:
+            inbox.remove_question(project, qid)
+            st["next"] = int(qid[1:])
+            inbox.write_state(project, st)
+            log("no open session for this project (--queue-only)")
+            return None, True, st
+        if fresh:
+            _new_session_entry(st, qid, a.window)
+        inbox.write_state(project, st)
+    return qid, fresh, st
+
+
+def _open_or_reuse_chat(project: Path, qid: str, question: str, a: argparse.Namespace,
+                        run_owner: str, sess_key: str | None) -> tuple[Browser, bool, dict]:
+    used_warm = reused_open = False
+    if a.resume_chat:
+        br = Browser(project, run_key=sess_key)
+        reused_open = bool((tid := chrome.find_open_chat_target(a.resume_chat)) and br.attach_target(tid))
+    elif claim_warm_tab(a.account, owner=run_owner):
+        br = Browser(session=WARM_SESSION)
+        warm_tid = chrome.claimed_warm_target_id(run_owner)
+        if warm_tid and br.attach_target(warm_tid):
+            used_warm = True
+        else:
+            release_warm_tab(owner=run_owner, discard=True)
+            br = Browser(project, run_key=sess_key)
+    else:
+        br = Browser(project, run_key=sess_key)
+    if not a.resume_chat:
+        log(f"{qid}: opening a new chat for {project}")
+    sid = getattr(a, "session_id", "") or ""
+    try:
+        url, prev = start_chat(br, project, qid, question, a.window, a.model, a.task, a.account,
+                               reuse_tab=(used_warm or reused_open), resume_chat=a.resume_chat,
+                               persistent_chat=a.persistent_chat, session_id=sid)
+    except GoogleVerificationError:
+        br.close(close_target=False)
+        if used_warm:
+            release_warm_tab(owner=run_owner, discard=True)
+        raise
+    except Exception as exc:
+        if reused_open:
+            br.close(close_target=False)
+            br = Browser(project, run_key=sess_key)
+            url, prev = start_chat(br, project, qid, question, a.window, a.model, a.task, a.account,
+                                   resume_chat=a.resume_chat, persistent_chat=a.persistent_chat, session_id=sid)
+        elif not used_warm:
+            raise
+        else:
+            release_warm_tab(owner=run_owner, discard=True)
+            if isinstance(exc, (PlanError, ConnectorError, UsageLimitError, SignedOutError, OutsideSandboxError)):
+                raise
+            used_warm, br = False, Browser(project, run_key=sess_key)
+            url, prev = start_chat(br, project, qid, question, a.window, a.model, a.task, a.account,
+                                   persistent_chat=a.persistent_chat, session_id=sid)
+    _record_chat_url(project, qid, url, a.window)
+    if a.persistent_chat and config.keep_session_tab_enabled() and br.target_id and chrome.conversation_id(url):
+        chrome.record_session_tab(url, br.target_id)
+    log(f"chat: {url}")
+    return br, used_warm, prev
+
+
+def _recent_mcp_activity(activity_file: Path, now: float, window_s: float = 30.0, *, sid: str = "") -> bool:
+    target = config.activity_ts_path(sid, activity_file) if sid else activity_file
+    if target is None:
+        return False
+    try:
+        return (now - target.stat().st_mtime) < window_s
+    except OSError:
+        return False
+
+
+def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespace, br: Browser,
+                     used_warm: bool, run_owner: str, sess_key: str | None, t0: float, previous_response: dict) -> int:
+    answer_path = inbox.state_dir(project) / "answers" / f"{qid}.md"
+    activity_file, turn_sid = config.activity_path(), str(getattr(a, "session_id", "") or "").strip()
+    last_check = last_hb = 0.0
+    restarted, idle_checks, off_chat_checks, poll_interval = False, 0, 0, 3.0
+    thought_cursor = reply_cursor = ""
+
+    while time.time() - t0 < a.timeout:
+        if (text := inbox.read_answer(project, qid)) is not None and text.strip():
+            if not a.queue_only:
+                with inbox.lock(project):
+                    cur_chat = str(_turn_session(inbox.read_state(project), qid).get("chat") or "")
+                if not chrome.conversation_id(cur_chat):
+                    for attempt in range(3):
+                        if chrome.conversation_id(live := br.run("get", "url", check=False)):
+                            _record_chat_url(project, qid, live, a.window)
+                            log(f"chat: {live}")
+                            cur_chat = live
+                            break
+                        if attempt < 2:
+                            time.sleep(0.5)
+                if a.persistent_chat and config.keep_session_tab_enabled() and br.target_id and chrome.conversation_id(cur_chat):
+                    chrome.record_session_tab(cur_chat, br.target_id)
+            log(f"{qid}: answered after {time.time() - t0:.0f}s")
+            if used_warm:
+                release_warm_tab(owner=run_owner, discard=False)
+            sys.stdout.write(text if text.endswith("\n") else text + "\n")
+            sys.stdout.flush()
+            return 0
+
+        now = time.time()
+        if a.queue_only and now - last_check > 10:
+            last_check = now
+            with inbox.lock(project):
+                st = inbox.read_state(project)
+            if qid not in st.get("delivered", []) and not inbox.alive(st.get("session") or {}, now):
+                log(f"{qid}: the session stopped waiting before picking this up (--queue-only)")
+                return 4
+        elif not a.queue_only and now - last_check > poll_interval:
+            last_check = now
+            with inbox.lock(project):
+                st = inbox.read_state(project)
+                s, delivered = _turn_session(st, qid), qid in st.get("delivered", [])
+            state = br.poll_state()
+            for f in ("thought", "reply"):
+                if state[f] == previous_response.get(f):
+                    state[f] = ""
+            url = state["url"]
+            _check_google_verification(url)
+            chat_norm, url_norm = _norm_url(s.get("chat")), _norm_url(url)
+            if re.search(r"/app/[0-9a-f]+", url_norm) and chat_norm != url_norm and chat_norm.endswith("/app"):
+                s["chat"] = url
+                _record_chat_url(project, qid, url, a.window)
+                chat_norm = url_norm
+                log(f"chat: {url}")
+            active_mcp = _recent_mcp_activity(activity_file, now, window_s=30.0, sid=turn_sid)
+            if chat_norm and url_norm == chat_norm:
+                off_chat_checks = 0
+                if state["allowed"]:
+                    log(f'{qid}: clicked "{state["allowed"]}" on tool permission prompt')
+                    idle_checks = 0
+                    continue
+                generating = state["generating"]
+                poll_interval = 3.0 if generating else 10.0
+                if generating:
+                    thought_cursor, t_chunk = _emit_progress_delta(thought_cursor, state["thought"])
+                    if t_chunk:
+                        _log_progress(t_chunk)
+                    else:
+                        reply_cursor, r_chunk = _emit_progress_delta(reply_cursor, state["reply"])
+                        if r_chunk:
+                            _log_progress(r_chunk)
+                    if now - last_hb > 8:
+                        inbox.touch_heartbeat(project, s.get("id"), qid=qid)
+                        last_hb = now
+                idle_checks = 0 if (generating or active_mcp) else idle_checks + 1
+                ended = idle_checks >= (6 if delivered else 3) and now - float(s.get("started", 0)) > 60
+            else:
+                poll_interval = 10.0
+                off_chat_checks = 0 if active_mcp else off_chat_checks + 1
+                ended = (not delivered and not inbox.alive(s, now)) or (off_chat_checks >= 6 and now - float(s.get("started", 0)) > 60)
+
+            if ended and inbox.read_answer(project, qid) is None:
+                thought_cursor, t_chunk = _emit_progress_delta(thought_cursor, state["thought"], flush=True)
+                if t_chunk:
+                    _log_progress(t_chunk)
+                reply = state["reply"].strip()
+                if (limit_msg := extract_limit_message(*state["banners"], reply=reply)):
+                    raise UsageLimitError(f'Gemini usage limit reached: "{limit_msg}"')
+                no_tools = bool(no_tools_re().search(reply[:600]))
+                if no_tools:
+                    log(f"{qid}: model says it has no tools in that chat: {reply[:160]!r}")
+                if reply and not no_tools and "Let Gemini use" not in reply and (delivered or a.resume_chat):
+                    log(f"{qid}: turn ended without submitting an answer; using its chat reply")
+                    inbox.write_answer(project, qid, reply + "\n")
+                    continue
+                if off_chat_checks >= 6 and not url:
+                    if a.resume_chat or a.persistent_chat:
+                        raise BridgeError("Lost contact with the Gemini tab while waiting for a reply (poll failed or tab closed).")
+                    log(f"{qid}: lost contact with the Gemini tab (poll_state returned empty URL)")
+                if a.resume_chat:
+                    raise BridgeError("Gemini did not submit an answer in the saved conversation. Open that chat to inspect the turn.")
+                if a.persistent_chat:
+                    raise BridgeError("Gemini stopped without submitting an answer. Open the saved chat to inspect the turn.")
+                if restarted and no_tools:
+                    log(f"{qid}: Gemini reports it has no tools in this chat even after a retry.")
+                    return 3
+                if not restarted:
+                    restarted = True
+                    with inbox.lock(project):
+                        st = inbox.read_state(project)
+                        if qid in st.get("delivered", []):
+                            st["delivered"].remove(qid)
+                        _new_session_entry(st, qid, a.window)
+                        inbox.write_state(project, st)
+                    log(f"{qid}: the session has ended; opening a new chat")
+                    if used_warm:
+                        br.close(close_target=False)
+                        release_warm_tab(owner=run_owner, discard=True)
+                        used_warm, br = False, Browser(project, run_key=sess_key)
+                    else:
+                        br.run("tab", "close", check=False)
+                    url, _ = start_chat(br, project, qid, question, a.window, a.model, a.task, a.account, session_id=turn_sid)
+                    _record_chat_url(project, qid, url, a.window)
+                    log(f"chat: {url}")
+                    idle_checks = off_chat_checks = 0
+                    last_hb = last_check = 0.0
+                    thought_cursor = reply_cursor = ""
+        time.sleep(0.12)
+
+    if used_warm:
+        release_warm_tab(owner=run_owner, discard=True)
+    log(f"{qid}: no answer within {a.timeout}s; it may still arrive at {answer_path}")
+    return 1
+
+
+def _main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("question", nargs="*")
+    ap.add_argument("-C", "--project", default=".")
+    ap.add_argument("--model", metavar="MODEL", help="model for a new chat (deep, fast, code, auto, or any discovered id/name)")
+    ap.add_argument("--new", action="store_true")
+    ap.add_argument("--resume-chat")
+    ap.add_argument("--persistent-chat", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--session-id", default=os.environ.get("AGY_GEMINI_SESSION_ID", ""), help=argparse.SUPPRESS)
+    ap.add_argument("--queue-only", "--inbox-only", dest="queue_only", action="store_true")
+    ap.add_argument("--task", action="store_true")
+    ap.add_argument("--window", type=float, default=10)
+    ap.add_argument("--timeout", type=int, default=_env_int("AGY_GEMINI_TIMEOUT", 900))
+    ap.add_argument("--account", default=account_default())
+    ap.add_argument("--print-prompt", action="store_true")
+    ap.add_argument("--probe", action="store_true")
+    ap.add_argument("--prewarm", action="store_true")
+    ap.add_argument("--drain-delete-queue", action="store_true")
+    ap.add_argument("--max-items", type=int, default=50)
+    a = ap.parse_args(argv)
+    if a.resume_chat:
+        if not chrome.conversation_id(a.resume_chat) or not a.account or a.window != 0 or a.queue_only:
+            ap.error("--resume-chat requires a Gemini conversation URL, --account, and --window 0")
+        a.new = a.persistent_chat = True
+    if a.drain_delete_queue:
+        chats.drain_delete_queue(max_items=a.max_items)
+        runner.prune_idle_browser()
+        return 0
+    if a.prewarm:
+        prewarm_tab(account=a.account, sync=True)
+        runner.prune_idle_browser()
+        return 0
+    if a.probe:
+        print(json.dumps(probe_account(account=a.account, connector=connector_name())))
+        return 0
+
+    question = " ".join(a.question).strip() or sys.stdin.read().strip()
+    if not question:
+        ap.error("no question given")
+    project = Path(a.project).resolve()
+    if not project.is_dir():
+        ap.error(f"{project} is not a folder")
+    _project_arg(project)
+    if not a.queue_only and not a.print_prompt:
+        check_mcp_server()
+    inbox.ensure_state(project)
+    _ensure_git_exclude(project)
+
+    t0 = time.time()
+    qid, fresh, st = _prepare_question(project, question, a)
+    if qid is None:
+        return 4
+    if a.print_prompt:
+        print(prompt_text(project, qid, question, a.window, session_id=a.session_id))
+        log(f"{qid}: paste into a Gemini chat with {connector_name()} enabled. Answer path: {project / config.STATE_FOLDER / 'answers' / (qid + '.md')}")
+        return 0
+
+    run_owner = os.environ.get("AGY_GEMINI_RUN_KEY") or f"pid-{os.getpid()}"
+    sess_key = run_owner if a.window <= 0 else None
+    if fresh:
+        br, used_warm, prev = _open_or_reuse_chat(project, qid, question, a, run_owner, sess_key)
+    else:
+        used_warm, prev, br = False, {}, Browser(project, run_key=sess_key)
+        open_chat = str((st.get("session") or {}).get("chat") or "")
+        if (tid := chrome.find_open_chat_target(open_chat)):
+            br.attach_target(tid)
+        log(f"{qid}: queued for the open session ({open_chat})")
+    try:
+        return _poll_until_done(project, qid, question, a, br, used_warm, run_owner, sess_key, t0, prev)
+    finally:
+        br.close(close_target=False)
+
+
+def main(argv: list[str] | None = None) -> int:
+    utf8_stdio()
+    try:
+        return _main(argv)
+    except BridgeError as e:
+        log(f"error: {e}")
+        return e.exit_code
+    except (RuntimeError, OSError) as e:
+        log(f"error: {e}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

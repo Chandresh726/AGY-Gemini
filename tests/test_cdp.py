@@ -1,0 +1,254 @@
+"""Unit tests for agy_gemini.cdp pure-stdlib WebSocket + CDP client."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import shutil
+import socket
+import struct
+import subprocess
+import threading
+import unittest
+from unittest import mock
+
+import tests  # noqa: F401
+from agy_gemini.browser import cdp, chrome as browser
+
+
+def _recv_exact(conn: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _read_client_frame(conn: socket.socket) -> tuple[int, bytes]:
+    b1, b2 = _recv_exact(conn, 2)
+    opcode = b1 & 0x0F
+    masked = bool(b2 & 0x80)
+    length = b2 & 0x7F
+    if length == 126:
+        (length,) = struct.unpack("!H", _recv_exact(conn, 2))
+    elif length == 127:
+        (length,) = struct.unpack("!Q", _recv_exact(conn, 8))
+    mask = _recv_exact(conn, 4) if masked else b""
+    payload = _recv_exact(conn, length) if length else b""
+    if masked:
+        payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    return opcode, payload
+
+
+def _send_server_frame(conn: socket.socket, opcode: int, payload: bytes, *, fin: bool = True) -> None:
+    b1 = (0x80 if fin else 0x00) | (opcode & 0x0F)
+    header = bytearray([b1])
+    n = len(payload)
+    if n < 126:
+        header.append(n)
+    elif n < 65536:
+        header.append(126)
+        header.extend(struct.pack("!H", n))
+    else:
+        header.append(127)
+        header.extend(struct.pack("!Q", n))
+    conn.sendall(bytes(header) + payload)
+
+
+class _FakeCDPServer:
+    """Minimal local RFC 6455 WebSocket server simulating Chrome DevTools Protocol."""
+
+    def __init__(self, handler) -> None:
+        self.handler = handler
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(1)
+        self.port = self.sock.getsockname()[1]
+        self.ws_url = f"ws://127.0.0.1:{self.port}/devtools/page/T1"
+        self.received: list[dict] = []
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        try:
+            conn, _ = self.sock.accept()
+        except OSError:
+            return
+        with conn:
+            raw = b""
+            while b"\r\n\r\n" not in raw:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                raw += chunk
+            key = ""
+            for line in raw.decode("latin-1").splitlines():
+                if line.lower().startswith("sec-websocket-key:"):
+                    key = line.split(":", 1)[1].strip()
+            accept = base64.b64encode(hashlib.sha1((key + cdp._WS_GUID).encode("ascii")).digest()).decode("ascii")
+            conn.sendall(
+                f"HTTP/1.1 101 Switching Protocols\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n\r\n".encode("ascii")
+            )
+            while True:
+                try:
+                    op, payload = _read_client_frame(conn)
+                except (EOFError, OSError):
+                    return
+                if op == 0x8:
+                    return
+                if op == 0xA:  # pong
+                    continue
+                if op == 0x1:
+                    msg = json.loads(payload.decode("utf-8"))
+                    self.received.append(msg)
+                    self.handler(conn, msg)
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2)
+
+
+class TestCDPClient(unittest.TestCase):
+    def test_session_handles_events_ping_pong_fragmented_frames_and_eval(self) -> None:
+        def handler(conn: socket.socket, msg: dict) -> None:
+            mid = msg["id"]
+            method = msg["method"]
+            if method == "Runtime.evaluate":
+                # Emit an unrelated event + a ping before the real response (fragmented).
+                _send_server_frame(conn, 0x1, json.dumps({"method": "Page.loadEventFired"}).encode("utf-8"))
+                _send_server_frame(conn, 0x9, b"hi")
+                body = json.dumps({"id": mid, "result": {"result": {"type": "number", "value": 42}}}).encode("utf-8")
+                _send_server_frame(conn, 0x1, body[:12], fin=False)
+                _send_server_frame(conn, 0x0, body[12:], fin=True)
+            else:
+                _send_server_frame(conn, 0x1, json.dumps({"id": mid, "result": {}}).encode("utf-8"))
+
+        srv = _FakeCDPServer(handler)
+        try:
+            sess = cdp.CDPSession(srv.port, "T1", srv.ws_url)
+            self.assertEqual(sess.eval("21 * 2"), 42)
+            sess.press("Enter")
+            sess.insert_text("hello")
+            sess.close(close_target=False)
+            methods = [m["method"] for m in srv.received]
+            self.assertEqual(methods[0], "Runtime.evaluate")
+            self.assertIn("Input.dispatchKeyEvent", methods)
+            self.assertIn("Input.insertText", methods)
+        finally:
+            srv.close()
+
+    def test_browser_uses_direct_cdp_backend_for_eval_and_run(self) -> None:
+        def handler(conn: socket.socket, msg: dict) -> None:
+            mid = msg["id"]
+            expr = (msg.get("params") or {}).get("expression", "")
+            val = "https://gemini.google.com/app/abc" if expr == "location.href" else 'button "Send" [ref=e1]'
+            _send_server_frame(
+                conn, 0x1,
+                json.dumps({"id": mid, "result": {"result": {"type": "string", "value": val}}}).encode("utf-8"),
+            )
+
+        srv = _FakeCDPServer(handler)
+        try:
+            br = browser.Browser(session="test-cdp")
+            with mock.patch.object(cdp, "create_tab", return_value=("T1", srv.ws_url)):
+                br.run("tab", "new", "https://gemini.google.com/app")
+            self.assertEqual(br.target_id, "T1")
+            self.assertEqual(br.run("get", "url"), "https://gemini.google.com/app/abc")
+            self.assertIn('[ref=e1]', br.run("snapshot", "-i"))
+            br.close(close_target=False)
+        finally:
+            srv.close()
+
+    def test_xor_mask_matches_reference(self) -> None:
+        mask = b"\x37\xfa\x21\x3d"
+        for payload in (b"", b"a", b"hello world!", bytes(range(256)) * 40):
+            expected = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+            self.assertEqual(cdp._xor_mask(payload, mask), expected)
+
+    def test_press_control_uppercase_a_runs_select_all(self) -> None:
+        def handler(conn: socket.socket, msg: dict) -> None:
+            mid = msg["id"]
+            if msg["method"] == "Runtime.evaluate":
+                _send_server_frame(conn, 0x1, json.dumps({"id": mid, "result": {"result": {"value": True}}}).encode())
+            else:
+                _send_server_frame(conn, 0x1, json.dumps({"id": mid, "result": {}}).encode())
+
+        srv = _FakeCDPServer(handler)
+        try:
+            sess = cdp.CDPSession(srv.port, "T1", srv.ws_url)
+            sess.press("Control+A")
+            sess.close(close_target=False)
+            evals = [m for m in srv.received if m["method"] == "Runtime.evaluate"]
+            self.assertTrue(any("selectAll" in (m.get("params") or {}).get("expression", "") for m in evals))
+        finally:
+            srv.close()
+
+    def test_session_closes_on_timeout_and_reconnects_once_on_retry(self) -> None:
+        calls = {"n": 0}
+
+        def handler_timeout(conn: socket.socket, msg: dict) -> None:
+            # Never reply to trigger timeout on first connection.
+            pass
+
+        def handler_ok(conn: socket.socket, msg: dict) -> None:
+            calls["n"] += 1
+            _send_server_frame(
+                conn, 0x1,
+                json.dumps({"id": msg["id"], "result": {"result": {"type": "string", "value": "https://gemini.google.com/app/reconnected"}}}).encode(),
+            )
+
+        srv1 = _FakeCDPServer(handler_timeout)
+        srv2 = _FakeCDPServer(handler_ok)
+        try:
+            sess = cdp.CDPSession(srv1.port, "T1", srv1.ws_url)
+            with self.assertRaises(cdp.CDPError):
+                sess.send("Runtime.evaluate", {"expression": "1"}, timeout=0.15)
+            self.assertTrue(sess._closed)
+
+            with mock.patch.object(cdp, "find_target_ws", return_value=srv2.ws_url):
+                url = sess.get_url()
+            self.assertEqual(url, "https://gemini.google.com/app/reconnected")
+            self.assertFalse(sess._closed)
+            self.assertEqual(calls["n"], 1)
+            sess.close(close_target=False)
+        finally:
+            srv1.close()
+            srv2.close()
+
+    def test_embedded_js_scripts_parse_cleanly(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found on PATH")
+        scripts: list[tuple[str, str]] = [
+            ("cdp._SNAPSHOT_JS", cdp._SNAPSHOT_JS),
+            ("browser.EDITOR_READY_JS", browser.EDITOR_READY_JS),
+            ("browser.BANNERS_JS", "(()=>{" + browser.BANNERS_JS + "return banners;})()"),
+        ]
+        for prefer_all in (True, False):
+            captured: list[str] = []
+            br = browser.Browser(session="test-js-check")
+            with mock.patch.object(browser.config, "auto_allow_all", return_value=prefer_all), \
+                 mock.patch.object(br, "eval", side_effect=lambda js, **kw: captured.append(js) or {}):
+                br.poll_state()
+            self.assertEqual(len(captured), 1)
+            scripts.append((f"poll_state(prefer_all={prefer_all})", captured[0]))
+
+        for name, js in scripts:
+            r = subprocess.run(
+                [node, "-e", "new Function(process.argv[1]);", js],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(r.returncode, 0, f"JS syntax error in {name}:\n{r.stderr}\nJS:\n{js}")
+
+
+if __name__ == "__main__":
+    unittest.main()

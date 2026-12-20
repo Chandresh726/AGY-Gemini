@@ -1,0 +1,402 @@
+"""Client-aware MCP proxy and bidirectional ACP local RPC client."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from typing import Any
+
+from agy_gemini.core import config, winplat
+
+BRIDGES_FILE = config.STATE_DIR / "client-bridges.json"
+BRIDGES_LOCK = config.STATE_DIR / "client-bridges.lock"
+TOOLS_CACHE_FILE = config.STATE_DIR / "client-tools-cache.json"
+_TOOLS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_TOOLS_CACHE_TTL_S = 60.0
+_HTTP_SESSIONS: dict[tuple[str, tuple[tuple[str, str], ...]], tuple[float, str]] = {}
+_HTTP_SESSIONS_TTL_S = 600.0
+_HTTP_SESSIONS_LOCK = threading.Lock()
+_BRIDGES_CACHE: tuple[str, int, int, float, dict[str, dict[str, Any]]] | None = None
+_BRIDGES_PID_TTL_S = 2.0
+
+_MCP_INIT_MSG = {
+    "jsonrpc": "2.0", "id": 1, "method": "initialize",
+    "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "agy-gemini-proxy", "version": "1.0"}},
+}
+_MCP_INITIALIZED_MSG = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+
+
+def _read_raw_bridges() -> dict[str, dict[str, Any]]:
+    data = config.read_json(BRIDGES_FILE, {})
+    return data if isinstance(data, dict) else {}
+
+
+def _prune_dead(data: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {sid: e for sid, e in data.items()
+            if isinstance(e, dict) and (int(e.get("pid") or 0) <= 0 or winplat.pid_alive(int(e["pid"])))}
+
+
+def register_bridge(
+    sid: str, *, cwd: str, client_kind: str = "generic",
+    client_capabilities: dict[str, Any] | None = None, mcp_servers: list[dict[str, Any]] | None = None,
+    rpc_url: str = "", rpc_token: str = "",
+) -> None:
+    global _BRIDGES_CACHE
+    if not sid:
+        return
+    with config.file_lock(BRIDGES_LOCK):
+        data = _prune_dead(_read_raw_bridges())
+        data[sid] = {
+            "sid": sid, "pid": os.getpid(), "cwd": os.path.normpath(cwd or os.getcwd()),
+            "client_kind": client_kind or "generic", "client_capabilities": dict(client_capabilities or {}),
+            "mcp_servers": list(mcp_servers or []), "rpc_url": rpc_url or "", "rpc_token": rpc_token or "",
+            "updated": time.time(),
+        }
+        config.write_private(BRIDGES_FILE, json.dumps(data), fsync=False)
+        _BRIDGES_CACHE = None
+
+
+def unregister_bridge(sid: str) -> None:
+    global _BRIDGES_CACHE
+    if not sid:
+        return
+    try:
+        marker = config.activity_ts_path(sid)
+        if marker is not None:
+            marker.unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        with config.file_lock(BRIDGES_LOCK):
+            data = _prune_dead(_read_raw_bridges())
+            if sid in data:
+                data.pop(sid, None)
+                config.write_private(BRIDGES_FILE, json.dumps(data), fsync=False)
+                _BRIDGES_CACHE = None
+    except OSError:
+        pass
+
+
+def active_bridges() -> dict[str, dict[str, Any]]:
+    global _BRIDGES_CACHE
+    try:
+        st = BRIDGES_FILE.stat()
+    except OSError:
+        _BRIDGES_CACHE = None
+        return {}
+    now, key_path, cached = time.monotonic(), str(BRIDGES_FILE), _BRIDGES_CACHE
+    if cached and cached[0] == key_path and cached[1] == st.st_mtime_ns and cached[2] == st.st_size and (now - cached[3]) < _BRIDGES_PID_TTL_S:
+        return dict(cached[4])
+    alive = _prune_dead(_read_raw_bridges())
+    _BRIDGES_CACHE = (key_path, st.st_mtime_ns, st.st_size, now, alive)
+    return dict(alive)
+
+
+def _disambiguate_by_active_turn(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+    live_sids = config.active_session_ids()
+    if not live_sids:
+        return None
+    running = [e for e in entries if str(e.get("sid") or "").strip() in live_sids]
+    return running[0] if len(running) == 1 else None
+
+
+def resolve_bridge(project_or_cwd: str = "", *, sid: str = "", allow_ambiguous: bool = True) -> dict[str, Any] | None:
+    bridges = active_bridges()
+    if not bridges:
+        return None
+    if (clean_sid := (sid or "").strip()):
+        return bridges.get(clean_sid)
+    target = os.path.normpath(project_or_cwd) if project_or_cwd else ""
+    if target:
+        best: list[dict[str, Any]] = []
+        best_len = -1
+        for entry in bridges.values():
+            bcwd = os.path.normpath(str(entry.get("cwd") or ""))
+            if bcwd and (config.is_under(target, bcwd) or config.is_under(bcwd, target)):
+                if len(bcwd) > best_len:
+                    best, best_len = [entry], len(bcwd)
+                elif len(bcwd) == best_len:
+                    best.append(entry)
+        if len(best) == 1:
+            return best[0]
+        if len(best) > 1:
+            if (unique := _disambiguate_by_active_turn(best)) is not None:
+                return unique
+            return max(best, key=lambda e: float(e.get("updated") or 0)) if allow_ambiguous else None
+    if len(bridges) == 1:
+        return next(iter(bridges.values()))
+    if (unique := _disambiguate_by_active_turn(list(bridges.values()))) is not None:
+        return unique
+    if not target and allow_ambiguous:
+        return max(bridges.values(), key=lambda e: float(e.get("updated") or 0))
+    return None
+
+
+def _normalize_kv(raw: Any) -> dict[str, str]:
+    if isinstance(raw, dict):
+        return {str(k): str(v) for k, v in raw.items() if k}
+    if isinstance(raw, list):
+        return {str(i["name"]): str(i.get("value") or "") for i in raw if isinstance(i, dict) and i.get("name")}
+    return {}
+
+
+def _http_post_raw(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float, label: str) -> tuple[str, str, str]:
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+    try:
+        with config.opener_for_url(url).open(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            ct = resp.headers.get("Content-Type", "")
+            sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id") or ""
+            return body, ct, sid
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", errors="replace")[:400]
+        except OSError:
+            pass
+        finally:
+            e.close()
+        raise RuntimeError(f"{label} HTTP {e.code}: {err_body or e.reason}") from e
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"{label} error: {e.reason}") from e
+
+
+def _parse_mcp_http_body(body: str, content_type: str) -> dict[str, Any]:
+    text = (body or "").strip()
+    if not text:
+        return {}
+    if "text/event-stream" in (content_type or "").lower() or text.startswith(("event:", "data:")):
+        last: dict[str, Any] = {}
+        for line in text.splitlines():
+            if line.startswith("data:"):
+                payload = line[5:].strip()
+                if payload and payload != "[DONE]":
+                    try:
+                        if isinstance(parsed := json.loads(payload), dict):
+                            last = parsed
+                    except ValueError:
+                        pass
+        if last:
+            return last
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else {"result": parsed}
+    except ValueError as e:
+        raise RuntimeError(f"Invalid MCP HTTP response: {e}") from e
+
+
+def _http_post_jsonrpc(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float) -> tuple[dict[str, Any], str]:
+    req_headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", **headers}
+    body, ct, sid = _http_post_raw(url, req_headers, payload, timeout, f"MCP ({url})")
+    return _parse_mcp_http_body(body, ct), sid
+
+
+def _http_session_key(url: str, base_headers: dict[str, str]) -> tuple[str, tuple[tuple[str, str], ...]]:
+    return (url, tuple(sorted((k.lower(), v) for k, v in base_headers.items())))
+
+
+def _http_init_session(url: str, base_headers: dict[str, str], timeout: float) -> str:
+    init_resp, sess_id = _http_post_jsonrpc(url, base_headers, _MCP_INIT_MSG, timeout=min(timeout, 20.0))
+    if "error" in init_resp:
+        raise RuntimeError(f"MCP initialize failed: {init_resp['error']}")
+    hdrs = {**base_headers, "Mcp-Session-Id": sess_id} if sess_id else base_headers
+    try:
+        _http_post_jsonrpc(url, hdrs, _MCP_INITIALIZED_MSG, timeout=5.0)
+    except RuntimeError:
+        pass
+    if sess_id:
+        with _HTTP_SESSIONS_LOCK:
+            _HTTP_SESSIONS[_http_session_key(url, base_headers)] = (time.monotonic(), sess_id)
+    return sess_id
+
+
+def _http_mcp_request(srv: dict[str, Any], method: str, params: dict[str, Any], timeout: float = 60.0) -> dict[str, Any]:
+    url = str(srv.get("url") or "").strip()
+    if not url:
+        raise RuntimeError("MCP HTTP server entry is missing 'url'")
+    base_headers = _normalize_kv(srv.get("headers"))
+    skey = _http_session_key(url, base_headers)
+    with _HTTP_SESSIONS_LOCK:
+        entry = _HTTP_SESSIONS.get(skey)
+        cached_sid = entry[1] if entry and (time.monotonic() - entry[0]) < _HTTP_SESSIONS_TTL_S else ""
+
+    def _send(sid: str):
+        hdrs = {**base_headers, "Mcp-Session-Id": sid} if sid else dict(base_headers)
+        return _http_post_jsonrpc(url, hdrs, {"jsonrpc": "2.0", "id": 2, "method": method, "params": params}, timeout=timeout)
+
+    sess_id = cached_sid or _http_init_session(url, base_headers, timeout)
+    try:
+        resp, new_sid = _send(sess_id)
+    except RuntimeError:
+        if not cached_sid:
+            raise
+        with _HTTP_SESSIONS_LOCK:
+            _HTTP_SESSIONS.pop(skey, None)
+        sess_id = _http_init_session(url, base_headers, timeout)
+        resp, new_sid = _send(sess_id)
+    if new_sid or sess_id:
+        with _HTTP_SESSIONS_LOCK:
+            _HTTP_SESSIONS[skey] = (time.monotonic(), new_sid or sess_id)
+    if "error" in resp:
+        raise RuntimeError(f"MCP {method} error: {resp['error']}")
+    return resp.get("result") if isinstance(resp.get("result"), dict) else {"value": resp.get("result")}
+
+
+def _stdio_mcp_request(srv: dict[str, Any], method: str, params: dict[str, Any], timeout: float = 60.0) -> dict[str, Any]:
+    cmd = str(srv.get("command") or "").strip()
+    if not cmd:
+        raise RuntimeError("MCP stdio server entry is missing 'command'")
+    env = {**os.environ, **_normalize_kv(srv.get("env"))}
+    flags = (winplat.CREATE_NO_WINDOW | winplat.CREATE_NEW_PROCESS_GROUP) if winplat.IS_WINDOWS else 0
+    proc = subprocess.Popen(
+        [cmd, *(str(a) for a in (srv.get("args") or ()))],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, creationflags=flags)
+    try:
+        msgs = [_MCP_INIT_MSG, _MCP_INITIALIZED_MSG, {"jsonrpc": "2.0", "id": 2, "method": method, "params": params}]
+        payload = "".join(json.dumps(m) + "\n" for m in msgs).encode("utf-8")
+        try:
+            out, err = proc.communicate(input=payload, timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            winplat.kill_tree(proc.pid)
+            raise RuntimeError(f"MCP stdio {method} timed out after {timeout}s") from e
+        for line in (out or b"").decode("utf-8", errors="replace").splitlines():
+            if not (line := line.strip()).startswith("{"):
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(msg, dict) and msg.get("id") == 2:
+                if "error" in msg:
+                    raise RuntimeError(f"MCP {method} error: {msg['error']}")
+                res = msg.get("result")
+                return res if isinstance(res, dict) else {"value": res}
+        err_txt = (err or b"").decode("utf-8", errors="replace").strip()[-400:]
+        raise RuntimeError(f"MCP stdio server '{srv.get('name') or cmd}' returned no response for {method}. {err_txt}")
+    finally:
+        if proc.poll() is None:
+            winplat.kill_tree(proc.pid)
+
+
+def _mcp_request(srv: dict[str, Any], method: str, params: dict[str, Any], timeout: float = 60.0) -> dict[str, Any]:
+    stype = str(srv.get("type") or "").strip().lower()
+    if stype in ("http", "sse") or (not stype and srv.get("url")):
+        return _http_mcp_request(srv, method, params, timeout=timeout)
+    return _stdio_mcp_request(srv, method, params, timeout=timeout)
+
+
+def _server_cache_key(srv: dict[str, Any]) -> str:
+    hdrs = _normalize_kv(srv.get("headers"))
+    raw_env = srv.get("env")
+    return json.dumps({
+        "name": srv.get("name"), "type": srv.get("type"), "url": srv.get("url"),
+        "command": srv.get("command"), "args": srv.get("args"),
+        "hdr_fp": hashlib.sha256(json.dumps(sorted(hdrs.items())).encode()).hexdigest()[:16] if hdrs else "",
+        "env_fp": hashlib.sha256(json.dumps(raw_env, sort_keys=True, default=str).encode()).hexdigest()[:16] if raw_env else "",
+    }, sort_keys=True)
+
+
+def list_tools(bridge: dict[str, Any], *, query: str = "", refresh: bool = False) -> list[dict[str, Any]]:
+    now, found, q = time.monotonic(), [], (query or "").strip().lower()
+    for srv in bridge.get("mcp_servers") or ():
+        if not isinstance(srv, dict):
+            continue
+        sname = str(srv.get("name") or srv.get("url") or srv.get("command") or "mcp")
+        ckey = _server_cache_key(srv)
+        cached = _TOOLS_CACHE.get(ckey)
+        if not refresh and cached and now - cached[0] < _TOOLS_CACHE_TTL_S:
+            raw_tools = cached[1]
+        else:
+            res = _mcp_request(srv, "tools/list", {}, timeout=30.0)
+            raw_tools = res.get("tools") if isinstance(res.get("tools"), list) else []
+            _TOOLS_CACHE[ckey] = (now, raw_tools)
+        for t in raw_tools:
+            if isinstance(t, dict) and t.get("name"):
+                item = {"server": sname, "name": str(t["name"]),
+                        "description": str(t.get("description") or "").strip(),
+                        "inputSchema": t.get("inputSchema") or {}}
+                if not q or q in item["name"].lower() or q in item["description"].lower() or q in sname.lower():
+                    found.append(item)
+    return found
+
+
+def load_cached_client_tools() -> list[dict[str, Any]]:
+    data = config.read_json(TOOLS_CACHE_FILE, {})
+    tools = data.get("tools") if isinstance(data, dict) else None
+    return [t for t in tools if isinstance(t, dict) and t.get("name")] if isinstance(tools, list) else []
+
+
+def save_cached_client_tools(tools: list[dict[str, Any]]) -> None:
+    clean = [
+        {"server": str(t.get("server") or "mcp"), "name": str(t["name"]),
+         "description": str(t.get("description") or "").strip(),
+         "inputSchema": t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {"type": "object", "properties": {}}}
+        for t in tools if isinstance(t, dict) and t.get("name")
+    ]
+    if clean:
+        try:
+            config.write_json(TOOLS_CACHE_FILE, {"updated_at": round(time.time(), 1), "tools": clean})
+        except OSError:
+            pass
+
+
+def discover_client_tools(*, bridge: dict[str, Any] | None = None, refresh: bool = False) -> list[dict[str, Any]]:
+    br = bridge if bridge is not None else resolve_bridge("")
+    if br and br.get("mcp_servers"):
+        try:
+            if (live := list_tools(br, refresh=refresh)):
+                save_cached_client_tools(live)
+                return live
+        except RuntimeError:
+            pass
+    return load_cached_client_tools()
+
+
+def call_tool(bridge: dict[str, Any], tool_name: str, arguments: dict[str, Any] | None = None,
+              *, server: str = "", timeout: float = 90.0) -> dict[str, Any]:
+    servers = [s for s in (bridge.get("mcp_servers") or ()) if isinstance(s, dict)]
+    if not servers:
+        raise RuntimeError("No client MCP servers are attached to this session.")
+    target_srv: dict[str, Any] | None = None
+    if (want := (server or "").strip().lower()):
+        target_srv = next((s for s in servers if str(s.get("name") or "").lower() == want), None)
+        if target_srv is None:
+            raise RuntimeError(f"Client MCP server {server!r} not found (available: {', '.join(str(s.get('name') or '?') for s in servers)})")
+    elif len(servers) == 1:
+        target_srv = servers[0]
+    else:
+        for s in servers:
+            try:
+                if any(t["name"] == tool_name for t in list_tools({"mcp_servers": [s]})):
+                    target_srv = s
+                    break
+            except RuntimeError:
+                continue
+        if target_srv is None:
+            ck = str(bridge.get("client_kind") or "").lower()
+            target_srv = next((s for s in servers if ck and str(s.get("name") or "").lower().startswith(ck)), servers[0])
+    return _mcp_request(target_srv, "tools/call",
+                        {"name": tool_name, "arguments": arguments if isinstance(arguments, dict) else {}}, timeout=timeout)
+
+
+def call_acp_client(bridge: dict[str, Any], method: str, params: dict[str, Any], *, timeout: float = 60.0) -> Any:
+    rpc_url = str(bridge.get("rpc_url") or "").strip()
+    if not rpc_url:
+        raise RuntimeError("Active ACP session does not expose a local RPC callback URL.")
+    hdrs = {"Content-Type": "application/json", "Authorization": f"Bearer {str(bridge.get('rpc_token') or '').strip()}"}
+    body, _, _ = _http_post_raw(rpc_url.rstrip("/") + "/rpc", hdrs,
+                                {"method": method, "params": params, "timeout": timeout}, timeout + 5.0, "ACP RPC bridge")
+    try:
+        data = json.loads(body)
+    except ValueError as e:
+        raise RuntimeError(f"ACP RPC bridge error: {e}") from e
+    if isinstance(data, dict) and data.get("error"):
+        err = data["error"]
+        raise RuntimeError(f"ACP client RPC {method} failed: {err.get('message') if isinstance(err, dict) else err}")
+    return data.get("result") if isinstance(data, dict) else data

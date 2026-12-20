@@ -1,0 +1,584 @@
+"""Chromium discovery, direct CDP helpers, and the 1-tab warm pool."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+import urllib.parse
+from pathlib import Path
+
+from agy_gemini.browser import cdp
+from agy_gemini.core import config, winplat
+
+WARM_SESSION = "agyg-warm"
+_WARM_MAX_AGE = 30 * 60
+_MAX_KEPT_SESSION_TABS = 2
+
+SIGNED_OUT_JS = (
+    'location.hostname === "accounts.google.com" || '
+    '[...document.querySelectorAll("a,button")].some(e => /^sign in$/i.test((e.innerText || "").trim()))'
+)
+EDITOR_READY_JS = (
+    '!!document.querySelector(".ql-editor,'
+    '[role=\\"textbox\\"][aria-label=\\"Ask Gemini\\"],'
+    '[role=\\"textbox\\"][aria-label=\\"Enter a prompt for Gemini\\"]")'
+    ' || location.hostname === "accounts.google.com"'
+)
+VISIBLE_DIALOG_JS = (
+    'const ds=[...document.querySelectorAll(\'[role="dialog"],[aria-modal="true"]\')].filter(el=>{'
+    'const r=el.getBoundingClientRect(),s=getComputedStyle(el);'
+    'return r.width>0&&r.height>0&&s.visibility!=="hidden"&&s.display!=="none"&&s.opacity!=="0";});'
+    'const d=ds.length?ds[ds.length-1]:null;'
+    'const h=d?.querySelector(\'h1,h2,h3,[role="heading"]\');'
+    'const dialog=d?{heading:(h?.innerText||"").trim(),text:(d.innerText||"").trim().slice(0,240)}:null;'
+)
+BANNERS_JS = (
+    'const banners=generating?[]:[...document.querySelectorAll(\'[role="alert"],[role="status"],'
+    '.mat-mdc-snack-bar-container,.mdc-snackbar,[class*="toast"],[class*="banner"],[class*="limit"]\')]'
+    '.filter(el=>{if(el.closest("header,nav"))return false;'
+    'const r=el.getBoundingClientRect(),s=getComputedStyle(el);'
+    'return r.width>0&&r.height>0&&s.visibility!=="hidden"&&s.display!=="none";})'
+    '.map(el=>(el.innerText||"").trim()).filter(Boolean);'
+)
+
+_BROWSER_LOCATIONS = (
+    ("Google/Chrome/Application/chrome.exe", ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")),
+    ("Microsoft/Edge/Application/msedge.exe", ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")),
+    ("BraveSoftware/Brave-Browser/Application/brave.exe", ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")),
+    ("Vivaldi/Application/vivaldi.exe", ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)")),
+    ("Chromium/Application/chrome.exe", ("LOCALAPPDATA",)),
+)
+
+
+def normalize_url(url: str | None) -> str:
+    if not url:
+        return ""
+    p = urllib.parse.urlsplit(str(url).strip())
+    return urllib.parse.urlunsplit((p.scheme, p.netloc, p.path.rstrip("/"), "", ""))
+
+
+def profile_dir() -> Path:
+    raw = (os.environ.get("AGY_GEMINI_BROWSER_PROFILE") or "").strip()
+    return Path(raw).expanduser() if raw else config.BROWSER_PROFILE
+
+
+def browser_args() -> list[str]:
+    return winplat.split_args(os.environ.get("AGY_GEMINI_BROWSER_ARGS", ""))
+
+
+def browser_env() -> dict[str, str]:
+    env = dict(os.environ)
+    if os.environ.get("AGY_GEMINI_STRIP_PROXY") == "1":
+        env = {k: v for k, v in env.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")}
+    return env
+
+
+def browser_session(project: Path, run_key: str | None = None) -> str:
+    base = str(Path(project).resolve())
+    if run_key:
+        return "agyg-" + hashlib.sha1(f"{base}|{run_key}".encode()).hexdigest()[:10]
+    return "agyg-" + hashlib.sha1(base.encode()).hexdigest()[:8]
+
+
+def installed_browsers() -> list[str]:
+    """Distinct installed Chromium-based browsers on Windows in preference order."""
+    found: list[str] = []
+    for rel, env_names in _BROWSER_LOCATIONS:
+        for env_name in env_names:
+            base = os.environ.get(env_name) or ""
+            if base:
+                candidate = os.path.join(base, *rel.split("/"))
+                if os.path.isfile(candidate) and candidate not in found:
+                    found.append(candidate)
+    return found
+
+
+def browser_binary() -> str | None:
+    configured = (os.environ.get("AGY_GEMINI_BROWSER") or "").strip()
+    if configured:
+        expanded = os.path.expandvars(os.path.expanduser(configured.strip("'\"")))
+        return os.path.abspath(expanded) if os.path.isfile(expanded) else shutil.which(expanded)
+    found = installed_browsers()
+    return found[0] if found else None
+
+
+# ---------------------------------------------------------------- CDP helpers
+def _cdp_json(path: str, port: int | None = None, timeout: float = 2.0):
+    p = port if port is not None else config.cdp_port()
+    code, body = config.http_get(f"http://127.0.0.1:{p}{path}", timeout=timeout, bypass_proxy=True)
+    if code != 200:
+        return None
+    try:
+        return json.loads(body)
+    except ValueError:
+        return None
+
+
+def cdp_version(port: int | None = None, timeout: float = 2.0) -> tuple[bool, str]:
+    info = _cdp_json("/json/version", port, timeout)
+    if not isinstance(info, dict) or not info:
+        return False, ""
+    return True, str(info.get("Browser") or "Chromium")
+
+
+def running_headless() -> bool | None:
+    info = _cdp_json("/json/version")
+    if not isinstance(info, dict) or not info:
+        return None
+    return "HeadlessChrome" in str(info.get("User-Agent", "")) or "HeadlessChrome" in str(info.get("Browser", ""))
+
+
+def cdp_up() -> bool:
+    return cdp_version()[0]
+
+
+def cdp_pages(port: int | None = None) -> list[dict]:
+    data = _cdp_json("/json/list", port, 2.5)
+    return [t for t in data if isinstance(t, dict) and t.get("type") == "page"] if isinstance(data, list) else []
+
+
+def close_cdp_target(target_id: str, port: int | None = None) -> None:
+    if target_id:
+        cdp.close_tab(port if port is not None else config.cdp_port(), target_id, timeout=2.5)
+
+
+def close_chat_tabs(chat_url: str | None) -> int:
+    wanted = conversation_id(chat_url or "")
+    if not wanted:
+        return 0
+    hits = [t for t in cdp_pages() if conversation_id(str(t.get("url") or "")) == wanted]
+    for t in hits:
+        close_cdp_target(str(t.get("id") or ""))
+    return len(hits)
+
+
+def open_tab(url: str, session: str = "agyg-open", timeout: int = 30) -> subprocess.CompletedProcess:
+    try:
+        tid, _ = cdp.create_tab(config.cdp_port(), url, timeout=float(timeout))
+        return subprocess.CompletedProcess(["cdp", "tab", "new", url], 0, tid, "")
+    except cdp.CDPError as exc:
+        return subprocess.CompletedProcess(["cdp", "tab", "new", url], 1, "", str(exc))
+
+
+# ---------------------------------------------------------------- Chromium lifecycle
+def ensure_browser(*, visible: bool | None = None) -> None:
+    if cdp_up():
+        return
+    with config.file_lock(config.CACHE_DIR / "browser-start.lock"):
+        if not cdp_up():
+            _launch_browser(visible=visible)
+
+
+def _launch_browser(*, visible: bool | None) -> None:
+    binary = browser_binary()
+    if not binary:
+        configured = (os.environ.get("AGY_GEMINI_BROWSER") or "").strip()
+        if configured:
+            raise RuntimeError(f"configured browser {configured!r} (AGY_GEMINI_BROWSER) was not found")
+        raise RuntimeError("no Chrome/Edge/Brave/Vivaldi found (install one or set AGY_GEMINI_BROWSER)")
+    prof = profile_dir()
+    prof.mkdir(parents=True, exist_ok=True)
+    headless = config.headless_browser_enabled() if visible is None else not visible
+    args = [a for a in browser_args() if a.split("=", 1)[0] != "--headless"]
+    if headless:
+        args.append("--headless")
+    profile_name = (os.environ.get("AGY_GEMINI_BROWSER_PROFILE_DIR") or "Default").strip() or "Default"
+    log_fd = config.open_log_file(config.BROWSER_LOG, 2 * 1024 * 1024)
+    try:
+        proc = winplat.popen_detached(
+            [binary, f"--user-data-dir={prof}", f"--profile-directory={profile_name}",
+             "--remote-debugging-address=127.0.0.1", f"--remote-debugging-port={config.cdp_port()}",
+             "--no-first-run", "--no-default-browser-check", *args, "about:blank"],
+            stdout=subprocess.DEVNULL, stderr=log_fd, stdin=subprocess.DEVNULL, env=browser_env())
+    finally:
+        os.close(log_fd)
+    try:
+        config.write_private(config.BROWSER_PID, str(proc.pid), fsync=False)
+    except OSError:
+        pass
+    for _ in range(60):
+        if cdp_up():
+            return
+        time.sleep(0.5)
+    raise RuntimeError(f"Browser didn't come up on debugging port {config.cdp_port()} (log: {config.BROWSER_LOG})")
+
+
+def stop_browser() -> str:
+    if not config.BROWSER_PID.exists():
+        return "No browser pid recorded (it may have been started outside AGY-Gemini)."
+    pid = config.read_pid(config.BROWSER_PID)
+    if pid and winplat.pid_alive(pid):
+        winplat.kill_tree(pid)
+        winplat.wait_pid_gone(pid, 5)
+        msg = f"Stopped browser process {pid}."
+    else:
+        msg = "The recorded browser process is no longer running."
+    config.BROWSER_PID.unlink(missing_ok=True)
+    return msg
+
+
+# ---------------------------------------------------------------- browser automation wrapper
+class Browser:
+    """Browser tab automation via direct Python CDP WebSocket."""
+
+    def __init__(self, project: Path | None = None, *, session: str | None = None, run_key: str | None = None):
+        self.session = session or browser_session(project if project is not None else Path.cwd(), run_key=run_key)
+        self.port = config.cdp_port()
+        self._cdp: cdp.CDPSession | None = None
+        self.target_id: str = ""
+
+    def attach_target(self, target_id: str) -> bool:
+        ws = cdp.find_target_ws(self.port, target_id) if target_id else None
+        if not ws:
+            return False
+        if self._cdp is not None:
+            self._cdp.close(close_target=False)
+        self._cdp = cdp.CDPSession(self.port, target_id, ws)
+        self.target_id = target_id
+        return True
+
+    def close(self, *, close_target: bool = False) -> None:
+        if self._cdp is not None:
+            self._cdp.close(close_target=close_target)
+            self._cdp = None
+            if close_target:
+                self.target_id = ""
+
+    def activate_composer(self) -> None:
+        if self._cdp is None:
+            return
+        self._cdp.bring_to_front()
+        try:
+            self._cdp.eval(
+                'document.querySelector(".ql-editor,[role=\\"textbox\\"][aria-label=\\"Ask Gemini\\"],'
+                '[role=\\"textbox\\"][aria-label=\\"Enter a prompt for Gemini\\"],'
+                '[role=\\"textbox\\"][aria-label*=\\"Describe\\"]")?.focus()',
+                timeout=5.0, await_promise=False)
+        except cdp.CDPError:
+            pass
+
+    def _run_cdp(self, *args: str, timeout: int = 60) -> str | None:
+        if not args:
+            return ""
+        cmd = args[0]
+        if cmd == "wait" and len(args) == 2 and args[1].isdigit():
+            time.sleep(int(args[1]) / 1000.0)
+            return ""
+        if cmd == "tab" and len(args) >= 2:
+            if args[1] == "new":
+                url = args[2] if len(args) >= 3 else "about:blank"
+                if self._cdp is not None:
+                    self._cdp.close(close_target=False)
+                tid, ws = cdp.create_tab(self.port, url, timeout=min(float(timeout), 20.0))
+                try:
+                    self._cdp = cdp.CDPSession(self.port, tid, ws, timeout=min(float(timeout), 20.0))
+                except Exception:
+                    cdp.close_tab(self.port, tid)
+                    raise
+                self.target_id = tid
+                return ""
+            if args[1] == "close":
+                self.close(close_target=True)
+                return ""
+        if self._cdp is None:
+            return None
+        if cmd == "get" and len(args) >= 2 and args[1] == "url":
+            return self._cdp.get_url()
+        if cmd == "eval" and len(args) >= 2:
+            return json.dumps(self._cdp.eval(args[1], timeout=float(timeout)))
+        if cmd == "snapshot":
+            return self._cdp.snapshot()
+        if cmd == "click" and len(args) >= 2:
+            self._cdp.click(args[1])
+            return ""
+        if cmd == "find" and len(args) >= 4 and args[1] == "text" and args[3] == "click":
+            self._cdp.click_text(args[2])
+            return ""
+        if cmd == "press" and len(args) >= 2:
+            self._cdp.press(args[1])
+            return ""
+        if cmd == "keyboard" and len(args) >= 3 and args[1] == "inserttext":
+            self._cdp.insert_text(args[2])
+            return ""
+        if cmd == "type" and len(args) >= 3:
+            self._cdp.type_into(args[1], args[2])
+            return ""
+        return None
+
+    def run(self, *args: str, check: bool = True, timeout: int = 60) -> str:
+        try:
+            res = self._run_cdp(*args, timeout=timeout)
+            if res is not None:
+                return res
+            if check:
+                raise RuntimeError(f"CDP tab not attached or unsupported command: {' '.join(args[:2])}")
+            return ""
+        except (cdp.CDPError, RuntimeError) as exc:
+            if check:
+                raise RuntimeError(str(exc)) from exc
+            return ""
+
+    def wait_fn(self, js: str, timeout_ms: int) -> None:
+        if self._cdp is None:
+            raise RuntimeError("CDP tab not attached")
+        self._cdp.wait_fn(js, timeout_ms)
+
+    def eval(self, js: str, *, retry: bool = False):
+        if self._cdp is None:
+            return None
+        try:
+            return self._cdp.eval(js, retry=retry)
+        except cdp.CDPError:
+            return None
+
+    def try_ref(self, pattern: str, tries: int = 2, delay: float = 0.5) -> str | None:
+        for i in range(tries):
+            m = re.search(pattern + r'[^\n]*?\bref=(e\d+)', self.run("snapshot", "-i"))
+            if m:
+                return "@" + m.group(1)
+            if i + 1 < tries:
+                time.sleep(delay)
+        return None
+
+    def ref(self, pattern: str, tries: int = 10) -> str:
+        found = self.try_ref(pattern, tries=tries, delay=1.0)
+        if found:
+            return found
+        raise RuntimeError(f"couldn't find {pattern!r} on the page")
+
+    @staticmethod
+    def _allow_click_js_body(prefer_all: bool) -> str:
+        if prefer_all:
+            return (
+                'const btns=[...document.querySelectorAll("button")].filter(b=>!b.disabled);'
+                'const allow=btns.filter(b=>/^(always allow|allow all|allow for this chat)$/i'
+                '.test((b.innerText||"").trim())).pop()||'
+                'btns.filter(b=>/^allow once$/i.test((b.innerText||"").trim())).pop();'
+                'let allowed="";if(allow){allowed=(allow.innerText||"").trim();allow.click();}'
+            )
+        return (
+            'const allow=[...document.querySelectorAll("button")]'
+            '.filter(b=>/^allow once$/i.test((b.innerText||"").trim())&&!b.disabled).pop();'
+            'let allowed="";if(allow){allowed=(allow.innerText||"").trim();allow.click();}'
+        )
+
+    def poll_state(self) -> dict:
+        res = self.eval(
+            '(()=>{' + self._allow_click_js_body(config.auto_allow_all()) +
+            'const stopBtn=!!document.querySelector("button[aria-label*=\\"Stop\\"]");'
+            'const busyEl=[...document.querySelectorAll("[aria-busy=\\"true\\"],mat-progress-bar")].some(el=>{'
+            'if(el.closest("header,nav"))return false;'
+            'const r=el.getBoundingClientRect(),s=getComputedStyle(el);'
+            'return r.width>0&&r.height>0&&s.visibility!=="hidden"&&s.display!=="none";});'
+            'const generating=stopBtn||busyEl;'
+            'const thought=([...document.querySelectorAll("model-thoughts,.thought-content,.thinking-content")].pop()?.innerText||"").trim();'
+            'const reply=([...document.querySelectorAll("message-content")].pop()?.innerText||"");'
+            + BANNERS_JS +
+            'return {url:location.href,allowed,generating,thought,reply,banners};})()',
+            retry=True,
+        )
+        if not isinstance(res, dict):
+            return {"url": "", "allowed": "", "generating": False, "thought": "", "reply": "", "banners": []}
+        allowed_val = res.get("allowed")
+        allowed_str = ("Allow once" if allowed_val else "") if isinstance(allowed_val, bool) else str(allowed_val or "")
+        return {
+            "url": str(res.get("url") or ""), "allowed": allowed_str,
+            "generating": bool(res.get("generating")), "thought": str(res.get("thought") or ""),
+            "reply": str(res.get("reply") or ""),
+            "banners": [str(x) for x in res["banners"]] if isinstance(res.get("banners"), list) else [],
+        }
+
+    def upload_files(self, paths: list[str]) -> bool:
+        if not paths or self._cdp is None:
+            return False
+        try:
+            return self._cdp.set_file_input(paths)
+        except (cdp.CDPError, OSError):
+            return False
+
+
+# ---------------------------------------------------------------- warm tab pool & session tabs
+def read_warm_state() -> dict:
+    data = config.read_json(config.WARM_TAB_FILE, {})
+    return data if isinstance(data, dict) else {}
+
+
+def write_warm_state(data: dict) -> None:
+    config.write_json(config.WARM_TAB_FILE, data, fsync=False)
+
+
+def read_session_tabs() -> dict:
+    data = config.read_json(config.SESSION_TABS_FILE, {})
+    return data if isinstance(data, dict) else {}
+
+
+def write_session_tabs(data: dict) -> None:
+    config.write_json(config.SESSION_TABS_FILE, data, fsync=False)
+
+
+def _is_blank_gemini_url(url: str) -> bool:
+    p = urllib.parse.urlsplit(url or "")
+    return p.netloc.lower() == "gemini.google.com" and bool(re.fullmatch(r"(?:/u/\d+)?/app/?", p.path or ""))
+
+
+def gemini_chat_url(account: str) -> str:
+    return f"https://gemini.google.com/app?authuser={urllib.parse.quote(account)}" if account else "https://gemini.google.com/app"
+
+
+def conversation_id(url: str) -> str | None:
+    m = re.fullmatch(r"https://gemini\.google\.com/(?:u/\d+/)?app/([0-9a-f]+)/?(?:[?#][^\s]*)?", url)
+    return m.group(1) if m else None
+
+
+def claim_warm_tab(account: str = "", owner: str = "") -> bool:
+    if not config.warm_tab_enabled() or not cdp_up():
+        return False
+    want_acct = (account or (os.environ.get("AGY_GEMINI_ACCOUNT") or "").strip()).strip().lower()
+    now = time.time()
+    try:
+        with config.file_lock(config.WARM_TAB_FILE.with_suffix(".lock")):
+            st = read_warm_state()
+            if not st or (st.get("busy") and winplat.pid_alive(int(st.get("pid") or 0))):
+                return False
+            if now - float(st.get("created") or 0) > _WARM_MAX_AGE or (st.get("account") or "").strip().lower() != want_acct:
+                return False
+            tab = next((p for p in cdp_pages() if p.get("id") == str(st.get("target_id") or "")), None)
+            if not tab or not _is_blank_gemini_url(str(tab.get("url") or "")):
+                config.WARM_TAB_FILE.unlink(missing_ok=True)
+                return False
+            st.update({"busy": True, "pid": os.getpid(), "owner": owner or f"pid-{os.getpid()}"})
+            write_warm_state(st)
+            return True
+    except (OSError, TimeoutError, ValueError):
+        return False
+
+
+def claimed_warm_target_id(owner: str = "") -> str:
+    st = read_warm_state()
+    return "" if (not st or (owner and st.get("owner") != owner)) else str(st.get("target_id") or "")
+
+
+def release_warm_tab(*, owner: str = "", discard: bool = False) -> None:
+    try:
+        with config.file_lock(config.WARM_TAB_FILE.with_suffix(".lock")):
+            st = read_warm_state()
+            if not st or (owner and st.get("owner") != owner):
+                return
+            if discard:
+                close_cdp_target(str(st.get("target_id") or ""))
+            config.WARM_TAB_FILE.unlink(missing_ok=True)
+    except (OSError, TimeoutError, ValueError, subprocess.SubprocessError):
+        pass
+
+
+def find_open_chat_target(chat_url: str) -> str | None:
+    cid = conversation_id(chat_url or "")
+    if not cid or not cdp_up():
+        return None
+    return next((str(p.get("id") or "") for p in cdp_pages()
+                 if conversation_id(str(p.get("url") or "")) == cid and p.get("id")), None)
+
+
+def record_session_tab(chat_url: str, target_id: str) -> None:
+    cid = conversation_id(chat_url or "")
+    if not cid or not target_id:
+        return
+    try:
+        with config.file_lock(config.SESSION_TABS_FILE.with_suffix(".lock")):
+            tabs = read_session_tabs()
+            tabs[cid] = {"target_id": target_id, "url": chat_url, "ts": time.time()}
+            if len(tabs) > _MAX_KEPT_SESSION_TABS:
+                oldest = sorted(tabs.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0))
+                for old_cid, info in oldest[:len(tabs) - _MAX_KEPT_SESSION_TABS]:
+                    tabs.pop(old_cid, None)
+                    old_tid = str((info or {}).get("target_id") or "")
+                    if old_tid and old_tid != target_id:
+                        close_cdp_target(old_tid)
+            write_session_tabs(tabs)
+    except (OSError, TimeoutError, ValueError):
+        pass
+
+
+def prune_idle_tabs() -> None:
+    pid = config.read_pid(config.BROWSER_PID)
+    if not pid or not winplat.pid_alive(pid) or not running_headless():
+        return
+    try:
+        with config.file_lock(config.SESSION_TABS_FILE.with_suffix(".lock")):
+            tabs = read_session_tabs()
+            if tabs:
+                now, ttl = time.time(), config.session_tab_ttl()
+                open_ids = {str(p.get("id") or "") for p in cdp_pages()}
+                changed = False
+                for cid, info in list(tabs.items()):
+                    tid, ts = str((info or {}).get("target_id") or ""), float((info or {}).get("ts") or 0)
+                    if not tid or tid not in open_ids:
+                        tabs.pop(cid, None)
+                        changed = True
+                    elif now - ts > ttl:
+                        close_cdp_target(tid)
+                        tabs.pop(cid, None)
+                        changed = True
+                if changed:
+                    write_session_tabs(tabs)
+    except (OSError, TimeoutError, ValueError):
+        pass
+    with config.file_lock(config.WARM_TAB_FILE.with_suffix(".lock")):
+        pages, state = cdp_pages(), read_warm_state()
+        if state.get("busy") and winplat.pid_alive(int(state.get("pid") or 0)):
+            return
+        empty = [p for p in pages if p.get("url") == "about:blank" or _is_blank_gemini_url(str(p.get("url") or ""))]
+        keep = next((p for p in empty if p.get("id") == state.get("target_id")), None)
+        if not keep and len(empty) == len(pages):
+            keep = next((p for p in empty if p.get("url") == "about:blank"), None) or next(iter(empty), None)
+        for tab in empty:
+            if tab is not keep:
+                close_cdp_target(str(tab.get("id") or ""))
+
+
+def prewarm_tab(account: str | None = None, *, sync: bool = False) -> bool:
+    if not config.warm_tab_enabled() or not cdp_up():
+        return False
+    acct = ((os.environ.get("AGY_GEMINI_ACCOUNT") or "").strip() if account is None else account).strip()
+    if not sync:
+        try:
+            argv = [*config.BRIDGE_CMD, "--prewarm", *(["--account", acct] if acct else [])]
+            winplat.popen_detached(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   stdin=subprocess.DEVNULL, env=browser_env())
+            return True
+        except OSError:
+            return False
+    try:
+        with config.file_lock(config.WARM_TAB_FILE.with_suffix(".lock")):
+            st = read_warm_state()
+            if st:
+                if st.get("busy") and winplat.pid_alive(int(st.get("pid") or 0)):
+                    return False
+                tab = next((p for p in cdp_pages() if p.get("id") == st.get("target_id")), None)
+                if tab and _is_blank_gemini_url(str(tab.get("url") or "")):
+                    if (st.get("account") or "").strip().lower() == acct.lower():
+                        return True
+                    close_cdp_target(str(tab["id"]))
+            before = {p.get("id") for p in cdp_pages()}
+            br = Browser(session=WARM_SESSION)
+            br.run("tab", "new", gemini_chat_url(acct), check=False, timeout=30)
+            try:
+                br.wait_fn(EDITOR_READY_JS, 25000)
+                target_id = br.target_id
+                if not target_id:
+                    new_tabs = [p for p in cdp_pages() if p.get("id") not in before and _is_blank_gemini_url(str(p.get("url") or ""))]
+                    if not new_tabs:
+                        return False
+                    target_id = str(new_tabs[-1]["id"])
+            finally:
+                br.close(close_target=False)
+            write_warm_state({"session": WARM_SESSION, "target_id": target_id, "account": acct,
+                              "created": time.time(), "busy": False, "pid": 0, "owner": ""})
+            return True
+    except Exception:
+        return False

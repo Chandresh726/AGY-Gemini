@@ -1,0 +1,492 @@
+"""ACP (Agent Client Protocol) stdio agent built on top of the shared runner."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import datetime
+import json
+import os
+import re
+import sys
+import threading
+import time
+import uuid
+
+from agy_gemini import VERSION
+from agy_gemini.core import config
+from agy_gemini.core.winplat import utf8_stdio
+from agy_gemini.mcp import client_proxy
+from agy_gemini.runtime import chats, runner
+from agy_gemini.runtime.runner import Session, Sink, valid_sid
+
+KIND = {
+    "read_file": "read", "list_files": "search", "search": "search", "glob": "search",
+    "write_file": "edit", "edit_file": "edit", "delete_file": "edit",
+    "run_command": "execute", "submit_answer": "other", "report_progress": "other",
+    "update_plan": "think", "ask_user": "other",
+}
+AGENT_INFO = {"name": "agy-gemini", "title": "AGY-Gemini", "version": VERSION}
+_ACP_IMAGE_EXTS = set(config.MEDIA_EXTS)
+_BRIDGE_LOG_RE = re.compile(r"^\[agy-gemini \d{2}:\d{2}:\d{2}\]\s*")
+_BRIDGE_NOTICE_RE = re.compile(r"rolling over|starting a fresh|usage limit|switched this chat|error:|timed out|no tools", re.I)
+
+out_lock = asyncio.Lock()
+sessions: dict[str, Session] = {}
+_client_info: dict = {}
+_client_capabilities: dict = {}
+_pending_client_calls: dict[int, asyncio.Future] = {}
+_next_client_id = 1000
+_rpc_url = ""
+_rpc_token = ""
+
+
+def available_models() -> list[dict[str, str]]:
+    return config.available_models_for_account()
+
+
+def _detect_client_kind(mcp_servers: list | None = None) -> str:
+    raw = str(_client_info.get("name") or _client_info.get("title") or "").strip().lower()
+    return re.sub(r"[^a-z0-9]+", "-", raw).strip("-") or "generic"
+
+
+def _sync_bridge(s: Session, *, refresh: bool = False) -> None:
+    client_proxy.register_bridge(
+        s.id, cwd=s.cwd, client_kind=s.client_kind, client_capabilities=_client_capabilities,
+        mcp_servers=s.mcp_servers, rpc_url=_rpc_url, rpc_token=_rpc_token)
+    if s.mcp_servers:
+        snap = list(s.mcp_servers)
+        threading.Thread(target=lambda: client_proxy.discover_client_tools(bridge={"mcp_servers": snap}, refresh=refresh), daemon=True).start()
+
+
+async def send(msg: dict) -> None:
+    async with out_lock:
+        sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+
+async def notify(sid: str, update: dict) -> None:
+    await send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": update}})
+
+
+async def text_update(sid: str, kind: str, text: str) -> None:
+    await notify(sid, {"sessionUpdate": kind, "content": {"type": "text", "text": text}})
+
+
+async def _emit_available_commands(sid: str) -> None:
+    await notify(sid, {"sessionUpdate": "available_commands_update",
+                       "availableCommands": [{"name": "new", "description": "Start a fresh Gemini conversation thread (rolls over context)"}]})
+
+
+async def call_client(method: str, params: dict | None = None, timeout: float = 60.0):
+    global _next_client_id
+    _next_client_id += 1
+    cid = _next_client_id
+    fut = asyncio.get_running_loop().create_future()
+    _pending_client_calls[cid] = fut
+    try:
+        await send({"jsonrpc": "2.0", "id": cid, "method": method, "params": params or {}})
+        return await asyncio.wait_for(fut, timeout=timeout)
+    finally:
+        _pending_client_calls.pop(cid, None)
+
+
+def _resolve_client_response(msg: dict) -> bool:
+    cid = msg.get("id")
+    if cid is None or cid not in _pending_client_calls:
+        return False
+    fut = _pending_client_calls.pop(cid)
+    if not fut.done():
+        if msg.get("error") is not None:
+            err = msg["error"]
+            fut.set_exception(RuntimeError(str(err.get("message") if isinstance(err, dict) else err)))
+        else:
+            fut.set_result(msg.get("result"))
+    return True
+
+
+async def _handle_rpc_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    def _reply_bytes(status: str, obj: dict) -> bytes:
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        return f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\nConnection: close\r\n\r\n".encode("ascii") + raw
+
+    try:
+        head = (await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10.0)).decode("utf-8", errors="replace").split("\r\n")
+        req_line = head[0] if head else ""
+        headers = {k.strip().lower(): v.strip() for h in head[1:] if ":" in h for k, v in [h.split(":", 1)]}
+        length = int(headers.get("content-length") or "0")
+        body = await asyncio.wait_for(reader.readexactly(length), timeout=10.0) if length > 0 else b"{}"
+        if not req_line.startswith("POST /rpc "):
+            writer.write(_reply_bytes("404 Not Found", {"error": "not found"}))
+        elif _rpc_token and headers.get("authorization") != f"Bearer {_rpc_token}":
+            writer.write(_reply_bytes("401 Unauthorized", {"error": "unauthorized"}))
+        else:
+            req = json.loads(body.decode("utf-8", errors="replace"))
+            method = str(req.get("method") or "")
+            if not method:
+                writer.write(_reply_bytes("400 Bad Request", {"error": "method is required"}))
+            else:
+                try:
+                    res = await call_client(method, req.get("params") if isinstance(req.get("params"), dict) else {}, float(req.get("timeout") or 60.0))
+                    writer.write(_reply_bytes("200 OK", {"result": res}))
+                except Exception as e:
+                    writer.write(_reply_bytes("200 OK", {"error": {"message": str(e)}}))
+        await writer.drain()
+    except Exception:
+        pass
+    finally:
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+
+async def _start_rpc_server() -> asyncio.AbstractServer | None:
+    global _rpc_url, _rpc_token
+    _rpc_token = uuid.uuid4().hex
+    try:
+        srv = await asyncio.start_server(_handle_rpc_conn, "127.0.0.1", 0)
+        if srv.sockets:
+            _rpc_url = f"http://127.0.0.1:{srv.sockets[0].getsockname()[1]}"
+        return srv
+    except OSError:
+        _rpc_url = ""
+        return None
+
+
+def _image_marker_from_uri(uri: str) -> str:
+    if not uri or not uri.lower().startswith("file://"):
+        return ""
+    local_path = config.file_uri_to_path(uri)
+    if os.path.splitext(local_path)[1].lower() not in _ACP_IMAGE_EXTS:
+        return ""
+    return f'[Attached image "{os.path.basename(local_path)}" is saved at: {local_path}]'
+
+
+def prompt_text(blocks: list) -> str:
+    parts = []
+    for b in blocks or ():
+        if not isinstance(b, dict):
+            continue
+        t = b.get("type")
+        if t == "text":
+            parts.append(str(b.get("text") or "").strip())
+        elif t == "resource":
+            r = b.get("resource", {})
+            uri = str(r.get("uri") or "")
+            parts.append(f'<file uri="{uri}">\n{r["text"]}\n</file>' if "text" in r else (_image_marker_from_uri(uri) or f"(attached: {uri})"))
+        elif t == "resource_link":
+            uri = str(b.get("uri") or "")
+            parts.append(_image_marker_from_uri(uri) or f"(see {uri})")
+        elif t in ("image", "audio") and isinstance(b.get("data"), str):
+            mime = str(b.get("mimeType") or ("audio/wav" if t == "audio" else "image/png")).lower()
+            ext = config.EXT_FOR_MIME.get(mime, ".wav" if t == "audio" else ".png")
+            try:
+                img_dir = config.private_dir(config.TMP_DIR / "acp-images")
+                now = time.time()
+                for entry in img_dir.glob("img-*"):
+                    if now - entry.stat().st_mtime > 3600.0:
+                        entry.unlink(missing_ok=True)
+                img_path = img_dir / f"{t}-{uuid.uuid4().hex[:12]}{ext}"
+                img_path.write_bytes(base64.b64decode(b["data"]))
+                parts.append(f'[Attached {t} "{img_path.name}" is saved at: {img_path}]')
+            except (ValueError, OSError):
+                pass
+    return "\n\n".join(p for p in parts if p).strip()
+
+
+def tool_title(rec: dict) -> tuple[str, list]:
+    tool, a = rec.get("tool", "?"), rec.get("args") or {}
+    if tool == "run_command":
+        return f"$ {a.get('command', '')[:200]}", []
+    if tool in ("search", "glob"):
+        return f"{tool} {a.get('pattern', '')!r} in {a.get('path', '.')}", []
+    if tool == "update_plan":
+        return f"update_plan ({len(a.get('entries') or ())} steps)", []
+    if tool == "ask_user":
+        return f"ask_user: {str(a.get('message') or '')[:120]}", []
+    path = a.get("path") or a.get("cwd")
+    locs = [{"path": path}] if path and (str(path).startswith("/") or re.match(r"^[A-Za-z]:[\\/]", str(path))) else []
+    return f"{tool} {path or ''}".strip(), locs
+
+
+def tool_content(rec: dict) -> list:
+    a, tool = rec.get("args") or {}, rec.get("tool")
+    if tool == "edit_file" and a.get("path"):
+        return [{"type": "diff", "path": a["path"], "oldText": a.get("old_string", ""), "newText": a.get("new_string", "")}]
+    if tool == "write_file" and a.get("path"):
+        return [{"type": "diff", "path": a["path"], "oldText": None, "newText": a.get("content", "")}]
+    return []
+
+
+class ACPSink(Sink):
+    def __init__(self, sid: str) -> None:
+        self.sid, self.error_message, self._last_plan_step = sid, None, ""
+
+    async def progress(self, line: str) -> None:
+        is_prog, body = runner.strip_progress(line)
+        if not is_prog and _BRIDGE_LOG_RE.match(body) and not _BRIDGE_NOTICE_RE.search(body):
+            return
+        await text_update(self.sid, "agent_thought_chunk", body + ("\n\n" if is_prog else "\n"))
+
+    async def update(self, text: str) -> None:
+        if (cleaned := (text or "").strip()):
+            await text_update(self.sid, "agent_message_chunk", cleaned + "\n\n")
+
+    async def tool_start(self, rec: dict) -> None:
+        if rec.get("tool") == "update_plan":
+            entries = [
+                {"content": str(item["content"]),
+                 "status": s if (s := str(item.get("status") or "pending").lower()) in ("pending", "in_progress", "completed") else "pending",
+                 "priority": pr if (pr := str(item.get("priority") or "medium").lower()) in ("high", "medium", "low") else "medium"}
+                for item in ((rec.get("args") or {}).get("entries") or ())
+                if isinstance(item, dict) and item.get("content")
+            ]
+            if entries:
+                await notify(self.sid, {"sessionUpdate": "plan", "entries": entries})
+                done = sum(1 for e in entries if e["status"] == "completed")
+                active = next((e["content"] for e in entries if e["status"] == "in_progress"), "")
+                note = f"{active} ({done}/{len(entries)} done)" if active else (f"All {len(entries)} steps completed" if done == len(entries) else "")
+                if note and note != self._last_plan_step:
+                    self._last_plan_step = note
+                    await text_update(self.sid, "agent_thought_chunk", f"[plan] {note}\n")
+        title, locs = tool_title(rec)
+        await notify(self.sid, {
+            "sessionUpdate": "tool_call", "toolCallId": f"agyg-{rec.get('id')}", "title": title,
+            "kind": KIND.get(rec.get("tool"), "other"), "status": "in_progress",
+            "locations": locs, "content": tool_content(rec), "rawInput": rec.get("args"),
+        })
+
+    async def tool_end(self, rec: dict) -> None:
+        preview = rec.get("preview") or ""
+        content = [{"type": "content", "content": {"type": "text", "text": preview}}] if preview else []
+        await notify(self.sid, {
+            "sessionUpdate": "tool_call_update", "toolCallId": f"agyg-{rec.get('id')}",
+            "status": "completed" if rec.get("ok") else "failed",
+            **({"content": content} if rec.get("tool") not in ("edit_file", "write_file") else {}),
+            "rawOutput": {"preview": preview},
+        })
+
+    async def answer(self, text: str, chat: str | None) -> None:
+        body = text.strip() or "(The model returned an empty answer.)"
+        if chat:
+            if config.effective_setting("AGY_GEMINI_CHAT_FOOTER", "0")[0].strip().lower() in ("1", "true", "yes"):
+                body += f"\n\n---\nChat: {chat}"
+            else:
+                await text_update(self.sid, "agent_thought_chunk", f"Chat: {chat}")
+        await text_update(self.sid, "agent_message_chunk", body)
+
+    async def failed(self, code: int, hint: str, stderr_tail: list[str], partial: str) -> None:
+        self.error_message = hint if code == runner.GOOGLE_VERIFICATION_EXIT else (
+            f"Bridge failed (exit {code}: {hint}). Run `agy-gemini doctor` in a terminal to check the setup.\n\n```\n" + "\n".join(stderr_tail) + "\n```"
+        )
+        if partial.strip():
+            await text_update(self.sid, "agent_message_chunk", partial.strip())
+
+
+def _ensure_server_running() -> bool:
+    from agy_gemini.cli import commands
+    return commands.ensure_server_running()
+
+
+async def handle(msg: dict) -> None:
+    mid, method, p = msg.get("id"), msg.get("method"), msg.get("params") or {}
+    if not isinstance(p, dict):
+        p = {}
+    redacted = {k: (f"<{len(v)} servers>" if k == "mcpServers" and isinstance(v, list) else v) for k, v in p.items() if k != "prompt"}
+    config.debug(f"<- {method} {json.dumps(redacted)[:300]}")
+
+    async def reply(result=None, error=None) -> None:
+        if mid is not None:
+            await send({"jsonrpc": "2.0", "id": mid, **({"error": error} if error else {"result": result})})
+
+    try:
+        if "sessionId" in p and not valid_sid(p["sessionId"]):
+            return await reply(error={"code": -32602, "message": "invalid sessionId"})
+        if method == "initialize":
+            _client_info.clear()
+            if isinstance(p.get("clientInfo"), dict):
+                _client_info.update(p["clientInfo"])
+            _client_capabilities.clear()
+            if isinstance(p.get("clientCapabilities"), dict):
+                _client_capabilities.update(p["clientCapabilities"])
+            await reply({
+                "protocolVersion": 1, "authMethods": [], "agentInfo": AGENT_INFO,
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "promptCapabilities": {"image": True, "audio": True, "embeddedContext": True},
+                    "mcpCapabilities": {"http": True, "sse": False},
+                    "sessionCapabilities": {"list": {}, "resume": {}, "close": {}, "delete": {}, "title": {}},
+                },
+            })
+        elif method == "authenticate":
+            await reply({})
+        elif method == "session/new":
+            sid, model = "agyg-" + uuid.uuid4().hex[:12], config.current_default_model()
+            mcp_servers = [m for m in (p.get("mcpServers") or ()) if isinstance(m, dict)]
+            s = Session(id=sid, cwd=p.get("cwd") or os.getcwd(), model=model, started=False,
+                        client_kind=_detect_client_kind(mcp_servers), mcp_servers=mcp_servers)
+            sessions[sid] = s
+            s.save()
+            _sync_bridge(s)
+            await reply({"sessionId": sid, "models": {"currentModelId": model, "availableModels": available_models()}})
+            await _emit_available_commands(sid)
+        elif method in ("session/load", "session/resume", "unstable_resumeSession"):
+            sid = p.get("sessionId")
+            s = sessions.get(sid)
+            if not s or not s.proc:
+                s = Session.load(sid, p.get("cwd"))
+            if isinstance(p.get("mcpServers"), list):
+                s.mcp_servers = [m for m in p["mcpServers"] if isinstance(m, dict)]
+            s.client_kind = _detect_client_kind(s.mcp_servers)
+            sessions[s.id] = s
+            _sync_bridge(s)
+            await reply({"models": {"currentModelId": s.model, "availableModels": available_models()}})
+            await _emit_available_commands(s.id)
+        elif method == "session/list":
+            want_cwd = os.path.normcase(os.path.normpath(str(p.get("cwd") or ""))) if p.get("cwd") else ""
+            items = []
+            for fp in chats._iter_session_files():
+                if not valid_sid(fp.stem):
+                    continue
+                try:
+                    st, data = fp.stat(), json.loads(fp.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                scwd = str(data.get("cwd") or "")
+                if want_cwd and os.path.normcase(os.path.normpath(scwd)) != want_cwd:
+                    continue
+                entry = {"sessionId": fp.stem, "cwd": scwd,
+                         "updatedAt": datetime.datetime.fromtimestamp(st.st_mtime, tz=datetime.timezone.utc).isoformat(),
+                         **({"title": str(data["title"])} if data.get("title") else {})}
+                items.append(entry)
+            await reply({"sessions": items[:100]})
+        elif method in ("session/close", "session/delete"):
+            sid = p.get("sessionId")
+            if (s := sessions.pop(sid, None)):
+                runner.cancel(s)
+            client_proxy.unregister_bridge(str(sid or ""))
+            if method == "session/delete" and sid and valid_sid(sid):
+                if config.auto_delete_chats_enabled():
+                    try:
+                        saved = config.read_json(config.SESS_DIR / f"{sid}.json", None)
+                        payload = saved if isinstance(saved, dict) else (
+                            {"chat": s.chat, "prior_chats": s.prior_chats, "chat_account": s.chat_account or s.account or ""} if s else None
+                        )
+                        if payload:
+                            chats.enqueue_session_chats(payload, reason="session_delete")
+                        chats.spawn_drain_background()
+                    except OSError:
+                        pass
+                for suffix in (".json", ".lock"):
+                    (config.SESS_DIR / f"{sid}{suffix}").unlink(missing_ok=True)
+            await reply({})
+        elif method == "session/set_title":
+            sid = p.get("sessionId")
+            s = sessions.get(sid) or (Session.load(sid, None) if Session.exists(sid) else None)
+            if not s:
+                return await reply(error={"code": -32602, "message": "unknown session"})
+            title = str(p.get("title") or "").strip()[:200]
+            with config.file_lock(config.SESS_DIR / f"{s.id}.lock", blocking=False):
+                s = sessions[s.id] = Session.load(s.id, s.cwd)
+                s.title = title
+                s.save()
+            await reply({})
+            await notify(s.id, {"sessionUpdate": "session_info_update", "title": title})
+        elif method == "session/set_model":
+            s = sessions.get(p.get("sessionId"))
+            if not s:
+                return await reply(error={"code": -32602, "message": "unknown session"})
+            if p.get("modelId") not in ({m["modelId"] for m in available_models()} | set(config.VALID_MODELS)):
+                return await reply(error={"code": -32602, "message": f"unknown model {p.get('modelId')}"})
+            with config.file_lock(config.SESS_DIR / f"{s.id}.lock", blocking=False):
+                prev_mcp, prev_kind = s.mcp_servers, s.client_kind
+                s = sessions[s.id] = Session.load(s.id, s.cwd)
+                s.mcp_servers, s.client_kind, s.model = prev_mcp, prev_kind, p["modelId"]
+                s.save()
+            await reply({})
+        elif method == "session/prompt":
+            sid = p.get("sessionId")
+            s = sessions.get(sid) or (Session.load(sid, None) if Session.exists(sid) else None)
+            if not s:
+                return await reply(error={"code": -32602, "message": "unknown session"})
+            sessions[sid] = s
+            if s.proc:
+                return await reply(error={"code": -32000, "message": "a task is already running in this session"})
+            text = prompt_text(p.get("prompt"))
+            if not text.strip():
+                return await reply({"stopReason": "end_turn"})
+            with config.file_lock(config.SESS_DIR / f"{sid}.lock", blocking=False):
+                prev_mcp, prev_kind = s.mcp_servers, s.client_kind
+                s = sessions[sid] = Session.load(sid, s.cwd)
+                s.mcp_servers, s.client_kind = prev_mcp, prev_kind or _detect_client_kind(prev_mcp)
+                _sync_bridge(s)
+                if not await asyncio.to_thread(_ensure_server_running):
+                    return await reply(error={"code": -32000, "message": "AGY-Gemini MCP server did not start. Run agy-gemini doctor for details."})
+                sink = ACPSink(sid)
+                stop_reason = await runner.run_turn(s, text, sink, persistent_chat=True, defer_housekeeping=True, skip_local_health=True)
+            if sink.error_message:
+                return await reply(error={"code": -32000, "message": sink.error_message})
+            await reply({"stopReason": stop_reason})
+        elif method == "session/cancel":
+            if (s := sessions.get(p.get("sessionId"))):
+                runner.cancel(s)
+        elif mid is not None:
+            await reply(error={"code": -32601, "message": f"method not found: {method}"})
+    except BlockingIOError:
+        await reply(error={"code": -32000, "message": "a task is already running in this session"})
+    except Exception as e:
+        await reply(error={"code": -32603, "message": f"{type(e).__name__}: {e}"})
+
+
+async def _serve() -> None:
+    rpc_srv, pending = await _start_rpc_server(), set()
+    try:
+        while (line := await asyncio.to_thread(sys.stdin.readline)):
+            if not (line := line.strip()):
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            if "method" not in msg:
+                _resolve_client_response(msg)
+                continue
+            t = asyncio.create_task(handle(msg))
+            pending.add(t)
+            t.add_done_callback(pending.discard)
+    finally:
+        for s in list(sessions.values()):
+            runner.cancel(s)
+            client_proxy.unregister_bridge(s.id)
+        for fut in list(_pending_client_calls.values()):
+            if not fut.done():
+                fut.cancel()
+        _pending_client_calls.clear()
+        if pending:
+            _, not_done = await asyncio.wait(pending, timeout=5)
+            for t in not_done:
+                t.cancel()
+        if rpc_srv is not None:
+            rpc_srv.close()
+            try:
+                await rpc_srv.wait_closed()
+            except Exception:
+                pass
+
+
+def serve() -> None:
+    utf8_stdio()
+    try:
+        asyncio.run(_serve())
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    serve()

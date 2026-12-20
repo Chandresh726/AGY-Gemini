@@ -1,0 +1,698 @@
+"""Tests for pure helper functions in agy_gemini.bridge."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import tests  # noqa: F401
+from agy_gemini.browser import chrome as browser
+from agy_gemini.cli import commands
+from agy_gemini.core import config
+from agy_gemini.runtime import bridge
+
+
+class TestBridgeHelpers(unittest.TestCase):
+    def test_prompt_text_sandbox_and_full_modes(self) -> None:
+        ws = Path(r"C:\fake\ws")
+        proj = ws / "proj"
+        with mock.patch.object(config, "sandbox_root", return_value=str(ws)), \
+             mock.patch.object(config, "to_model_path", return_value="/workspace/proj"):
+            one_shot = bridge.prompt_text(proj, "q1", "Check tests", window=0)
+            self.assertEqual(one_shot, "[q1 | project: /workspace/proj | submit_answer]\n\nCheck tests")
+            self.assertNotIn("window=", one_shot)
+
+            windowed = bridge.prompt_text(proj, "q1", "Check tests", window=15)
+            self.assertIn("window=15m", windowed)
+            self.assertIn("submit_answer", windowed)
+
+        with mock.patch.object(config, "sandbox_root", return_value=None), \
+             mock.patch.object(config, "to_model_path", return_value=str(proj)):
+            full = bridge.prompt_text(proj, "q2", "Hi", window=0)
+            self.assertIn(proj.as_posix(), full)
+            self.assertNotIn("AppContainer", full)
+
+    def test_chat_url(self) -> None:
+        self.assertEqual(browser.gemini_chat_url(""), "https://gemini.google.com/app")
+        self.assertEqual(
+            browser.gemini_chat_url("user+1@example.com"),
+            "https://gemini.google.com/app?authuser=user%2B1%40example.com",
+        )
+
+    def test_picker_mode_and_matching(self) -> None:
+        snap = 'button "Open mode picker, currently Gemini Pro" [ref=e12]'
+        self.assertEqual(bridge._read_picker_mode(snap), "Gemini Pro")
+        snap_new = 'button "Selected model: Pro" [ref=e12]'
+        self.assertEqual(bridge._read_picker_mode(snap_new), "Pro")
+        self.assertTrue(bridge._mode_matches("Gemini Pro", "Deeper analysis", "Pro"))
+        self.assertTrue(bridge._mode_matches("Fast", "fast"))
+        self.assertFalse(bridge._mode_matches("Auto", "Deeper analysis", "Pro"))
+        self.assertFalse(bridge._mode_matches("", "Fast"))
+
+    def test_detect_upgrade_modal(self) -> None:
+        snap = 'heading "Unlock more with Google AI Pro" [ref=e1]\nbutton "Not now" [ref=e7]\nbutton "Upgrade" [ref=e8]'
+        found, ref = bridge._detect_upgrade_modal(snap)
+        self.assertTrue(found)
+        self.assertEqual(ref, "@e7")
+
+        found2, ref2 = bridge._detect_upgrade_modal("", {"heading": "Unlock Deep", "text": "Upgrade now"})
+        self.assertTrue(found2)
+        self.assertIsNone(ref2)
+
+        found3, ref3 = bridge._detect_upgrade_modal('button "Send message" [ref=e3]', None)
+        self.assertFalse(found3)
+        self.assertIsNone(ref3)
+
+    def test_extract_limit_message(self) -> None:
+        msg = bridge.extract_limit_message("Banner: You've reached your limit until 5:00 PM. Other text.")
+        self.assertIsNotNone(msg)
+        self.assertIn("limit", msg.lower())
+
+        msg_reply = bridge.extract_limit_message(reply="Sorry, you've reached your usage limit for today.")
+        self.assertIsNotNone(msg_reply)
+
+        self.assertIsNone(bridge.extract_limit_message("All systems operational."))
+        self.assertIsNone(bridge.extract_limit_message(reply="Here is a very long normal answer. " * 30))
+
+    def test_dismiss_apps_promo_with_not_now(self) -> None:
+        br = mock.Mock()
+        br.ref.return_value = "@e1"
+        with mock.patch.object(bridge, "_visible_dialog", return_value={"text": "Upgrade your plan. Not now"}):
+            bridge._dismiss_apps_promo(br)
+        br.run.assert_not_called()
+        with mock.patch.object(bridge, "_visible_dialog", return_value={
+            "text": "Get quick info from your email, calendar and photos. Not now. Try it."
+        }):
+            bridge._dismiss_apps_promo(br)
+        br.ref.assert_called_once_with(r'button "Not now"')
+        br.run.assert_called_once_with("click", "@e1")
+
+    def test_enter_task_mode_retries_with_fresh_button(self) -> None:
+        br = mock.Mock()
+        br.wait_fn.side_effect = [RuntimeError("first click did not select Task"), None]
+        br.eval.return_value = False
+        br.ref.return_value = "@e2"
+        with mock.patch.object(bridge, "_dismiss_apps_promo") as dismiss:
+            bridge._enter_task_mode(br, "@e1")
+        self.assertEqual(br.run.call_args_list, [mock.call("click", "@e1"), mock.call("click", "@e2")])
+        dismiss.assert_called_once_with(br)
+
+    def test_no_tools_regex_escapes_connector_name(self) -> None:
+        rx = bridge.no_tools_re("AGY.Gemini+Test")
+        self.assertTrue(rx.search("I don't have access to AGY.Gemini+Test tools in this chat."))
+        self.assertFalse(rx.search("I don't have access to AGYXGemini+Test tools."))
+
+    def test_norm_url_strips_query_and_slash(self) -> None:
+        self.assertEqual(
+            bridge._norm_url("https://gemini.google.com/u/1/app/abc123/?authuser=me@example.com"),
+            "https://gemini.google.com/u/1/app/abc123",
+        )
+        self.assertEqual(bridge._norm_url("https://gemini.google.com/app?hl=en"), "https://gemini.google.com/app")
+        self.assertEqual(bridge._norm_url(""), "")
+
+    def test_git_exclude_path_supports_worktree_git_file(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="agyg-wt-"))
+        try:
+            # Normal repo
+            repo = tmp / "repo"
+            (repo / ".git" / "info").mkdir(parents=True)
+            self.assertEqual(bridge._git_exclude_path(repo), repo / ".git" / "info" / "exclude")
+
+            # Git worktree where .git is a file pointing at gitdir
+            wt = tmp / "wt"
+            wt.mkdir()
+            real_gitdir = repo / ".git" / "worktrees" / "wt"
+            (real_gitdir / "info").mkdir(parents=True)
+            (wt / ".git").write_text(f"gitdir: {real_gitdir}\n", encoding="utf-8")
+            self.assertEqual(bridge._git_exclude_path(wt), real_gitdir / "info" / "exclude")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_health_check_requires_agy_gemini_app_id(self) -> None:
+        with mock.patch.object(config, "http_get", return_value=(200, '{"ok": true, "workspace": "/mnt/c/dev"}')):
+            self.assertFalse(config.http_health_ok("http://127.0.0.1:8791/health", 2.0,
+                                                   use_proxy=False, expect_app="agy-gemini"))
+            self.assertIsNone(commands.server_health(8791))
+        with mock.patch.object(config, "http_get",
+                               return_value=(200, '{"ok": true, "app": "agy-gemini", "mode": "sandbox"}')):
+            self.assertTrue(config.http_health_ok("http://127.0.0.1:8791/health", 2.0,
+                                                  use_proxy=False, expect_app="agy-gemini"))
+            self.assertEqual(commands.server_health(8791)["app"], "agy-gemini")
+
+    def test_browser_poll_state_parses_combined_eval(self) -> None:
+        br = bridge.Browser(session="test-poll")
+        with mock.patch.object(br, "eval", return_value={
+            "url": "https://gemini.google.com/app/deadbeef",
+            "allowed": "Always allow",
+            "generating": False,
+            "thought": "Checking files...",
+            "reply": "Done",
+            "banners": ["Notice"],
+        }):
+            st = br.poll_state()
+        self.assertEqual(st["url"], "https://gemini.google.com/app/deadbeef")
+        self.assertEqual(st["allowed"], "Always allow")
+        self.assertFalse(st["generating"])
+        self.assertEqual(st["thought"], "Checking files...")
+        self.assertEqual(st["reply"], "Done")
+        self.assertEqual(st["banners"], ["Notice"])
+
+    def test_allow_click_js_preference(self) -> None:
+        js_all = bridge.Browser._allow_click_js_body(True)
+        self.assertIn("always allow", js_all)
+        self.assertIn("allow all", js_all)
+        self.assertIn("allow once", js_all)
+        js_once = bridge.Browser._allow_click_js_body(False)
+        self.assertNotIn("always allow", js_once)
+        self.assertIn("allow once", js_once)
+
+    def test_parallel_same_repo_browser_sessions_and_state(self) -> None:
+        proj = Path(r"C:\fake\repo")
+        s1 = browser.browser_session(proj, run_key="100-a")
+        s2 = browser.browser_session(proj, run_key="100-b")
+        self.assertNotEqual(s1, s2)
+        self.assertEqual(browser.browser_session(proj), browser.browser_session(proj))
+
+        st: dict = {}
+        bridge._save_turn_session(st, "q1", {"id": "id1", "chat": "https://gemini.google.com/app/111"}, update_shared=False)
+        bridge._save_turn_session(st, "q2", {"id": "id2", "chat": "https://gemini.google.com/app/222"}, update_shared=False)
+        self.assertEqual(bridge._turn_session(st, "q1")["chat"], "https://gemini.google.com/app/111")
+        self.assertEqual(bridge._turn_session(st, "q2")["chat"], "https://gemini.google.com/app/222")
+
+    def test_emit_progress_delta_buffers_until_boundary(self) -> None:
+        cur, chunk = bridge._emit_progress_delta("", "Checking")
+        self.assertEqual((cur, chunk), ("", ""))
+
+        full = "Reading inbox.py and bridge.py to verify follow-up delivery."
+        cur, chunk = bridge._emit_progress_delta("", full)
+        self.assertEqual(cur, full)
+        self.assertEqual(chunk, full)
+
+        # Repeated poll with unchanged text emits nothing
+        cur2, chunk2 = bridge._emit_progress_delta(cur, full)
+        self.assertEqual(chunk2, "")
+
+        # Flush emits short trailing fragments cleanly
+        cur3, chunk3 = bridge._emit_progress_delta(cur2, full + " Done")
+        self.assertEqual(chunk3, "")
+        cur4, chunk4 = bridge._emit_progress_delta(cur2, full + " Done", flush=True)
+        self.assertEqual(chunk4, "Done")
+
+    def test_warm_tab_claim_contention_and_disable(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="agyg-warm-"))
+        wt_file = tmp / "warm-tab.json"
+        try:
+            import time
+            pages = [{"id": "T1", "type": "page", "url": "https://gemini.google.com/app"}]
+            with mock.patch.object(config, "WARM_TAB_FILE", wt_file), \
+                 mock.patch.object(browser, "cdp_up", return_value=True), \
+                 mock.patch.object(browser, "cdp_pages", return_value=pages):
+                browser.write_warm_state({
+                    "session": browser.WARM_SESSION,
+                    "target_id": "T1",
+                    "account": "a@example.com",
+                    "created": time.time(),
+                    "busy": False,
+                    "pid": 0,
+                    "owner": "",
+                })
+                # Disabled via config
+                with mock.patch.object(config, "warm_tab_enabled", return_value=False):
+                    self.assertFalse(bridge.claim_warm_tab("a@example.com", owner="r1"))
+                # Wrong account rejected
+                self.assertFalse(bridge.claim_warm_tab("other@example.com", owner="r1"))
+                # First matching claim succeeds; concurrent second claim sees busy=True
+                self.assertTrue(bridge.claim_warm_tab("a@example.com", owner="r1"))
+                self.assertFalse(bridge.claim_warm_tab("a@example.com", owner="r2"))
+                # Release clears slot
+                bridge.release_warm_tab(owner="r2", discard=False)
+                self.assertTrue(wt_file.exists())
+                bridge.release_warm_tab(owner="r1", discard=False)
+                self.assertFalse(wt_file.exists())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_idle_pruning_keeps_warm_target_and_conversation(self) -> None:
+        pages = [
+            {"id": "warm", "url": "https://gemini.google.com/app"},
+            {"id": "spare", "url": "https://gemini.google.com/app"},
+            {"id": "empty", "url": "about:blank"},
+            {"id": "chat", "url": "https://gemini.google.com/app/abc123"},
+        ]
+        with mock.patch.object(config, "read_pid", return_value=123), \
+             mock.patch.object(browser.winplat, "pid_alive", return_value=True), \
+             mock.patch.object(browser, "running_headless", return_value=False) as headless, \
+             mock.patch.object(browser, "cdp_pages", return_value=pages), \
+             mock.patch.object(browser, "read_warm_state", return_value={"target_id": "warm"}), \
+             mock.patch.object(browser, "close_cdp_target") as close:
+            browser.prune_idle_tabs()
+            close.assert_not_called()
+            headless.return_value = True
+            browser.prune_idle_tabs()
+        self.assertEqual(close.call_args_list, [mock.call("spare"), mock.call("empty")])
+
+    def test_parse_picker_modes_formats_names_and_filters_locked(self) -> None:
+        raw = [
+            {"label": "Auto", "sublabel": "Adapts to your needs", "locked": False},
+            {"label": "Everyday help", "sublabel": "Flash", "locked": False},
+            {"label": "Deeper analysis", "sublabel": "Pro", "locked": False},
+            {"label": "Code and complex work", "sublabel": "Coder", "locked": True},
+            {"label": "Ultra research", "sublabel": "Research", "locked": False},
+        ]
+        catalog = bridge.parse_picker_modes(raw)
+        by_id = {m["id"]: m for m in catalog}
+        self.assertEqual(by_id["auto"]["display_name"], "Auto")
+        self.assertEqual(by_id["fast"]["display_name"], "Flash (Everyday help)")
+        self.assertEqual(by_id["deep"]["display_name"], "Pro (Deeper analysis)")
+        self.assertEqual(by_id["code"]["display_name"], "Coder (Code and complex work)")
+        self.assertTrue(by_id["code"]["locked"])
+        self.assertEqual(by_id["research"]["display_name"], "Research (Ultra research)")
+
+        tmp = Path(tempfile.mkdtemp(prefix="agyg-models-"))
+        acct_file = tmp / "accounts.json"
+        try:
+            acct_file.write_text(json.dumps({
+                "me@example.com": {"modes_catalog": catalog, "plan": "paid"}
+            }), encoding="utf-8")
+            with mock.patch.object(config, "ACCOUNT_CACHE", acct_file):
+                models = config.available_models_for_account("me@example.com")
+                ids = [m["modelId"] for m in models]
+                names = {m["modelId"]: m["name"] for m in models}
+                self.assertEqual(ids, ["deep", "fast", "auto", "research"])
+                self.assertNotIn("best", ids)  # synthetic best removed
+                self.assertNotIn("code", ids)  # locked entry excluded
+                self.assertEqual(names["deep"], "Pro (Deeper analysis)")
+                self.assertEqual(names["fast"], "Flash (Everyday help)")
+                self.assertEqual(names["auto"], "Auto")
+                self.assertEqual(names["research"], "Research (Ultra research)")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_submit_prompt_verifies_retries_send_and_reports_state(self) -> None:
+        # 1. Accepted immediately on Enter -> does NOT click Send button.
+        br = mock.Mock()
+        states_ok = [
+            {"url": "https://gemini.google.com/app", "composer": "=== Question q1 === hi",
+             "generating": False, "canSend": True, "dialog": None, "banners": []},
+            {"url": "https://gemini.google.com/app/deadbeef", "composer": "",
+             "generating": True, "canSend": False, "dialog": None, "banners": []},
+        ]
+        br.eval.side_effect = states_ok
+        with mock.patch.object(bridge.time, "sleep", return_value=None):
+            url = bridge._submit_prompt(br, qid="q1", resume_chat=False, timeout_s=10)
+        self.assertEqual(url, "https://gemini.google.com/app/deadbeef")
+        br.run.assert_called_once_with("press", "Enter")
+
+        # 2. Prompt stuck in composer -> retries once via real Send button click, then succeeds.
+        br2 = mock.Mock()
+        unsent = {"url": "https://gemini.google.com/app", "composer": "=== Question q2 === hi",
+                  "generating": False, "canSend": True, "dialog": None, "banners": []}
+        sent = {"url": "https://gemini.google.com/app/cafebabe", "composer": "",
+                "generating": True, "canSend": False, "dialog": None, "banners": []}
+        br2.eval.side_effect = [unsent, unsent, sent]
+        br2.try_ref.return_value = "@e22"
+        clock = {"t": 0.0}
+        def fake_mono() -> float:
+            clock["t"] += 4.0
+            return clock["t"]
+        with mock.patch.object(bridge.time, "sleep", return_value=None), \
+             mock.patch.object(bridge.time, "monotonic", side_effect=fake_mono):
+            url2 = bridge._submit_prompt(br2, qid="q2", resume_chat=False, timeout_s=20)
+        self.assertEqual(url2, "https://gemini.google.com/app/cafebabe")
+        self.assertIn(mock.call("click", "@e22"), br2.run.call_args_list)
+
+        # 3. Cleared composer but Gemini never starts -> clear diagnostic BridgeError.
+        br3 = mock.Mock()
+        cleared = {"url": "https://gemini.google.com/app", "composer": "",
+                   "generating": False, "canSend": False, "dialog": None, "banners": ["Something went wrong"]}
+        br3.eval.side_effect = [unsent, cleared]
+        clock3 = {"t": 0.0}
+        def fake_mono3() -> float:
+            clock3["t"] += 30.0
+            return clock3["t"]
+        with mock.patch.object(bridge.time, "sleep", return_value=None), \
+             mock.patch.object(bridge.time, "monotonic", side_effect=fake_mono3):
+            with self.assertRaises(bridge.BridgeError) as ctx:
+                bridge._submit_prompt(br3, qid="q3", resume_chat=False, timeout_s=10)
+        self.assertIn("Prompt cleared from composer", str(ctx.exception))
+        self.assertIn("Something went wrong", str(ctx.exception))
+
+        # 4. Usage limit banner -> fails immediately with UsageLimitError.
+        br4 = mock.Mock()
+        limited = {"url": "https://gemini.google.com/app", "composer": "",
+                   "generating": False, "canSend": False, "dialog": None,
+                   "banners": ["You've reached your usage limit for today."]}
+        br4.eval.side_effect = [unsent, limited]
+        with mock.patch.object(bridge.time, "sleep", return_value=None):
+            with self.assertRaises(bridge.UsageLimitError):
+                bridge._submit_prompt(br4, qid="q4", resume_chat=False, timeout_s=60)
+
+        # 5. Coordinate Send click does not submit -> falls back once to DOM _CLICK_SEND_JS.
+        br5 = mock.Mock()
+        br5.eval.side_effect = [unsent, unsent, unsent, True, sent]
+        br5.try_ref.return_value = "@e22"
+        clock5 = {"t": 0.0}
+        def fake_mono5() -> float:
+            clock5["t"] += 4.0
+            return clock5["t"]
+        with mock.patch.object(bridge.time, "sleep", return_value=None), \
+             mock.patch.object(bridge.time, "monotonic", side_effect=fake_mono5):
+            url5 = bridge._submit_prompt(br5, qid="q5", resume_chat=False, timeout_s=40)
+        self.assertEqual(url5, "https://gemini.google.com/app/cafebabe")
+        br5.activate_composer.assert_called_once()
+        self.assertIn(mock.call("click", "@e22"), br5.run.call_args_list)
+        self.assertIn(mock.call(bridge._CLICK_SEND_JS), br5.eval.call_args_list)
+        self.assertIn('aria-disabled', bridge._SUBMIT_STATE_JS)
+        self.assertIn('aria-disabled', bridge._CLICK_SEND_JS)
+
+    def test_selectors_connector_retry_paste_and_size_guard(self) -> None:
+        # 1. _find_connector_item matches both menuitem and option roles.
+        br = mock.Mock()
+        br.run.return_value = '- option "AGY-Gemini" [ref=e12]'
+        ref, _ = bridge._find_connector_item(br, "AGY-Gemini", tries=1, delay=0)
+        self.assertEqual(ref, "@e12")
+
+        # 2. _type_connector retries once when fresh-tab mention menu is initially empty.
+        br2 = mock.Mock()
+        br2.run.side_effect = [
+            "", "", "", "", "",                               # attempt 1: click, Ctrl+A, Backspace, type, snapshot (empty)
+            "", "", "", "", '- option "AGY-Gemini" [ref=e9]',  # attempt 2 succeeds
+        ]
+        with mock.patch.object(bridge.time, "sleep", return_value=None):
+            ref2, _ = bridge._type_connector(br2, "@e1", "AGY-Gemini", tries=1, delay=0)
+        self.assertEqual(ref2, "@e9")
+
+        # 3. _prepare_paste_text is compact and guards > 60KB prompts with a read_file pointer.
+        proj = Path(r"C:\ws\demo")
+        with mock.patch.object(config, "sandbox_root", return_value=r"C:\ws"), \
+             mock.patch.object(config, "to_model_path", return_value="/workspace/demo"):
+            small = bridge._prepare_paste_text(proj, "q7", "short", 0)
+            self.assertIn("short", small)
+            self.assertIn("[q7 | project: /workspace/demo | submit_answer]", small)
+            self.assertLess(len(small), 120)
+            big = bridge._prepare_paste_text(proj, "q7", "x" * 70_000, 0)
+            self.assertLess(len(big.encode("utf-8")), 5_000)
+            self.assertIn("questions/q7.md", big)
+            self.assertIn("read_file", big)
+
+        # 4. _paste_prompt uses ClipboardEvent paste cleanly and skips fallback when marker lands.
+        br3 = mock.Mock()
+        br3.eval.side_effect = [True, True]
+        bridge._paste_prompt(br3, "line1\nline2\n=== End of question ===")
+        self.assertEqual(br3.eval.call_count, 2)
+        self.assertNotIn(mock.call("keyboard", "inserttext", mock.ANY), br3.run.call_args_list)
+
+        # 5. _paste_prompt falls back to flattened inserttext when paste/marker check fails.
+        br4 = mock.Mock()
+        br4.eval.side_effect = [False, False]
+        bridge._paste_prompt(br4, "line1\nline2\n=== End of question ===")
+        insert_calls = [c for c in br4.run.call_args_list if c.args[:2] == ("keyboard", "inserttext")]
+        self.assertGreaterEqual(len(insert_calls), 1)
+        self.assertNotIn("\n", insert_calls[0].args[2])
+
+    def test_queue_only_exits_4_when_session_dies(self) -> None:
+        from agy_gemini.runtime import inbox
+
+        tmp = Path(tempfile.mkdtemp(prefix="agyg-qo-"))
+        try:
+            inbox.ensure_state(tmp)
+            # Open session that is barely alive (deadline = now + 50s -> alive margin is 45s)
+            import time
+            now = time.time()
+            st = {
+                "next": 2,
+                "delivered": ["q1"],
+                "session": {"id": "sess1", "started": now, "deadline": now + 46, "heartbeat": 0},
+            }
+            inbox.write_state(tmp, st)
+            inbox.write_question(tmp, "q1", "First")
+            # Pretend time jumped past deadline on the very first check inside the loop
+            calls = {"n": 0}
+
+            def fake_time() -> float:
+                calls["n"] += 1
+                # Early calls (fresh check) see the session alive; later loop checks see it expired.
+                return now if calls["n"] <= 3 else now + 100
+
+            with mock.patch.object(config, "sandbox_root", return_value=None), \
+                 mock.patch.object(config, "to_model_path", return_value=str(tmp)), \
+                 mock.patch.object(bridge.time, "time", side_effect=fake_time), \
+                 mock.patch.object(bridge.time, "sleep", return_value=None):
+                rc = bridge.main(["-C", str(tmp), "--queue-only", "--timeout", "120", "Follow up"])
+            self.assertEqual(rc, 4)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_resume_chat_retries_url_check_and_reports_landed_url(self) -> None:
+        proj = Path(r"C:\ws\demo")
+        resume_url = "https://gemini.google.com/app/636cff02437b5c0e"
+        br = mock.Mock()
+        br.run.side_effect = [
+            "",                                    # tab new
+            "https://gemini.google.com/app",       # editor readiness check
+            "https://gemini.google.com/app",       # first get url (still settling)
+            "https://gemini.google.com/app",       # second get url (bounced)
+        ]
+        with mock.patch.object(bridge, "ensure_browser"), \
+             mock.patch.object(bridge, "wait_page_loaded"), \
+             mock.patch.object(bridge, "check_account", return_value="owner@example.com"), \
+             mock.patch.object(bridge, "_dismiss_apps_promo", return_value=None), \
+             mock.patch.object(bridge.time, "sleep") as sleep_mock:
+            with self.assertRaises(bridge.BridgeError) as ctx:
+                bridge._start_chat_locked(
+                    br, proj, "q2", "hi", 0, None,
+                    account="owner@example.com", connector="AGY-Gemini",
+                    resume_chat=resume_url, persistent_chat=True,
+                )
+        self.assertIn("https://gemini.google.com/app", str(ctx.exception))
+        sleep_mock.assert_called_with(1.5)
+
+        br_ok = mock.Mock()
+        br_ok.run.side_effect = [
+            "",            # tab new
+            resume_url,    # editor readiness check
+            "about:blank", # first get url (transient)
+            resume_url,    # second get url (settled!)
+            "",            # click connector
+        ]
+        br_ok.eval.side_effect = [True, False]  # busy briefly, then clears cleanly
+        br_ok.ref.return_value = "@e1"
+        br_ok.poll_state.return_value = {"url": resume_url}
+        with mock.patch.object(bridge, "ensure_browser"), \
+             mock.patch.object(bridge, "wait_page_loaded"), \
+             mock.patch.object(bridge, "check_account", return_value="owner@example.com"), \
+             mock.patch.object(bridge, "_dismiss_apps_promo", return_value=None), \
+             mock.patch.object(bridge, "_type_connector", return_value=("@e2", [])), \
+             mock.patch.object(bridge, "_prepare_paste_text", return_value="prompt"), \
+             mock.patch.object(bridge, "_paste_prompt"), \
+             mock.patch.object(bridge, "_submit_prompt", return_value=resume_url), \
+             mock.patch.object(bridge.time, "sleep", return_value=None):
+            url, _ = bridge._start_chat_locked(
+                br_ok, proj, "q2", "hi", 0, None,
+                account="owner@example.com", connector="AGY-Gemini",
+                resume_chat=resume_url, persistent_chat=True,
+            )
+        self.assertEqual(url, resume_url)
+
+    def test_verification_redirect_stops_before_prompt_submission(self) -> None:
+        challenge_url = "https://www.google.com/sorry/index?continue=https://gemini.google.com/app"
+        regional_url = "https://www.google.co.in/sorry/index?continue=https://gemini.google.com/app"
+        self.assertTrue(bridge._is_google_verification_url(challenge_url))
+        self.assertTrue(bridge._is_google_verification_url(regional_url))
+        self.assertFalse(bridge._is_google_verification_url("https://gemini.google.com/app"))
+        resume_url = "https://gemini.google.com/app/636cff02437b5c0e"
+        for resume_chat, reuse_tab in ((None, False), (resume_url, False), (resume_url, True)):
+            with self.subTest(resume_chat=resume_chat, reuse_tab=reuse_tab):
+                br = mock.Mock()
+                br.run.return_value = challenge_url
+                with mock.patch.object(bridge, "ensure_browser"), \
+                     mock.patch.object(bridge, "_pace_new_tab"), \
+                     mock.patch.object(config, "auto_open_verify_enabled", return_value=False), \
+                     mock.patch.object(bridge, "check_account") as check_account:
+                    with self.assertRaisesRegex(bridge.GoogleVerificationError, "browser open"):
+                        bridge._start_chat_locked(
+                            br, Path.cwd(), "q2", "hi", 0, None,
+                            account="owner@example.com", connector="AGY-Gemini",
+                            resume_chat=resume_chat, reuse_tab=reuse_tab,
+                        )
+                check_account.assert_not_called()
+                if not reuse_tab:
+                    self.assertIn("/sorry", br.wait_fn.call_args.args[0])
+
+    def test_verification_auto_recovery_opens_visible_and_resumes(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="agyg-ver-"))
+        try:
+            br = mock.Mock()
+            br.run.side_effect = [
+                "https://www.google.com/sorry/index",  # initial re-check inside lock
+                "",  # tab new target_url
+                "https://www.google.com/sorry/index",  # first poll still on /sorry
+                "https://gemini.google.com/app",  # second poll cleared!
+            ]
+            br.eval.return_value = True
+            with mock.patch.object(config, "CACHE_DIR", tmp), \
+                 mock.patch.object(config, "auto_open_verify_enabled", return_value=True), \
+                 mock.patch.object(config, "verify_wait_seconds", return_value=30), \
+                 mock.patch.object(browser, "running_headless", return_value=True), \
+                 mock.patch.object(browser, "stop_browser") as m_stop, \
+                 mock.patch.object(browser, "ensure_browser") as m_ensure, \
+                 mock.patch.object(bridge.time, "sleep", return_value=None):
+                ok = bridge._recover_google_verification(br, "https://gemini.google.com/app")
+            self.assertTrue(ok)
+            m_stop.assert_called_once()
+            m_ensure.assert_called_once_with(visible=True)
+            self.assertTrue((tmp / "verify-visible.flag").exists())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_recent_mcp_activity_detects_active_tools(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="agyg-act-"))
+        try:
+            act = tmp / "activity.jsonl"
+            self.assertFalse(bridge._recent_mcp_activity(act, 1000.0))
+            act.write_text('{"id": 1}\n', encoding="utf-8")
+            mtime = act.stat().st_mtime
+            self.assertTrue(bridge._recent_mcp_activity(act, mtime + 5.0, window_s=30.0))
+            self.assertFalse(bridge._recent_mcp_activity(act, mtime + 45.0, window_s=30.0))
+
+            # Per-session isolation: activity on s2 does not keep s1 alive
+            ts_s2 = config.activity_ts_path("agyg-s2", act)
+            assert ts_s2 is not None
+            ts_s2.parent.mkdir(parents=True, exist_ok=True)
+            ts_s2.write_text("1.0\n", encoding="utf-8")
+            s2_mtime = ts_s2.stat().st_mtime
+            self.assertTrue(bridge._recent_mcp_activity(act, s2_mtime + 5.0, window_s=30.0, sid="agyg-s2"))
+            self.assertFalse(bridge._recent_mcp_activity(act, s2_mtime + 5.0, window_s=30.0, sid="agyg-s1"))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_prompt_text_includes_sid_and_pace_new_tab(self) -> None:
+        ws = Path(r"C:\fake\ws")
+        proj = ws / "proj"
+        with mock.patch.object(config, "sandbox_root", return_value=str(ws)), \
+             mock.patch.object(config, "to_model_path", return_value="/workspace/proj"):
+            tagged = bridge.prompt_text(proj, "q1", "Check tests", window=0, session_id="agyg-123")
+            self.assertEqual(tagged, "[q1 | sid: agyg-123 | project: /workspace/proj | submit_answer]\n\nCheck tests")
+
+        tmp = Path(tempfile.mkdtemp(prefix="agyg-pace-"))
+        try:
+            sleeps: list[float] = []
+            with mock.patch.object(config, "CACHE_DIR", tmp), \
+                 mock.patch.object(config, "new_tab_cooldown", return_value=2.0), \
+                 mock.patch.object(bridge.time, "sleep", side_effect=sleeps.append):
+                bridge._pace_new_tab()
+                bridge._pace_new_tab()
+            self.assertEqual(len(sleeps), 1)
+            self.assertGreater(sleeps[0], 0.0)
+            self.assertLessEqual(sleeps[0], 2.0)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_extract_attached_images_finds_existing_only(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="agyg-img-"))
+        try:
+            img = tmp / "shot.png"
+            img.write_bytes(b"\x89PNG\r\n")
+            img2 = tmp / "uri shot.webp"
+            img2.write_bytes(b"RIFF\x00\x00\x00\x00WEBP")
+            missing = tmp / "gone.png"
+            q = (
+                f'Please inspect\n[Attached image "shot.png" is saved at: {img}]\n'
+                f'(attached: {img2.as_uri()})\n'
+                f'(see {img2.as_uri()})\n'
+                f'[Attached image "gone.png" is saved at: {missing}]\n'
+            )
+            found = bridge._extract_attached_images(q)
+            self.assertEqual(found, [str(img.resolve()), str(img2.resolve())])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_poll_until_done_captures_missing_url_and_escapes_off_chat_deadlock(self) -> None:
+        import argparse
+        import time
+        from agy_gemini.runtime import inbox
+
+        tmp = Path(tempfile.mkdtemp(prefix="agyg-poll-"))
+        try:
+            inbox.ensure_state(tmp)
+            st = {"next": 2, "delivered": ["q1"], "sessions": {"q1": {"id": "s1", "started": 1.0, "deadline": 1.0, "chat": "https://gemini.google.com/app"}}}
+            inbox.write_state(tmp, st)
+            inbox.write_answer(tmp, "q1", "fast answer\n")
+
+            args = argparse.Namespace(timeout=30, queue_only=False, model="", window=0, resume_chat=None, persistent_chat=True)
+            br = mock.Mock()
+            br.target_id = "T1"
+            br.run.return_value = "https://gemini.google.com/app/abcdef123456"
+            with mock.patch.object(browser, "record_session_tab") as m_rec, \
+                 mock.patch.object(config, "keep_session_tab_enabled", return_value=True):
+                code = bridge._poll_until_done(tmp, "q1", "hi", args, br, False, "r1", "r1", time.time(), {})
+            self.assertEqual(code, 0)
+            self.assertEqual(inbox.read_state(tmp)["sessions"]["q1"]["chat"], "https://gemini.google.com/app/abcdef123456")
+            m_rec.assert_called_once_with("https://gemini.google.com/app/abcdef123456", "T1")
+
+            # Off-chat / empty-URL deadlock escape: 6 polls with empty URL raises BridgeError instead of hanging
+            st2 = {"next": 3, "delivered": ["q2"], "sessions": {"q2": {"id": "s2", "started": 1.0, "deadline": 1.0, "chat": "https://gemini.google.com/app"}}}
+            inbox.write_state(tmp, st2)
+            br2 = mock.Mock()
+            br2.poll_state.return_value = {"url": "", "allowed": "", "generating": False, "thought": "", "reply": "", "banners": []}
+            clock = [100.0]
+            def fake_time() -> float:
+                clock[0] += 12.0
+                return clock[0]
+            with mock.patch.object(bridge.time, "time", side_effect=fake_time), \
+                 mock.patch.object(bridge.time, "sleep", return_value=None), \
+                 mock.patch.object(bridge, "_recent_mcp_activity", return_value=False):
+                args2 = argparse.Namespace(timeout=900, queue_only=False, model="", window=0, resume_chat=None, persistent_chat=True)
+                with self.assertRaises(bridge.BridgeError) as cm:
+                    bridge._poll_until_done(tmp, "q2", "hi", args2, br2, False, "r2", "r2", 100.0, {})
+            self.assertIn("Lost contact", str(cm.exception))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_warm_tab_retries_fresh_under_persistent_chat_except_deterministic_errors(self) -> None:
+        import argparse
+
+        proj = Path(r"C:\ws\demo")
+        args = argparse.Namespace(
+            resume_chat=None, account="owner@example.com", window=0, model="deep",
+            task=False, persistent_chat=True,
+        )
+        warm_br = mock.Mock(target_id="W1")
+        warm_br.attach_target.return_value = True
+        fresh_br = mock.Mock(target_id="F1")
+        with mock.patch.object(bridge, "claim_warm_tab", return_value=True), \
+             mock.patch.object(browser, "claimed_warm_target_id", return_value="W1"), \
+             mock.patch.object(bridge, "Browser", side_effect=[warm_br, fresh_br]), \
+             mock.patch.object(bridge, "release_warm_tab") as m_rel, \
+             mock.patch.object(bridge, "_record_chat_url"), \
+             mock.patch.object(browser, "record_session_tab"), \
+             mock.patch.object(bridge, "start_chat", side_effect=[
+                 bridge.BridgeError("Prompt stayed in composer"),
+                 ("https://gemini.google.com/app/deadbeef1234", {}),
+             ]) as m_start:
+            br_out, used_warm, _ = bridge._open_or_reuse_chat(proj, "q9", "hi", args, "owner1", "s1")
+        self.assertIs(br_out, fresh_br)
+        self.assertFalse(used_warm)
+        m_rel.assert_called_once_with(owner="owner1", discard=True)
+        self.assertEqual(m_start.call_count, 2)
+
+        # Deterministic errors (e.g. PlanError) do NOT retry on a fresh tab.
+        warm_br2 = mock.Mock(target_id="W2")
+        warm_br2.attach_target.return_value = True
+        with mock.patch.object(bridge, "claim_warm_tab", return_value=True), \
+             mock.patch.object(browser, "claimed_warm_target_id", return_value="W2"), \
+             mock.patch.object(bridge, "Browser", return_value=warm_br2), \
+             mock.patch.object(bridge, "release_warm_tab") as m_rel2, \
+             mock.patch.object(bridge, "start_chat", side_effect=bridge.PlanError("upgrade")) as m_start2:
+            with self.assertRaises(bridge.PlanError):
+                bridge._open_or_reuse_chat(proj, "q10", "hi", args, "owner2", "s2")
+        m_rel2.assert_called_once_with(owner="owner2", discard=True)
+        self.assertEqual(m_start2.call_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,497 @@
+"""Turn runner shared by the ACP agent and the terminal CLI."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from agy_gemini.browser import chrome
+from agy_gemini.core import config, winplat
+from agy_gemini.runtime import chats
+
+GOOGLE_VERIFICATION_EXIT = 9
+GOOGLE_VERIFICATION_HINT = (
+    "Google requires browser verification. Run `agy-gemini browser open` on the bridge machine, "
+    "complete verification in Chrome, then retry."
+)
+EXIT_HINTS = {
+    1: "timeout, browser or account error",
+    3: "Gemini reported no tools in this chat after a retry (connector off, tool-call limit, or server restarted)",
+    4: "no live session (--queue-only)",
+    5: "plan or mode not available for this account",
+    6: "connector missing in this account",
+    7: "usage limit reached",
+    8: "MCP server or tunnel is down",
+    GOOGLE_VERIFICATION_EXIT: GOOGLE_VERIFICATION_HINT,
+}
+SAVED = ("cwd", "model", "started", "chat", "chat_account", "qids", "chat_turns", "prior_chats", "title")
+HISTORY_KEEP = 6
+ABS_PATH = re.compile(r"(?<![\w.~-])(/[\w.@+-]+(?:/[\w.@+-]+)*)")
+INBOX_TOOLS = ("submit_answer", "report_progress")
+_NEW_CMD_PREFIX_RE = re.compile(r"^(?P<prefix>\s*)/new(?:\s+|$)", re.I)
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}")
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+under = config.is_under
+
+
+def _spawn_bg(coro) -> None:
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+
+
+def valid_sid(sid) -> bool:
+    return isinstance(sid, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", sid) is not None
+
+
+@dataclass
+class Session:
+    """Persistent conversation state plus runtime handles for an active turn."""
+
+    id: str
+    cwd: str
+    model: str = ""
+    started: bool = False
+    chat: str | None = None
+    qids: list[str] = field(default_factory=list)
+    task: bool = True
+    window: str | None = None
+    timeout: str | None = None
+    account: str | None = None
+    chat_account: str | None = None
+    chat_turns: int = 0
+    prior_chats: list[str] = field(default_factory=list)
+    title: str = ""
+    client_kind: str = "generic"
+    mcp_servers: list[dict] = field(default_factory=list)
+    proc: asyncio.subprocess.Process | None = field(default=None, init=False, repr=False)
+    cancelled: bool = field(default=False, init=False)
+    run_key: str = field(default="", init=False)
+
+    def __post_init__(self) -> None:
+        if not valid_sid(self.id):
+            raise ValueError(f"invalid session id: {self.id!r}")
+        self.cwd = self.cwd or os.getcwd()
+        self.model = self.model or config.current_default_model()
+        self.qids = list(self.qids or [])
+        self.chat_turns = int(self.chat_turns or 0)
+        self.prior_chats = list(self.prior_chats or [])
+        self.title = str(self.title or "")
+        self.client_kind = str(self.client_kind or "generic")
+        self.mcp_servers = list(self.mcp_servers or [])
+
+    def save(self) -> None:
+        config.write_private(config.SESS_DIR / f"{self.id}.json", json.dumps({k: getattr(self, k) for k in SAVED}), fsync=False)
+
+    @classmethod
+    def exists(cls, sid: str) -> bool:
+        return valid_sid(sid) and (config.SESS_DIR / f"{sid}.json").exists()
+
+    @classmethod
+    def load(cls, sid: str, cwd: str | None = None) -> "Session":
+        if not valid_sid(sid):
+            raise ValueError(f"invalid session id: {sid!r}")
+        data = config.read_json(config.SESS_DIR / f"{sid}.json", None)
+        if not isinstance(data, dict):
+            data = {"cwd": cwd, "model": config.current_default_model(), "started": True}
+        return cls(
+            id=sid, cwd=cwd or data.get("cwd") or os.getcwd(),
+            model=data.get("model") or config.current_default_model(),
+            started=bool(data.get("started", False)), chat=data.get("chat"),
+            chat_account=data.get("chat_account"), qids=data.get("qids") or [],
+            chat_turns=int(data.get("chat_turns") or 0), prior_chats=list(data.get("prior_chats") or []),
+            title=str(data.get("title") or ""),
+        )
+
+
+class Sink:
+    async def progress(self, line: str) -> None: ...
+    async def update(self, text: str) -> None: ...
+    async def tool_start(self, rec: dict) -> None: ...
+    async def tool_end(self, rec: dict) -> None: ...
+    async def answer(self, text: str, chat: str | None) -> None: ...
+    async def failed(self, code: int, hint: str, stderr_tail: list[str], partial: str) -> None: ...
+
+
+def history_note(session: Session) -> str:
+    qids = (session.qids or [])[-HISTORY_KEEP:]
+    if not qids:
+        return ""
+    d = Path(session.cwd) / config.STATE_FOLDER
+    shown = (config.to_model_path(str(d)) or str(d)).replace("\\", "/").rstrip("/")
+    budget = config.history_chars()
+    fallback = lambda: f"(Prior turns, oldest first: {', '.join(f'{shown}/questions/{q}.md + {shown}/answers/{q}.md' for q in qids)}. Use read_file if you need context.)\n\n"  # noqa: E731
+    if budget <= 0:
+        return fallback()
+    entries, omitted, remaining = [], [], budget
+    per_q, per_a = min(800, max(200, budget // 4)), min(2000, max(300, budget // 2))
+    for qid in reversed(qids):
+        qp, ap = d / "questions" / f"{qid}.md", d / "answers" / f"{qid}.md"
+        try:
+            q_text = qp.read_text(encoding="utf-8", errors="replace").strip() if qp.is_file() else ""
+            a_text = ap.read_text(encoding="utf-8", errors="replace").strip() if ap.is_file() else ""
+        except OSError:
+            q_text = a_text = ""
+        if not q_text and not a_text:
+            continue
+        if len(q_text) > per_q:
+            q_text = q_text[:per_q].rstrip() + f"... (full: {shown}/questions/{qid}.md)"
+        if len(a_text) > per_a:
+            a_text = a_text[:per_a].rstrip() + f"... (full: {shown}/answers/{qid}.md)"
+        block = f"[{qid}] Q: {q_text}\nA: {a_text}"
+        if remaining <= 0 or (entries and len(block) > remaining):
+            omitted.append(qid)
+            continue
+        if len(block) > remaining:
+            block = block[:remaining].rstrip() + f"... (full: {shown}/answers/{qid}.md)"
+        remaining -= len(block) + 2
+        entries.append(block)
+    if not entries:
+        return fallback()
+    extra = f"; earlier turns omitted, read if needed: {', '.join(f'{shown}/questions/{q}.md+{shown}/answers/{q}.md' for q in reversed(omitted))}" if omitted else ""
+    return f"Prior turns in this session (oldest first{extra}):\n" + "\n\n".join(reversed(entries)) + "\n\n"
+
+
+def strip_progress(line: str) -> tuple[bool, str]:
+    if line.startswith("[progress] "):
+        return True, line[len("[progress] "):].replace("\\n", "\n")
+    return False, line
+
+
+def close_tab(session: Session) -> None:
+    try:
+        if (count := chrome.close_chat_tabs(session.chat)):
+            config.debug(f"closed {count} tab(s) for {session.chat}")
+    except (OSError, ValueError) as e:
+        config.debug(f"close tab via CDP: {e}")
+    try:
+        chrome.release_warm_tab(owner=session.run_key or "")
+    except Exception as e:
+        config.debug(f"release warm tab: {e}")
+
+
+def prune_idle_browser() -> bool:
+    try:
+        with config.file_lock(config.CACHE_DIR / "browser-tabs.lock"):
+            if active_runs():
+                return False
+            with config.file_lock(config.CACHE_DIR / "browser-probe.lock", blocking=False):
+                chrome.prune_idle_tabs()
+                verify_flag = config.CACHE_DIR / "verify-visible.flag"
+                if verify_flag.exists() and config.headless_browser_enabled():
+                    if chrome.running_headless() is False:
+                        chrome.stop_browser()
+                    verify_flag.unlink(missing_ok=True)
+            return True
+    except (OSError, TimeoutError):
+        return False
+
+
+def evidence_paths(rec: dict) -> list[str]:
+    a = rec.get("args") or {}
+    raw = [v for k in ("path", "cwd", "project") if isinstance(v := a.get(k), str) and v]
+    if isinstance(a.get("paths"), list):
+        raw += [p for p in a["paths"] if isinstance(p, str) and p]
+    if isinstance(a.get("edits"), list):
+        raw += [e["path"] for e in a["edits"] if isinstance(e, dict) and isinstance(e.get("path"), str) and e["path"]]
+    if isinstance(a.get("command"), str):
+        raw += ABS_PATH.findall(a["command"])
+    out: list[str] = []
+    for item in raw:
+        try:
+            out.append(os.path.normpath(config.to_host_path(item)))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def active_runs() -> dict[str, str]:
+    runs: dict[str, str] = {}
+    try:
+        entries = list(config.ACTIVE_DIR.glob("*"))
+    except OSError:
+        return runs
+    for f in entries:
+        try:
+            pid = int(f.name.split("-", 1)[0])
+            if not winplat.pid_alive(pid):
+                raise ProcessLookupError(pid)
+            runs[f.name] = os.path.normpath(f.read_text(encoding="utf-8").strip())
+        except (ValueError, OSError, ProcessLookupError):
+            f.unlink(missing_ok=True)
+    return runs
+
+
+def belongs_to(rec: dict, me: str, my_cwd: str, runs: dict[str, str] | None = None, *, sid: str = "") -> bool:
+    if (rec_sid := str(rec.get("sid") or "").strip()):
+        my_sid = (sid or "").strip() or (me.split("-", 1)[1] if "-" in me else "")
+        return bool(my_sid) and rec_sid == my_sid
+    runs = dict(runs) if runs is not None else active_runs()
+    runs.setdefault(me, os.path.normpath(my_cwd))
+    best_len, best_keys = -1, set()
+    for path in evidence_paths(rec):
+        for key, cwd in runs.items():
+            if under(path, cwd):
+                if len(cwd) > best_len:
+                    best_len, best_keys = len(cwd), {key}
+                elif len(cwd) == best_len:
+                    best_keys.add(key)
+    return (len(best_keys) == 1 and me in best_keys) if best_keys else (len(runs) == 1)
+
+
+def is_plumbing(rec: dict) -> bool:
+    return rec.get("tool") in INBOX_TOOLS
+
+
+async def tail_activity(session: Session, start: int, stop: asyncio.Event, sink: Sink) -> None:
+    pos, shown, me, cwd, log_path = start, set(), session.run_key, session.cwd, config.activity_path()
+    while True:
+        try:
+            size = log_path.stat().st_size if log_path.exists() else 0
+            if size < pos:
+                pos = 0
+            if size > pos:
+                with open(log_path, "rb") as f:
+                    f.seek(pos)
+                    chunk = f.read()
+                cut = chunk.rfind(b"\n") + 1
+                pos += cut
+                batch_runs: dict[str, str] | None = None
+                for line in chunk[:cut].splitlines():
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    phase, rid = rec.get("phase"), rec.get("id")
+                    if phase == "start":
+                        if rec.get("tool") == "report_progress":
+                            batch_runs = active_runs() if batch_runs is None else batch_runs
+                            args = rec.get("args") or {}
+                            proj_arg = str(args.get("project") or "").strip()
+                            has_sid = bool(str(rec.get("sid") or "").strip())
+                            if (belongs_to(rec, me, cwd, runs=batch_runs, sid=session.id)
+                                    or (not has_sid and proj_arg in ("", ".") and len(batch_runs) <= 1)):
+                                if (msg := str(args.get("message") or "").strip()):
+                                    await sink.update(msg)
+                            continue
+                        if is_plumbing(rec):
+                            continue
+                        batch_runs = active_runs() if batch_runs is None else batch_runs
+                        if belongs_to(rec, me, cwd, runs=batch_runs, sid=session.id):
+                            shown.add(rid)
+                            await sink.tool_start(rec)
+                    elif phase == "end" and rid in shown:
+                        await sink.tool_end(rec)
+        except (FileNotFoundError, OSError):
+            pass
+        if stop.is_set():
+            return
+        try:
+            await asyncio.wait_for(stop.wait(), 0.15)
+        except asyncio.TimeoutError:
+            pass
+
+
+def cancel(session: Session) -> None:
+    if session.proc and session.proc.returncode is None:
+        session.cancelled = True
+        try:
+            winplat.kill_tree(session.proc.pid)
+        except OSError:
+            pass
+
+
+def extract_new_chat_command(text: str) -> tuple[bool, str]:
+    m = _NEW_CMD_PREFIX_RE.match(text or "")
+    return (True, (m.group("prefix") + (text or "")[m.end():]).strip()) if m else (False, text)
+
+
+def _archive_chat(session: Session, url: str | None) -> None:
+    if url and chrome.conversation_id(url) and url not in session.prior_chats:
+        session.prior_chats = (session.prior_chats + [url])[-10:]
+    if url and config.auto_delete_chats_enabled():
+        try:
+            chats.enqueue_chat(url, account=session.chat_account or session.account or "", reason="rollover")
+        except OSError:
+            pass
+
+
+def _build_bridge_argv(session: Session, window: str, timeout: str, *, persistent_chat: bool, resume: str | None) -> list[str]:
+    argv = [*config.BRIDGE_CMD, "-C", session.cwd, "--model", session.model]
+    if session.id:
+        argv.extend(["--session-id", session.id])
+    if persistent_chat:
+        argv.append("--persistent-chat")
+    if session.task:
+        argv.append("--task")
+    argv.extend(["--window", window, "--timeout", timeout])
+    if resume:
+        argv.extend(["--resume-chat", resume, "--account", session.chat_account])
+    elif session.account:
+        argv.extend(["--account", session.account])
+    if not resume and (not session.started or window == "0"):
+        argv.append("--new")
+    return argv
+
+
+async def _post_turn_housekeeping(session: Session, *, cancelled: bool, account: str | None) -> None:
+    try:
+        idle = await asyncio.to_thread(prune_idle_browser)
+        if idle and not cancelled and config.warm_tab_enabled():
+            await asyncio.to_thread(chrome.prewarm_tab, account=account)
+        if idle and config.auto_delete_chats_enabled():
+            await asyncio.to_thread(chats.enqueue_stale_sessions)
+            if chats.pending_count() > 0:
+                await asyncio.to_thread(chats.spawn_drain_background)
+    except Exception as exc:
+        config.debug(f"post-turn housekeeping: {exc}")
+
+
+async def run_turn(
+    session: Session, text: str, sink: Sink, *,
+    persistent_chat: bool = False, defer_housekeeping: bool = False, skip_local_health: bool = False,
+) -> str:
+    window = "0" if persistent_chat else (str(session.window) if session.window is not None else config.WINDOW)
+    timeout = str(session.timeout) if session.timeout is not None else config.TIMEOUT
+    forced_new, text = extract_new_chat_command(text)
+    if forced_new:
+        _archive_chat(session, session.chat)
+        session.chat = session.chat_account = None
+        session.chat_turns = 0
+        await sink.progress("[agy-gemini] starting a fresh Gemini thread (/new)")
+    resume = session.chat if persistent_chat and session.started and session.chat_account else None
+    max_turns = config.max_turns_per_chat()
+    if persistent_chat and resume and max_turns > 0 and session.chat_turns >= max_turns:
+        _archive_chat(session, resume)
+        session.chat, session.chat_turns, resume = None, 0, None
+        await sink.progress(f"[agy-gemini] rolling over to a fresh Gemini thread after {max_turns} turns")
+
+    argv = _build_bridge_argv(session, window, timeout, persistent_chat=persistent_chat, resume=resume)
+    try:
+        start = config.activity_path().stat().st_size
+    except OSError:
+        start = 0
+
+    session.run_key = f"{os.getpid()}-{session.id}"
+    marker = config.ACTIVE_DIR / session.run_key
+    with config.file_lock(config.CACHE_DIR / "browser-tabs.lock"):
+        config.write_private(marker, session.cwd, fsync=False)
+    try:
+        status, code, err_tail, answer = await _run(
+            session, argv, start, text, window, sink, persistent_chat=persistent_chat, resume=resume,
+            skip_history=forced_new, defer_failure=bool(persistent_chat and resume),
+            defer_housekeeping=defer_housekeeping, skip_local_health=skip_local_health)
+        if status != "cancelled" and code in (1, 3) and persistent_chat and resume:
+            _archive_chat(session, resume)
+            session.chat, session.chat_turns = None, 0
+            await sink.progress("[agy-gemini] saved Gemini chat could not be resumed; rolling over to a fresh thread")
+            try:
+                retry_start = config.activity_path().stat().st_size
+            except OSError:
+                retry_start = start
+            retry_argv = _build_bridge_argv(session, window, timeout, persistent_chat=True, resume=None)
+            status, *_ = await _run(
+                session, retry_argv, retry_start, text, window, sink, persistent_chat=True, resume=None,
+                skip_history=False, defer_failure=False, defer_housekeeping=defer_housekeeping, skip_local_health=skip_local_health)
+            return status
+        if status != "cancelled" and code != 0 and persistent_chat and resume:
+            await sink.failed(code, EXIT_HINTS.get(code, "error"), err_tail, answer)
+        return status
+    finally:
+        marker.unlink(missing_ok=True)
+        if window == "0" or session.cancelled:
+            coro = _post_turn_housekeeping(session, cancelled=session.cancelled, account=session.chat_account or session.account)
+            _spawn_bg(coro) if defer_housekeeping else await coro
+
+
+async def _run(session: Session, argv: list[str], start: int, text: str, window: str, sink: Sink, *,
+               persistent_chat: bool, resume: str | None, skip_history: bool = False,
+               defer_failure: bool = False, defer_housekeeping: bool = False, skip_local_health: bool = False) -> tuple[str, int, list[str], str]:
+    flags = (winplat.CREATE_NO_WINDOW | winplat.CREATE_NEW_PROCESS_GROUP) if winplat.IS_WINDOWS else 0
+    child_env = {**config.child_env(), "AGY_GEMINI_RUN_KEY": session.run_key,
+                 **({"AGY_GEMINI_SESSION_ID": session.id} if session.id else {}),
+                 **({"AGY_GEMINI_SKIP_LOCAL_HEALTH": "1"} if skip_local_health else {})}
+    proc = await asyncio.create_subprocess_exec(
+        *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        limit=1024 * 1024, cwd=session.cwd, env=child_env, creationflags=flags)
+    session.proc, session.cancelled = proc, False
+    stop = asyncio.Event()
+    tailer = asyncio.create_task(tail_activity(session, start, stop, sink))
+    session.chat = None if window == "0" else session.chat
+    lead = history_note(session) if (session.started and window == "0" and not resume and not skip_history) else ""
+    assert proc.stdin is not None
+    proc.stdin.write((lead + text).encode("utf-8"))
+    await proc.stdin.drain()
+    proc.stdin.close()
+
+    err_tail: list[str] = []
+    run_qids: list[str] = []
+    verified_account: str | None = None
+
+    async def pump_err() -> None:
+        nonlocal verified_account
+        assert proc.stderr is not None
+        while True:
+            try:
+                raw = await proc.stderr.readline()
+            except (ValueError, OSError):
+                break
+            if not raw:
+                break
+            if not (line := raw.decode("utf-8", errors="replace").rstrip()):
+                continue
+            if (am := re.fullmatch(r"\[agy-gemini [^\]]+\] chat account: ([^\s@]+@[^\s@]+)", line)):
+                verified_account = am.group(1)
+                continue
+            err_tail.append(_EMAIL_RE.sub("<redacted-email>", line))
+            del err_tail[:-15]
+            if (m := re.search(r"chat: (\S+)|open session \((\S+)\)", line)) and chrome.conversation_id(url := (m.group(1) or m.group(2))):
+                session.chat = url
+            if (q := re.search(r"\] (q\d+): ", line)) and q.group(1) not in run_qids:
+                run_qids.append(q.group(1))
+            await sink.progress(line)
+
+    err_task = asyncio.create_task(pump_err())
+    assert proc.stdout is not None
+    try:
+        answer = (await proc.stdout.read()).decode("utf-8", errors="replace")
+    except (ValueError, OSError):
+        answer = ""
+    await err_task
+    code = await proc.wait()
+    stop.set()
+    await tailer
+    session.proc = None
+
+    keep_tab = (persistent_chat and code == 0 and not session.cancelled
+                and config.keep_session_tab_enabled() and bool(chrome.conversation_id(session.chat or resume or "")))
+    need_close = (window == "0" or session.cancelled) and not keep_tab
+    if resume:
+        session.chat = resume
+    elif code != 0 and not session.started:
+        session.chat = None
+
+    async def _close_if_needed() -> None:
+        if need_close:
+            coro = asyncio.to_thread(close_tab, session)
+            _spawn_bg(coro) if defer_housekeeping else await coro
+
+    if session.cancelled:
+        await _close_if_needed()
+        return "cancelled", code, err_tail, answer
+    if code == 0:
+        session.started = True
+        session.chat_turns = (session.chat_turns + 1) if resume else 1
+        if persistent_chat and not resume and verified_account and chrome.conversation_id(session.chat or ""):
+            session.chat_account = verified_account
+        session.qids = ((session.qids or []) + run_qids[-1:])[-HISTORY_KEEP:]
+        session.save()
+        await sink.answer(answer, session.chat)
+    elif not defer_failure:
+        await sink.failed(code, EXIT_HINTS.get(code, "error"), err_tail, answer)
+    await _close_if_needed()
+    return "end_turn", code, err_tail, answer
