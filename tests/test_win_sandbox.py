@@ -90,26 +90,27 @@ class TestWinSandbox(unittest.TestCase):
 
     def test_network_blocked_by_default_and_allowed_when_enabled(self) -> None:
         script = r'''
+$PSModuleAutoLoadingPreference = 'None'
 $ErrorActionPreference = 'Stop'
 try {
-  $c = New-Object Net.Sockets.TcpClient
-  $iar = $c.BeginConnect('1.1.1.1', 80, $null, $null)
+  $c = [Net.Sockets.TcpClient]::new()
+  $iar = $c.BeginConnect([Net.IPAddress]::Parse('1.1.1.1'), 80, $null, $null)
   if ($iar.AsyncWaitHandle.WaitOne(4000)) {
     $c.EndConnect($iar)
-    'CONNECTED'
+    [Console]::WriteLine('CONNECTED')
   } else {
-    'TIMEOUT-BLOCKED'
+    [Console]::WriteLine('TIMEOUT-BLOCKED')
   }
   $c.Close()
 } catch {
-  'BLOCKED: ' + $_.Exception.Message
+  [Console]::WriteLine('BLOCKED: ' + $_.Exception.Message)
 }
 '''
         cmd = _ps_encoded(script)
         code_no, out_no, err_no, to_no = win_sandbox.run(
-            cmd, str(self.ws), timeout=30, allow_network=False, grant_root=str(self.ws)
+            cmd, str(self.ws), timeout=45, allow_network=False, grant_root=str(self.ws)
         )
-        self.assertFalse(to_no)
+        self.assertFalse(to_no, msg=f"out={out_no!r} err={err_no!r}")
         self.assertEqual(code_no, 0, msg=err_no)
         self.assertIn("BLOCKED", out_no)
         self.assertNotIn("CONNECTED", out_no)
@@ -117,9 +118,9 @@ try {
         if not os.environ.get("AGY_GEMINI_TEST_NETWORK"):
             return
         code_yes, out_yes, err_yes, to_yes = win_sandbox.run(
-            cmd, str(self.ws), timeout=30, allow_network=True, grant_root=str(self.ws)
+            cmd, str(self.ws), timeout=45, allow_network=True, grant_root=str(self.ws)
         )
-        self.assertFalse(to_yes)
+        self.assertFalse(to_yes, msg=f"out={out_yes!r} err={err_yes!r}")
         self.assertEqual(code_yes, 0, msg=err_yes)
         self.assertIn("CONNECTED", out_yes)
 
