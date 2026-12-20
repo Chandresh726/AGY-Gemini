@@ -213,15 +213,56 @@ class TestUsageHTTPAndCLI(unittest.TestCase):
         with mock.patch.object(usage, "fetch_usage", return_value=snap) as fetch_mock:
             resp_200 = asyncio.run(server.usage_endpoint(local_req))
         self.assertEqual(resp_200.status_code, 200)
-        fetch_mock.assert_called_once_with(force_refresh=False, ensure_running=False)
+        fetch_mock.assert_called_once_with(force_refresh=False, ensure_running=False, allow_stale=True)
         body = json.loads(resp_200.body.decode("utf-8"))
         self.assertEqual(body["version"], 1)
         self.assertEqual(body["accounts"][0]["providerInstanceId"], "agy-gemini")
+
+        # Explicit ?refresh=true disables stale fallback and forces a live fetch
+        refresh_req = SimpleNamespace(
+            client=SimpleNamespace(host="127.0.0.1"),
+            query_params={"providerInstanceId": "agy-gemini", "refresh": "true"},
+        )
+        with mock.patch.object(usage, "fetch_usage", return_value=snap) as refresh_mock:
+            resp_refresh = asyncio.run(server.usage_endpoint(refresh_req))
+        self.assertEqual(resp_refresh.status_code, 200)
+        refresh_mock.assert_called_once_with(force_refresh=True, ensure_running=False, allow_stale=False)
 
         # UsageError returns 503
         with mock.patch.object(usage, "fetch_usage", side_effect=usage.UsageError("browser stopped")):
             resp_503 = asyncio.run(server.usage_endpoint(local_req))
         self.assertEqual(resp_503.status_code, 503)
+
+    def test_stale_cache_fallback_and_refresh_if_stale(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="agyg-usage-stale-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        cache_file = tmp / "usage.json"
+        snap = usage.parse_usage_text(SAMPLE_GEMINI_USAGE_TEXT, account="user@example.com")
+
+        with (
+            mock.patch.object(config, "CACHE_DIR", tmp),
+            mock.patch.object(config, "USAGE_CACHE", cache_file),
+            mock.patch.object(usage, "usage_cache_ttl", return_value=90.0),
+            mock.patch.object(usage.chrome, "cdp_up", return_value=False),
+        ):
+            usage._write_cache(snap)
+            # Age cache beyond TTL by shifting fetched_ts
+            data = json.loads(cache_file.read_text(encoding="utf-8"))
+            data["fetched_ts"] = 1.0
+            cache_file.write_text(json.dumps(data), encoding="utf-8")
+
+            stale = usage.fetch_usage(force_refresh=False, ensure_running=False, allow_stale=True)
+            self.assertEqual(stale.source, "stale")
+            self.assertEqual(len(stale.windows), 2)
+
+            with self.assertRaises(usage.UsageError):
+                usage.fetch_usage(force_refresh=False, ensure_running=False, allow_stale=False)
+
+            with self.assertRaises(usage.UsageError):
+                usage.fetch_usage(force_refresh=True, ensure_running=False, allow_stale=True)
+
+            # refresh_usage_if_stale must no-op when Chrome is not running
+            self.assertFalse(usage.refresh_usage_if_stale())
 
     def test_cli_usage_url_and_t3_json(self) -> None:
         buf = io.StringIO()
