@@ -154,6 +154,28 @@ class TestConfigAndWinplat(unittest.TestCase):
         self.assertEqual(config.read_json(self.tmp / "missing.json", {"d": 2}), {"d": 2})
         self.assertTrue(config.file_uri_to_path("file:///C:/Users/demo/pic.png").lower().endswith("pic.png"))
 
+    def test_popen_detached_uses_no_window_and_hidden_startupinfo(self) -> None:
+        with mock.patch("subprocess.Popen") as mock_popen:
+            winplat.popen_detached(["echo", "hi"])
+            kwargs = mock_popen.call_args.kwargs
+            if winplat.IS_WINDOWS:
+                self.assertEqual(kwargs["creationflags"], winplat.CREATE_NO_WINDOW | winplat.CREATE_NEW_PROCESS_GROUP)
+                self.assertEqual(kwargs["creationflags"] & winplat.DETACHED_PROCESS, 0)
+                self.assertIsNotNone(kwargs["startupinfo"])
+                self.assertEqual(kwargs["startupinfo"].wShowWindow, 0)
+
+    def test_pythonw_executable_prefers_sibling_pythonw(self) -> None:
+        fake_py = self.tmp / "python.exe"
+        fake_pyw = self.tmp / "pythonw.exe"
+        fake_py.write_bytes(b"")
+        fake_pyw.write_bytes(b"")
+        with mock.patch.object(winplat, "IS_WINDOWS", True):
+            self.assertEqual(Path(winplat.pythonw_executable(str(fake_py))), fake_pyw)
+            self.assertEqual(winplat.pythonw_executable(str(self.tmp / "chrome.exe")), str(self.tmp / "chrome.exe"))
+        fake_pyw.unlink()
+        with mock.patch.object(winplat, "IS_WINDOWS", True):
+            self.assertEqual(winplat.pythonw_executable(str(fake_py)), str(fake_py))
+
 
 if __name__ == "__main__":
     unittest.main()

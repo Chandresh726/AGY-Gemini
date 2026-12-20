@@ -165,7 +165,7 @@ def start_server(wait: float = 45.0, *, quiet: bool = False) -> int:
     log_fd = config.open_log_file(config.SERVER_LOG, 5 * 1024 * 1024)
     try:
         proc = winplat.popen_detached(
-            [sys.executable, "-m", "agy_gemini.mcp.server"],
+            [winplat.pythonw_executable(sys.executable), "-m", "agy_gemini.mcp.server"],
             stdout=log_fd, stderr=log_fd, stdin=subprocess.DEVNULL,
             cwd=str(config.HOME), env=server_env_for_child(),
         )

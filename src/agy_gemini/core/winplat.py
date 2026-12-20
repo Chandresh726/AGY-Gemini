@@ -122,10 +122,29 @@ def wait_pid_gone(pid: int, timeout: float = 5.0) -> bool:
     return not pid_alive(pid)
 
 
+def pythonw_executable(exe: str | None = None) -> str:
+    """Return sibling ``pythonw.exe`` on Windows when ``exe`` is ``python.exe``, else ``exe``."""
+    target = str(exe or sys.executable)
+    if not IS_WINDOWS or not target:
+        return target
+    head, tail = os.path.split(target)
+    if tail.lower() == "python.exe":
+        cand = os.path.join(head, "pythonw.exe")
+        if os.path.isfile(cand):
+            return cand
+    return target
+
+
 def popen_detached(argv: list[str] | str, *, stdout=None, stderr=None, stdin=None, cwd: str | None = None,
                    env: dict | None = None, new_group: bool = False) -> subprocess.Popen:
     """Start a background process in its own process group without a console window."""
-    flags = ((CREATE_NO_WINDOW if new_group else DETACHED_PROCESS) | CREATE_NEW_PROCESS_GROUP) if IS_WINDOWS else 0
+    del new_group  # kept for caller compatibility; always use CREATE_NO_WINDOW on Windows
+    flags = (CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP) if IS_WINDOWS else 0
+    startupinfo = None
+    if IS_WINDOWS and hasattr(subprocess, "STARTUPINFO"):
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001)
+        startupinfo.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
     return subprocess.Popen(
         argv,
         stdin=stdin if stdin is not None else subprocess.DEVNULL,
@@ -135,6 +154,7 @@ def popen_detached(argv: list[str] | str, *, stdout=None, stderr=None, stdin=Non
         env=env,
         close_fds=True,
         creationflags=flags,
+        startupinfo=startupinfo,
     )
 
 

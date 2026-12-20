@@ -171,6 +171,22 @@ class TestChatsCleanup(unittest.TestCase):
         self.assertEqual(chats.pending_count(), 1)
         self.assertEqual(commands.cmd_chats(["status"]), 0)
 
+    def test_spawn_drain_background_dedups_when_lock_held_and_logs_stderr(self) -> None:
+        chats.enqueue_chat("https://gemini.google.com/app/1234567890abcdef")
+        lock_path = self.cache_dir / "delete-drain.lock"
+        with config.file_lock(lock_path, blocking=False), \
+             mock.patch.object(chats.winplat, "popen_detached") as mock_popen:
+            self.assertFalse(chats.spawn_drain_background(max_items=10))
+            mock_popen.assert_not_called()
+
+        with mock.patch.object(chats.winplat, "popen_detached") as mock_popen:
+            self.assertTrue(chats.spawn_drain_background(max_items=10))
+            mock_popen.assert_called_once()
+            argv = mock_popen.call_args.args[0]
+            self.assertIn("--drain-delete-queue", argv)
+            self.assertIn("10", argv)
+            self.assertIsInstance(mock_popen.call_args.kwargs["stderr"], int)
+
 
 if __name__ == "__main__":
     unittest.main()

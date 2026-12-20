@@ -546,13 +546,26 @@ def prewarm_tab(account: str | None = None, *, sync: bool = False) -> bool:
         return False
     acct = ((os.environ.get("AGY_GEMINI_ACCOUNT") or "").strip() if account is None else account).strip()
     if not sync:
+        log_fd = None
         try:
-            argv = [*config.BRIDGE_CMD, "--prewarm", *(["--account", acct] if acct else [])]
-            winplat.popen_detached(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            try:
+                log_fd = config.open_log_file(config.HOUSEKEEPING_LOG, 1 * 1024 * 1024)
+            except OSError:
+                log_fd = None
+            argv = [winplat.pythonw_executable(config.BRIDGE_CMD[0]), *config.BRIDGE_CMD[1:],
+                    "--prewarm", *(["--account", acct] if acct else [])]
+            winplat.popen_detached(argv, stdout=subprocess.DEVNULL,
+                                   stderr=log_fd if log_fd is not None else subprocess.DEVNULL,
                                    stdin=subprocess.DEVNULL, env=browser_env())
             return True
         except OSError:
             return False
+        finally:
+            if log_fd is not None:
+                try:
+                    os.close(log_fd)
+                except OSError:
+                    pass
     try:
         with config.file_lock(config.WARM_TAB_FILE.with_suffix(".lock")):
             st = read_warm_state()

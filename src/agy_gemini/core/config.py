@@ -103,6 +103,7 @@ DELETE_QUEUE_FILE = CACHE_DIR / "delete-queue.json"
 BROWSER_PROFILE = _path_from_env("AGY_GEMINI_BROWSER_PROFILE", HOME / "browser-profile")
 SERVER_LOG = LOGS_DIR / "server.log"
 SERVER_PID = LOGS_DIR / "server.pid"
+HOUSEKEEPING_LOG = LOGS_DIR / "housekeeping.log"
 
 VALID_MODELS = ("deep", "fast", "auto", "code")
 MODEL_PICKER_LABELS = {

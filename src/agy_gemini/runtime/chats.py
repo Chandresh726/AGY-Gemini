@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import time
 import urllib.parse
@@ -287,9 +288,31 @@ def spawn_drain_background(*, max_items: int = 50) -> bool:
     if not pending_count():
         return False
     try:
+        with config.file_lock(config.CACHE_DIR / "delete-drain.lock", blocking=False):
+            pass
+    except (BlockingIOError, TimeoutError, OSError):
+        return False
+    log_fd = None
+    try:
+        try:
+            log_fd = config.open_log_file(config.HOUSEKEEPING_LOG, 1 * 1024 * 1024)
+        except OSError:
+            log_fd = None
+        argv = [winplat.pythonw_executable(config.BRIDGE_CMD[0]), *config.BRIDGE_CMD[1:],
+                "--drain-delete-queue", "--max-items", str(max(1, int(max_items)))]
         winplat.popen_detached(
-            [*config.BRIDGE_CMD, "--drain-delete-queue", "--max-items", str(max(1, int(max_items)))],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, env=chrome.browser_env())
+            argv,
+            stdout=subprocess.DEVNULL,
+            stderr=log_fd if log_fd is not None else subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            env=chrome.browser_env(),
+        )
         return True
     except OSError:
         return False
+    finally:
+        if log_fd is not None:
+            try:
+                os.close(log_fd)
+            except OSError:
+                pass
