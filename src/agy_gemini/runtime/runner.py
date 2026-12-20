@@ -13,6 +13,7 @@ from agy_gemini.browser import chrome
 from agy_gemini.core import config, winplat
 from agy_gemini.runtime import chats
 
+USAGE_LIMIT_EXIT = 7
 GOOGLE_VERIFICATION_EXIT = 9
 GOOGLE_VERIFICATION_HINT = (
     "Google requires browser verification. Run `agy-gemini browser open` on the bridge machine, "
@@ -24,7 +25,7 @@ EXIT_HINTS = {
     4: "no live session (--queue-only)",
     5: "plan or mode not available for this account",
     6: "connector missing in this account",
-    7: "usage limit reached",
+    USAGE_LIMIT_EXIT: "Gemini usage limit reached.",
     8: "MCP server or tunnel is down",
     GOOGLE_VERIFICATION_EXIT: GOOGLE_VERIFICATION_HINT,
 }

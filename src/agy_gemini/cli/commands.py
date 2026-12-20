@@ -524,8 +524,10 @@ def cmd_model(argv: list[str]) -> int:
         models = config.available_models_for_account(acct or None)
         print(f"Refreshed Gemini models for {acct or 'default account'}:")
         for m in models:
-            print(f"  - {m['modelId']:<10} {m['name']}")
-        locked = [m for m in config.cached_modes_catalog(acct or None) if m.get("locked")]
+            entry = config.cached_mode_entry(m["modelId"], acct or None) or {}
+            quota = config.mode_quota_message(entry)
+            print(f"  - {m['modelId']:<10} {m['name']}" + (f"  [{quota}]" if quota else ""))
+        locked = res.get("locked_models") or []
         if locked:
             print("Locked (hidden in ACP clients): " + ", ".join(str(m["display_name"]) for m in locked))
         return 0
@@ -537,8 +539,10 @@ def cmd_model(argv: list[str]) -> int:
         print(f"Current model: {current} ({src})\nAvailable models:")
         for m in models:
             mid = m["modelId"]
-            print(f"  {'*' if mid == current else ' '} {mid:<10} {m['name']}")
-        locked = [m for m in config.cached_modes_catalog() if m.get("locked")]
+            entry = config.cached_mode_entry(mid) or {}
+            quota = config.mode_quota_message(entry)
+            print(f"  {'*' if mid == current else ' '} {mid:<10} {m['name']}" + (f"  [{quota}]" if quota else ""))
+        locked = [m for m in config.cached_modes_catalog() if m.get("locked") and not config.mode_quota_message(m)]
         if locked:
             print("Locked (hidden): " + ", ".join(str(m["display_name"]) for m in locked))
         return 0

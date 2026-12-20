@@ -113,6 +113,14 @@ MODEL_PICKER_LABELS = {
 }
 MODEL_DESCRIPTIONS = dict(MODEL_PICKER_LABELS)
 FALLBACK_MODEL = "auto"
+_MODE_QUOTA_STRONG = re.compile(
+    r"\b(?:quota|limit) resets?\b|\breached\b.{0,50}\b(?:quota|limit)\b|"
+    r"\b(?:quota|limit)\s+(?:reached|exceeded|exhausted)\b|"
+    r"\b(?:try|available) again\s+(?:later|tomorrow|at\b|after\b|in\b)",
+    re.I,
+)
+_MODE_QUOTA_SOFT = re.compile(r"\b(?:session|weekly|daily|monthly|usage)\s+(?:limit|quota)\b", re.I)
+_MODE_PLAN_LOCK = re.compile(r"\bupgrade\b|\brequires? (?:an? |the )?(?:subscription|paid plan)\b", re.I)
 TIMEOUT = (os.environ.get("AGY_GEMINI_TIMEOUT") or "3600").strip()
 WINDOW = (os.environ.get("AGY_GEMINI_WINDOW") or "0").strip()
 BRIDGE_CMD = split_args(os.environ.get("AGY_GEMINI_BRIDGE", "")) or [sys.executable, "-m", "agy_gemini.runtime.bridge"]
@@ -159,33 +167,60 @@ def cached_modes_catalog(account: str | None = None) -> list[dict]:
     return [m for m in raw if isinstance(m, dict) and m.get("id") and m.get("display_name")]
 
 
+def _norm_mode_key(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text or "").replace("&", " and ").strip()).lower()
+
+
 def cached_mode_entry(model_id: str, account: str | None = None) -> dict | None:
     """Look up a discovered mode entry by id, model_name, or label (case-insensitive)."""
-    key = (model_id or "").strip().lower()
+    key = _norm_mode_key(model_id)
     if not key:
         return None
     for entry in cached_modes_catalog(account):
         if key in (
-            str(entry.get("id") or "").lower(),
-            str(entry.get("model_name") or "").lower(),
-            str(entry.get("label") or "").lower(),
+            _norm_mode_key(entry.get("id") or ""),
+            _norm_mode_key(entry.get("model_name") or ""),
+            _norm_mode_key(entry.get("label") or ""),
         ):
             return entry
     return None
 
 
-def available_models_for_account(account: str | None = None) -> list[dict[str, str]]:
-    """Return ACP-ready unlocked models ``[{"modelId", "name"}]`` from the live UI probe."""
+def mode_is_plan_locked(entry: dict) -> bool:
+    """Return True when a locked entry carries an explicit plan/subscription lock signal."""
+    if not entry.get("locked"):
+        return False
+    sublabel = str(entry.get("sublabel") or "").strip()
+    if _MODE_QUOTA_STRONG.search(sublabel):
+        return False
+    return bool(entry.get("has_lock")) or bool(_MODE_PLAN_LOCK.search(sublabel))
+
+
+def mode_quota_message(entry: dict) -> str:
+    """Read quota details, including from catalogs written before quota was tracked."""
+    if not entry.get("locked"):
+        return ""
+    explicit = str(entry.get("quota_message") or "").strip()
+    if explicit:
+        return explicit
+    message = str(entry.get("sublabel") or "").strip()
+    if _MODE_QUOTA_STRONG.search(message):
+        return message
+    return message if _MODE_QUOTA_SOFT.search(message) and not _MODE_PLAN_LOCK.search(message) else ""
+
+
+def available_models_for_account(account: str | None = None, *, include_quota: bool = True) -> list[dict[str, str]]:
+    """Return ACP model choices, including plan-entitled models at their usage limit."""
     catalog = cached_modes_catalog(account)
     if not catalog:
         return [{"modelId": mid, "name": MODEL_DESCRIPTIONS[mid]} for mid in ("deep", "code", "fast", "auto")]
-    unlocked = [m for m in catalog if not m.get("locked")]
-    if not unlocked:
+    choices = [m for m in catalog if not m.get("locked") or (include_quota and mode_quota_message(m))]
+    if not choices:
         return [{"modelId": "auto", "name": MODEL_DESCRIPTIONS["auto"]}]
     order = {"deep": 1, "code": 2, "fast": 3, "auto": 4}
     seen: set[str] = set()
     models: list[dict[str, str]] = []
-    for m in sorted(unlocked, key=lambda x: (order.get(str(x["id"]), 5), str(x.get("display_name", "")))):
+    for m in sorted(choices, key=lambda x: (order.get(str(x["id"]), 5), str(x.get("display_name", "")))):
         mid = str(m["id"])
         if mid not in seen:
             seen.add(mid)
@@ -197,7 +232,7 @@ def _valid_model(raw: str) -> str:
     value = (raw or "").strip().lower()
     if value in VALID_MODELS or (value and cached_mode_entry(value)):
         return value
-    unlocked = available_models_for_account()
+    unlocked = available_models_for_account(include_quota=False)
     return unlocked[0]["modelId"] if unlocked else FALLBACK_MODEL
 
 

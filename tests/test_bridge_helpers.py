@@ -17,6 +17,109 @@ from agy_gemini.runtime import bridge
 
 
 class TestBridgeHelpers(unittest.TestCase):
+    def test_quota_limited_mode_stays_listed_and_recovers_on_next_turn(self) -> None:
+        account = "me@example.com"
+        ready = {"label": "Deeper analysis", "sublabel": "Neon", "locked": False}
+        limited = {**ready, "sublabel": "Limit resets 20 Dec, 4:38 pm", "locked": True}
+        plan_locked = {"label": "Everyday help", "sublabel": "Upgrade for higher usage limits", "locked": True}
+        snapshot = 'button "Selected model: Deeper analysis" [ref=e1]'
+        br = mock.Mock()
+        br.run.side_effect = lambda command, *_args, **_kwargs: snapshot if command == "snapshot" else ""
+        br.eval.side_effect = [[limited, plan_locked], [ready, plan_locked]]
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "ACCOUNT_CACHE", Path(tmp) / "accounts.json"):
+            bridge._remember_picker_catalog(account, bridge.parse_picker_modes([ready, plan_locked]))
+            # A quota entry can also be discovered by an account probe while Neon is already selected.
+            bridge._remember_picker_catalog(account, bridge.parse_picker_modes([limited, plan_locked]))
+            expected = [{"modelId": "deep", "name": "Neon (Deeper analysis)"}]
+            self.assertEqual(config.available_models_for_account(account), expected)
+            self.assertEqual(config.available_models_for_account(account, include_quota=False), [{"modelId": "auto", "name": "Auto"}])
+
+            with self.assertRaisesRegex(bridge.UsageLimitError, "Limit resets 20 Dec, 4:38 pm"):
+                bridge._select_mode(br, "Deeper analysis", alias="Neon", account=account)
+            self.assertEqual(config.available_models_for_account(account), expected)
+
+            self.assertEqual(bridge._select_mode(br, "Deeper analysis", alias="Neon", account=account),
+                             (True, "Deeper analysis", False))
+            self.assertEqual(config.available_models_for_account(account, include_quota=False), expected)
+            self.assertEqual(br.eval.call_count, 2)
+
+    def test_legacy_quota_snapshot_keeps_mode_visible(self) -> None:
+        catalog = [{"id": "fast", "display_name": "Everyday help", "locked": True,
+                    "sublabel": "Limit resets 20 Dec, 4:38 pm"}]
+        with mock.patch.object(config, "cached_modes_catalog", return_value=catalog):
+            self.assertEqual(config.available_models_for_account(), [{"modelId": "fast", "name": "Everyday help"}])
+
+    def test_quota_classification_upsell_and_prior_entitlement(self) -> None:
+        account = "me@example.com"
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "ACCOUNT_CACHE", Path(tmp) / "accounts.json"):
+            # Initial unlocked snapshot for Neon & Helium; Code is plan-locked with lock icon.
+            initial = [
+                {"label": "Deeper analysis", "sublabel": "Neon", "locked": False},
+                {"label": "Everyday help", "sublabel": "Helium", "locked": False},
+                {"label": "Code & complex work", "sublabel": "Upgrade for higher usage limits",
+                 "locked": True, "disabled": True, "has_lock": True},
+            ]
+            bridge._remember_picker_catalog(account, bridge.parse_picker_modes(initial))
+            self.assertIsNotNone(config.cached_mode_entry("Code and complex work", account))
+
+            # Neon shows reset + Upgrade upsell; Helium becomes disabled with non-English text (no lock icon).
+            updated = [
+                {"label": "Deeper analysis", "sublabel": "Limit resets 20 Dec, 4:38 pm · Upgrade for higher limits",
+                 "locked": True, "disabled": True, "has_lock": False},
+                {"label": "Everyday help", "sublabel": "Limite atteinte",
+                 "locked": True, "disabled": True, "has_lock": False},
+                {"label": "Code & complex work", "sublabel": "Upgrade for higher usage limits",
+                 "locked": True, "disabled": True, "has_lock": True},
+            ]
+            bridge._remember_picker_catalog(account, bridge.parse_picker_modes(updated))
+            ids = [m["modelId"] for m in config.available_models_for_account(account)]
+            self.assertEqual(ids, ["deep", "fast"])
+            self.assertIn("Limit resets", config.mode_quota_message(config.cached_mode_entry("deep", account) or {}))
+            self.assertEqual(config.mode_quota_message(config.cached_mode_entry("fast", account) or {}), "Limite atteinte")
+
+            # "Try again after ..." also classifies as quota even without prior unlock.
+            try_again = bridge.parse_picker_modes([
+                {"label": "Deeper analysis", "sublabel": "Try again after 4:38 pm", "locked": True, "disabled": True}
+            ])
+            self.assertEqual(config.mode_quota_message(try_again[0]), "Try again after 4:38 pm")
+
+    def test_mark_mode_quota_limited_triggers_picker_recheck_on_retry(self) -> None:
+        account = "me@example.com"
+        ready = {"label": "Deeper analysis", "sublabel": "Neon", "locked": False}
+        snapshot = 'button "Selected model: Deeper analysis" [ref=e1]'
+        br = mock.Mock()
+        br.run.side_effect = lambda command, *_args, **_kwargs: snapshot if command == "snapshot" else ""
+        br.eval.return_value = [ready]
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "ACCOUNT_CACHE", Path(tmp) / "accounts.json"):
+            bridge._remember_picker_catalog(account, bridge.parse_picker_modes([ready]))
+            bridge._mark_mode_quota_limited(account, "deep", "Limit resets 20 Dec, 4:38 pm")
+            self.assertEqual(config.available_models_for_account(account, include_quota=False),
+                             [{"modelId": "auto", "name": "Auto"}])
+            # Even though Neon is already selected in the tab, _select_mode must open the picker and recover.
+            self.assertEqual(bridge._select_mode(br, "Deeper analysis", alias="Neon", account=account, model_id="deep"),
+                             (True, "Deeper analysis", False))
+            self.assertEqual(br.eval.call_count, 1)
+            self.assertEqual(config.available_models_for_account(account, include_quota=False),
+                             [{"modelId": "deep", "name": "Neon (Deeper analysis)"}])
+
+    def test_reused_open_tab_does_not_retry_usage_limit_error(self) -> None:
+        args = mock.Mock(
+            window=0, model="deep", task=False, account="me@example.com",
+            resume_chat="https://gemini.google.com/app/deadbeef1234",
+            persistent_chat=True, session_id="agyg-1234",
+        )
+        fake_br = mock.Mock()
+        with mock.patch.object(bridge.chrome, "find_open_chat_target", return_value="tab-1"), \
+             mock.patch.object(bridge, "Browser", return_value=fake_br) as mock_browser, \
+             mock.patch.object(bridge, "start_chat", side_effect=bridge.UsageLimitError("Limit resets 20 Dec, 4:38 pm")) as mock_start:
+            with self.assertRaises(bridge.UsageLimitError):
+                bridge._open_or_reuse_chat(Path("."), "q1", "hi", args, "owner", None)
+            self.assertEqual(mock_start.call_count, 1)
+            self.assertEqual(mock_browser.call_count, 1)
+            fake_br.close.assert_called_once_with(close_target=False)
+
     def test_prompt_text_sandbox_and_full_modes(self) -> None:
         ws = Path(r"C:\fake\ws")
         proj = ws / "proj"

@@ -44,6 +44,13 @@ class RecordingSink(runner.Sink):
 
 
 class TestRunnerAndACP(unittest.TestCase):
+    def test_quota_error_preserves_gemini_message(self) -> None:
+        sink = acp.ACPSink("quota-test")
+        message = "Neon has reached its Gemini usage limit. Limit resets 20 Dec, 4:38 pm"
+        asyncio.run(sink.failed(runner.USAGE_LIMIT_EXIT, "Gemini usage limit reached.",
+                                [f"[agy-gemini 16:30:00] error: {message}"], ""))
+        self.assertEqual(sink.error_message, message)
+
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="agyg-run-"))
         self.ws = self.tmp / "ws"

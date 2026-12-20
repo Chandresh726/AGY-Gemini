@@ -26,6 +26,7 @@ from agy_gemini.browser.gemini_ui import (
     _detect_upgrade_modal,
     _dismiss_upgrade_modal,
     _mode_matches,
+    _norm_label,
     _read_picker_mode,
     _visible_dialog,
     extract_limit_message,
@@ -52,7 +53,7 @@ class ConnectorError(BridgeError):
 
 
 class UsageLimitError(BridgeError):
-    exit_code = 7
+    exit_code = runner.USAGE_LIMIT_EXIT
 
 
 class ServerError(BridgeError):
@@ -235,7 +236,7 @@ def _dismiss_apps_promo(br: Browser) -> dict | None:
     return None
 
 
-def _select_mode(br: Browser, want: str, alias: str | None = None, account: str = "") -> tuple[bool, str, bool]:
+def _select_mode(br: Browser, want: str, alias: str | None = None, account: str = "", model_id: str = "") -> tuple[bool, str, bool]:
     picker_ref, snap = None, ""
     for attempt in range(10):
         snap = br.run("snapshot", "-i")
@@ -247,20 +248,36 @@ def _select_mode(br: Browser, want: str, alias: str | None = None, account: str 
     if not picker_ref:
         raise RuntimeError(f"couldn't find {_PICKER_BTN_RE!r} on the page")
     current = _read_picker_mode(snap)
-    if _mode_matches(current, want, alias):
-        return True, current, False
+    already_selected = _mode_matches(current, want, alias)
+    if already_selected:
+        cached = config.cached_mode_entry(model_id or want, account)
+        if not (cached and config.mode_quota_message(cached)):
+            return True, current, False
 
     br.run("click", picker_ref)
     try:
         br.wait_fn("!!document.querySelector('[role=\"menuitemradio\"]')", 2500)
     except Exception:
         time.sleep(0.2)
+    parsed_modes = []
     try:
         raw_modes = br.eval(_READ_PICKER_MODES_JS)
         if (parsed_modes := parse_picker_modes(raw_modes if isinstance(raw_modes, list) else [])):
-            _update_account_info(account, modes_catalog=parsed_modes, modes_checked=int(time.time()))
+            _remember_picker_catalog(account, parsed_modes)
     except Exception:
         pass
+
+    want_id = (model_id or "").strip().lower()
+    selected = next(
+        (m for m in parsed_modes if (want_id and str(m.get("id") or "").lower() == want_id) or _norm_label(m["label"]) == _norm_label(want)),
+        None,
+    )
+    if selected and (quota := config.mode_quota_message(selected)):
+        br.run("press", "Escape", check=False)
+        raise UsageLimitError(f"{selected['display_name']} has reached its Gemini usage limit. {quota}")
+    if already_selected and selected and not selected.get("locked"):
+        br.run("press", "Escape", check=False)
+        return True, current, False
 
     want_alt = want.replace(" and ", " & ") if " and " in want else want.replace(" & ", " and ")
     item = re.search(rf'menuitemradio "(?:Selected )?(?:{re.escape(want)}|{re.escape(want_alt)})\b([^"]*)"[^\n]*?\bref=(e\d+)',
@@ -447,12 +464,79 @@ def _account_info(account: str) -> dict:
 
 def _update_account_info(account: str, **values) -> None:
     try:
-        data = config.account_cache_data()
-        key = (account or "default").lower()
-        entry = data.get(key) if isinstance(data.get(key), dict) else {}
-        entry.update(values)
-        data[key] = entry
-        config.write_json(config.ACCOUNT_CACHE, data)
+        with config.file_lock(config.ACCOUNT_CACHE.with_suffix(".lock")):
+            data = config.account_cache_data()
+            key = (account or "default").lower()
+            entry = data.get(key) if isinstance(data.get(key), dict) else {}
+            entry.update(values)
+            data[key] = entry
+            config.write_json(config.ACCOUNT_CACHE, data)
+    except OSError:
+        pass
+
+
+def _remember_picker_catalog(account: str, catalog: list[dict]) -> None:
+    try:
+        with config.file_lock(config.ACCOUNT_CACHE.with_suffix(".lock")):
+            data = config.account_cache_data()
+            key = (account or "default").lower()
+            acct_entry = data.get(key) if isinstance(data.get(key), dict) else {}
+            prev_raw = acct_entry.get("modes_catalog") if isinstance(acct_entry.get("modes_catalog"), list) else []
+            previous = {
+                _norm_label(entry["label"]): entry
+                for entry in prev_raw if isinstance(entry, dict) and entry.get("label")
+            }
+            for entry in catalog:
+                prior = previous.get(_norm_label(entry.get("label") or ""))
+                if (prior and not prior.get("locked") and entry.get("locked") and entry.get("disabled")
+                        and not config.mode_is_plan_locked(entry) and not config.mode_quota_message(entry)):
+                    entry["quota_message"] = str(entry.get("sublabel") or "").strip() or "Gemini usage limit reached."
+                if prior and config.mode_quota_message(entry) and prior.get("model_name"):
+                    entry.update(id=prior["id"], model_name=prior["model_name"], display_name=prior["display_name"])
+            acct_entry.update(modes_catalog=catalog, modes_checked=int(time.time()))
+            data[key] = acct_entry
+            config.write_json(config.ACCOUNT_CACHE, data)
+    except OSError:
+        pass
+
+
+def _mark_mode_quota_limited(account: str, model: str, message: str) -> None:
+    key_norm = config._norm_mode_key(model)
+    msg = str(message or "").strip() or "Gemini usage limit reached."
+    if not key_norm:
+        return
+    try:
+        with config.file_lock(config.ACCOUNT_CACHE.with_suffix(".lock")):
+            data = config.account_cache_data()
+            acct_key = (account or "").strip().lower()
+            if not acct_key or not isinstance(data.get(acct_key), dict):
+                if isinstance(data.get("default"), dict):
+                    acct_key = "default"
+                else:
+                    candidates = [k for k, v in data.items() if isinstance(v, dict) and isinstance(v.get("modes_catalog"), list)]
+                    acct_key = candidates[0] if len(candidates) == 1 else ""
+            if not acct_key:
+                return
+            acct_entry = data[acct_key]
+            catalog = acct_entry.get("modes_catalog")
+            if not isinstance(catalog, list):
+                return
+            updated = False
+            for entry in catalog:
+                if not isinstance(entry, dict):
+                    continue
+                if key_norm in (
+                    config._norm_mode_key(entry.get("id") or ""),
+                    config._norm_mode_key(entry.get("model_name") or ""),
+                    config._norm_mode_key(entry.get("label") or ""),
+                ):
+                    entry["locked"] = True
+                    entry["quota_message"] = msg
+                    updated = True
+                    break
+            if updated:
+                acct_entry["modes_checked"] = int(time.time())
+                config.write_json(config.ACCOUNT_CACHE, data)
     except OSError:
         pass
 
@@ -755,7 +839,7 @@ def _start_chat_locked(br: Browser, project: Path, qid: str, question: str, wind
 
     if model:
         want, alias = _resolve_mode_target(model, shown_email or account)
-        ok, current, asked_upgrade = _select_mode(br, want, alias=alias, account=shown_email or account)
+        ok, current, asked_upgrade = _select_mode(br, want, alias=alias, account=shown_email or account, model_id=model)
         if asked_upgrade:
             raise PlanError(f'This Google account can\'t use "{want}": Gemini asks to upgrade. Run `agy-gemini model refresh` to see available models.')
         if not ok:
@@ -792,7 +876,12 @@ def _start_chat_locked(br: Browser, project: Path, qid: str, question: str, wind
     prev = br.poll_state() if resume_chat else {}
     if resume_chat and chrome.conversation_id(prev["url"]) != chrome.conversation_id(resume_chat):
         raise BridgeError("Gemini navigated away from the saved conversation before the follow-up could be sent.")
-    return _submit_prompt(br, qid=qid, resume_chat=bool(resume_chat), timeout_s=60.0), prev
+    try:
+        return _submit_prompt(br, qid=qid, resume_chat=bool(resume_chat), timeout_s=60.0), prev
+    except UsageLimitError as exc:
+        if model:
+            _mark_mode_quota_limited(shown_email or account, model, str(exc))
+        raise
 
 
 def probe_account(account: str | None = None, connector: str | None = None) -> dict:
@@ -817,9 +906,9 @@ def _probe_account(account: str | None, connector: str | None) -> dict:
         m_prefix = re.match(r"(https://[^/]+/u/\d+)", url) or re.match(r"(https://[^/]+)", url)
         catalog = read_picker_modes(br)
         acct_key = shown_account or account
-        modes = {str(e["id"]): not bool(e.get("locked")) for e in catalog if e.get("id")} if catalog else {"auto": True}
         if catalog:
-            _update_account_info(acct_key, modes_catalog=catalog, modes_checked=int(time.time()))
+            _remember_picker_catalog(acct_key, catalog)
+        modes = {e["id"]: not e["locked"] or bool(config.mode_quota_message(e)) for e in catalog} or {"auto": True}
         task_mode = bool(find_task_toggle(br, acct_key, wait_s=TASK_TOGGLE_WAIT))
         has_connector = False
         if (box := br.try_ref(_PROMPT_BOX_RE, tries=3, delay=0.5)):
@@ -829,7 +918,8 @@ def _probe_account(account: str | None, connector: str | None) -> dict:
                 br.run(*cmd, check=False)
         return {
             "account": shown_account, "modes": modes,
-            "models": [m for m in catalog if not m["locked"]], "locked_models": [m for m in catalog if m["locked"]],
+            "models": [m for m in catalog if modes[m["id"]]],
+            "locked_models": [m for m in catalog if not modes[m["id"]]],
             "task_mode": task_mode, "connector": has_connector,
             "url_prefix": m_prefix.group(1) if m_prefix else "https://gemini.google.com",
         }
@@ -905,6 +995,11 @@ def _open_or_reuse_chat(project: Path, qid: str, question: str, a: argparse.Name
             release_warm_tab(owner=run_owner, discard=True)
         raise
     except Exception as exc:
+        if isinstance(exc, (PlanError, ConnectorError, UsageLimitError, SignedOutError, OutsideSandboxError)):
+            br.close(close_target=False)
+            if used_warm:
+                release_warm_tab(owner=run_owner, discard=True)
+            raise
         if reused_open:
             br.close(close_target=False)
             br = Browser(project, run_key=sess_key)
@@ -914,8 +1009,6 @@ def _open_or_reuse_chat(project: Path, qid: str, question: str, a: argparse.Name
             raise
         else:
             release_warm_tab(owner=run_owner, discard=True)
-            if isinstance(exc, (PlanError, ConnectorError, UsageLimitError, SignedOutError, OutsideSandboxError)):
-                raise
             used_warm, br = False, Browser(project, run_key=sess_key)
             url, prev = start_chat(br, project, qid, question, a.window, a.model, a.task, a.account,
                                    persistent_chat=a.persistent_chat, session_id=sid)
@@ -1025,6 +1118,8 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                     _log_progress(t_chunk)
                 reply = state["reply"].strip()
                 if (limit_msg := extract_limit_message(*state["banners"], reply=reply)):
+                    if a.model:
+                        _mark_mode_quota_limited(a.account or "", a.model, limit_msg)
                     raise UsageLimitError(f'Gemini usage limit reached: "{limit_msg}"')
                 no_tools = bool(no_tools_re().search(reply[:600]))
                 if no_tools:

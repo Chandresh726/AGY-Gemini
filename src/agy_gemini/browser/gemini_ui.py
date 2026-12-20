@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 import time
 
+from agy_gemini.core.config import mode_quota_message
+
 _GOOGLE_VERIFICATION_URL = r"^https://(?:www\.)?google\.[^/]+/sorry(?:[/?#]|$)"
 _PICKER_BTN_RE = r'button "(?:Open mode picker|Selected model:)'
 _PROMPT_BOX_RE = r'textbox "(?:Enter a prompt for Gemini|Ask Gemini|Describe (?:a )?task)"'
@@ -33,6 +35,8 @@ _READ_PICKER_MODES_JS = r'''(() => [...document.querySelectorAll('[role="menuite
         label: (labelEl?.innerText || '').trim(),
         sublabel: (subEl?.innerText || '').trim(),
         text_lines: textLines,
+        disabled,
+        has_lock: hasLock,
         locked: disabled || hasLock,
         checked: el.getAttribute('aria-checked') === 'true',
     };
@@ -51,7 +55,7 @@ def _clean(text: str) -> str:
 
 
 def _norm_label(text: str) -> str:
-    return _clean(text).lower().replace("&", " and ")
+    return _clean(str(text or "").replace("&", " and ")).lower()
 
 
 def _read_picker_mode(snap: str) -> str:
@@ -82,7 +86,11 @@ def parse_picker_modes(raw_items: list[dict]) -> list[dict]:
             label = lines[0]
             sublabel = lines[1] if len(lines) > 1 and not sublabel else sublabel
         is_auto = _norm_label(label) == "auto"
-        model_name = sublabel if (sublabel and not is_auto and len(sublabel.split()) <= 2 and len(sublabel) <= 24) else ""
+        locked = bool(raw.get("locked"))
+        disabled = bool(raw.get("disabled"))
+        has_lock = bool(raw.get("has_lock"))
+        quota = mode_quota_message({"locked": locked, "disabled": disabled, "has_lock": has_lock, "sublabel": sublabel})
+        model_name = sublabel if (sublabel and not is_auto and not quota and len(sublabel.split()) <= 2 and len(sublabel) <= 24) else ""
         mid = _canonical_mode_id(label, model_name)
         if mid in seen:
             continue
@@ -93,7 +101,10 @@ def parse_picker_modes(raw_items: list[dict]) -> list[dict]:
             "sublabel": sublabel,
             "model_name": model_name,
             "display_name": label if (is_auto or not model_name) else f"{model_name} ({label})",
-            "locked": bool(raw.get("locked")),
+            "locked": locked,
+            **({"disabled": True} if disabled else {}),
+            **({"has_lock": True} if has_lock else {}),
+            **({"quota_message": quota} if quota else {}),
         })
     return catalog
 

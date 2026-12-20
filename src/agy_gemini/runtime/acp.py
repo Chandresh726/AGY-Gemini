@@ -278,9 +278,16 @@ class ACPSink(Sink):
         await text_update(self.sid, "agent_message_chunk", body)
 
     async def failed(self, code: int, hint: str, stderr_tail: list[str], partial: str) -> None:
-        self.error_message = hint if code == runner.GOOGLE_VERIFICATION_EXIT else (
-            f"Bridge failed (exit {code}: {hint}). Run `agy-gemini doctor` in a terminal to check the setup.\n\n```\n" + "\n".join(stderr_tail) + "\n```"
-        )
+        if code == runner.USAGE_LIMIT_EXIT:
+            messages = (_BRIDGE_LOG_RE.sub("", line, count=1) for line in reversed(stderr_tail))
+            self.error_message = next((line.removeprefix("error: ") for line in messages if line.startswith("error: ")), hint)
+        elif code == runner.GOOGLE_VERIFICATION_EXIT:
+            self.error_message = hint
+        else:
+            self.error_message = (
+                f"Bridge failed (exit {code}: {hint}). Run `agy-gemini doctor` in a terminal to check the setup.\n\n```\n"
+                + "\n".join(stderr_tail) + "\n```"
+            )
         if partial.strip():
             await text_update(self.sid, "agent_message_chunk", partial.strip())
 
