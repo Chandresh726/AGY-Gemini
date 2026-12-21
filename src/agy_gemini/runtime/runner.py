@@ -73,6 +73,7 @@ class Session:
     mcp_servers: list[dict] = field(default_factory=list)
     proc: asyncio.subprocess.Process | None = field(default=None, init=False, repr=False)
     cancelled: bool = field(default=False, init=False)
+    _stop_sent: bool = field(default=False, init=False, repr=False)
     run_key: str = field(default="", init=False)
 
     def __post_init__(self) -> None:
@@ -168,7 +169,8 @@ def strip_progress(line: str) -> tuple[bool, str]:
 def close_tab(session: Session) -> None:
     tid = config.active_tab_for_run(session.run_key or "")
     try:
-        if session.cancelled:
+        if session.cancelled and not session._stop_sent:
+            session._stop_sent = True
             if (stopped := chrome.stop_chat_tabs(session.chat, target_id=tid)):
                 config.debug(f"clicked Stop on {stopped} tab(s) for {session.id}")
         if (count := chrome.close_chat_tabs(session.chat)):
@@ -329,7 +331,8 @@ def cancel(session: Session) -> None:
         session.cancelled = True
         tid = config.active_tab_for_run(session.run_key or "")
         chat_url = session.chat
-        if tid or chat_url:
+        if (tid or chat_url) and not session._stop_sent:
+            session._stop_sent = True
             threading.Thread(
                 target=chrome.stop_chat_tabs,
                 kwargs={"chat_url": chat_url, "target_id": tid},
@@ -460,7 +463,7 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     proc = await asyncio.create_subprocess_exec(
         *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         limit=1024 * 1024, cwd=session.cwd, env=child_env, creationflags=flags)
-    session.proc, session.cancelled = proc, False
+    session.proc, session.cancelled, session._stop_sent = proc, False, False
     stop = asyncio.Event()
     tailer = asyncio.create_task(tail_activity(session, start, stop, sink))
     session.chat = None if window == "0" else session.chat

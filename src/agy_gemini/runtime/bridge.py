@@ -17,18 +17,29 @@ from agy_gemini.browser.chrome import (
     claim_warm_tab, ensure_browser, gemini_chat_url, prewarm_tab, release_warm_tab,
 )
 from agy_gemini.browser.gemini_ui import (
+    _CLICK_SEND_JS,
     _GOOGLE_VERIFICATION_URL,
     _MAX_PASTE_BYTES,
     _PICKER_BTN_RE,
     _PROMPT_BOX_RE,
     _READ_PICKER_MODES_JS,
     _TASK_BTN_RE,
+    _TASK_SELECTED_JS,
+    _accepted,
     _detect_upgrade_modal,
     _dismiss_upgrade_modal,
+    _find_connector_item,  # noqa: F401
+    _is_google_verification_url,
     _mode_matches,
     _norm_label,
+    _paste_prompt,
+    _prompt_still_in_composer,
     _read_picker_mode,
+    _submit_state,
+    _submit_state_js,
+    _type_connector,
     _visible_dialog,
+    _wait_for_upload_ready,
     extract_limit_message,
     parse_picker_modes,
     read_picker_modes,
@@ -38,6 +49,7 @@ from agy_gemini.core.winplat import utf8_stdio
 from agy_gemini.runtime import chats, inbox, runner
 
 MODELS = config.MODEL_PICKER_LABELS
+_SUBMIT_STATE_JS = _submit_state_js()
 
 
 class BridgeError(RuntimeError):
@@ -357,42 +369,6 @@ def detect_signed_in_account() -> str | None:
         br.close(close_target=False)
 
 
-def _find_connector_item(br: Browser, connector: str, tries: int = 12, delay: float = 0.25) -> tuple[str | None, list[str]]:
-    pat = re.compile(rf'(?:menuitem|option) "{re.escape(connector)}"[^\n]*?\bref=(e\d+)', re.I)
-    if tries > 1 and hasattr(br, "wait_fn"):
-        try:
-            br.wait_fn("!!document.querySelector('[role=\"menuitem\"],[role=\"option\"]')", 2500)
-        except Exception:
-            pass
-    items: list[str] = []
-    for i in range(tries):
-        snap = br.run("snapshot", "-i")
-        if (m := pat.search(snap)):
-            return "@" + m.group(1), items
-        items = list(dict.fromkeys(re.findall(r'(?:menuitem|option) "([^"]+)"', snap)))
-        if i + 1 < tries:
-            time.sleep(delay)
-    return None, items
-
-
-def _type_connector(br: Browser, box: str, connector: str, *, tries: int = 12, delay: float = 0.25) -> tuple[str | None, list[str]]:
-    typed = "@" + (connector.split()[0] if connector.split() else connector)
-    for attempt in range(2):
-        br.run("click", box)
-        br.run("press", "Control+a")
-        br.run("press", "Backspace")
-        br.run("type", box, typed)
-        conn_ref, seen = _find_connector_item(br, connector, tries=tries, delay=delay)
-        if conn_ref or seen or attempt == 1:
-            return conn_ref, seen
-        time.sleep(0.8)
-    return None, []
-
-
-def _is_google_verification_url(url: str) -> bool:
-    return bool(re.match(_GOOGLE_VERIFICATION_URL, url or ""))
-
-
 def _check_google_verification(url: str) -> None:
     if _is_google_verification_url(url):
         raise GoogleVerificationError(runner.GOOGLE_VERIFICATION_HINT)
@@ -563,14 +539,6 @@ def find_task_toggle(br: Browser, account: str = "", wait_s: int | None = None) 
     return None
 
 
-_TASK_SELECTED_JS = (
-    '[...document.querySelectorAll("button[aria-pressed=true],[role=tab][aria-selected=true]")]'
-    '.some(b => b.innerText.trim() === "Task") || /describe (a )?task/i.test('
-    '(document.querySelector(".ql-editor,[role=\\"textbox\\"]")?.dataset?.placeholder || "")'
-    ' || (document.querySelector(".ql-editor,[role=\\"textbox\\"]")?.getAttribute("aria-label") || ""))'
-)
-
-
 def _enter_task_mode(br: Browser, task_btn: str) -> None:
     br.run("click", task_btn)
     try:
@@ -589,44 +557,6 @@ def _resolve_mode_target(model: str, account: str) -> tuple[str, str | None]:
     if key in MODELS:
         return MODELS[key], None
     raise PlanError(f'Unknown Gemini model "{model}". Run `agy-gemini model refresh` to see available models.')
-
-
-_COMPOSER_SELECTOR = '.ql-editor,[role="textbox"][aria-label="Ask Gemini"],[role="textbox"][aria-label="Enter a prompt for Gemini"],[role="textbox"][aria-label*="Describe"]'
-_SUBMIT_STATE_JS = (
-    f'(()=>{{const ed=document.querySelector({json.dumps(_COMPOSER_SELECTOR)});'
-    'const composer=(ed?.innerText||"").trim();'
-    'const generating=!!document.querySelector("button[aria-label*=\\"Stop\\"]");'
-    'const sendBtn=document.querySelector(\'button[aria-label*="Send message"],button[aria-label="Send"]\');'
-    'const canSend=!!(sendBtn&&!sendBtn.disabled&&sendBtn.getAttribute("aria-disabled")!=="true");'
-    + chrome.VISIBLE_DIALOG_JS + chrome.BANNERS_JS +
-    'return {url:location.href,composer,generating,canSend,dialog,banners};})()'
-)
-_CLICK_SEND_JS = (
-    '(()=>{const b=document.querySelector(\'button[aria-label*="Send message"],button[aria-label="Send"]\');'
-    'if(b&&!b.disabled&&b.getAttribute("aria-disabled")!=="true"){b.click();return true;}return false;})()'
-)
-
-
-def _submit_state(br: Browser) -> dict:
-    res = br.eval(_SUBMIT_STATE_JS)
-    if not isinstance(res, dict):
-        return {"url": "", "composer": "", "generating": False, "canSend": False, "dialog": None, "banners": []}
-    return {
-        "url": str(res.get("url") or ""), "composer": str(res.get("composer") or ""),
-        "generating": bool(res.get("generating")), "canSend": bool(res.get("canSend")),
-        "dialog": res.get("dialog") if isinstance(res.get("dialog"), dict) else None,
-        "banners": [str(x) for x in res["banners"]] if isinstance(res.get("banners"), list) else [],
-    }
-
-
-def _accepted(state: dict, *, resume_chat: bool, before_composer: str) -> bool:
-    return bool(state.get("generating") or (not resume_chat and re.search(r"/app/[0-9a-f]+", state.get("url") or ""))
-                or (resume_chat and before_composer and not state.get("composer")))
-
-
-def _prompt_still_in_composer(state: dict, marker: str) -> bool:
-    comp = (state.get("composer") or "").strip()
-    return bool(comp) and (not marker or marker in comp)
 
 
 def _submit_prompt(br: Browser, *, qid: str, resume_chat: bool, timeout_s: float = 60.0) -> str:
@@ -714,49 +644,6 @@ def _extract_attached_images(question: str) -> list[str]:
         except OSError:
             continue
     return found
-
-
-_UPLOAD_READY_JS = (
-    "(()=>{const hasPreview=!!document.querySelector('uploader-file-preview img,.file-preview img,"
-    "[data-test-id*=\"image\"] img,img[src^=\"blob:\"],img[src^=\"data:image/\"],"
-    "button[aria-label*=\"Remove file\"],button[aria-label*=\"Remove image\"],button[aria-label*=\"Remove attachment\"]');"
-    "const busy=[...document.querySelectorAll('uploader-file-preview mat-progress-spinner,uploader-file-preview mat-progress-bar,.file-preview mat-progress-spinner')]"
-    ".some(el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none';});"
-    "const sendBtn=[...document.querySelectorAll('button[aria-label=\"Send message\"],button.send-button')].find(b=>{const r=b.getBoundingClientRect();return r.width>0&&r.height>0;});"
-    "return {hasPreview,busy,canSend:!!(sendBtn&&!sendBtn.disabled&&sendBtn.getAttribute('aria-disabled')!=='true')};})()"
-)
-
-
-def _wait_for_upload_ready(br: Browser, timeout_s: float = 15.0) -> bool:
-    deadline, seen = time.monotonic() + timeout_s, False
-    while time.monotonic() < deadline:
-        if isinstance(st := br.eval(_UPLOAD_READY_JS), dict):
-            seen = seen or bool(st.get("hasPreview"))
-            if seen and not st.get("busy") and st.get("canSend"):
-                return True
-        time.sleep(0.4)
-    return seen
-
-
-def _paste_prompt(br: Browser, text: str) -> None:
-    paste_js = (
-        f"(()=>{{const el=document.querySelector({json.dumps(_COMPOSER_SELECTOR)})||document.activeElement;"
-        "if(!el||(!el.isContentEditable&&el.tagName!=='TEXTAREA'))return false;el.focus();"
-        f"const dt=new DataTransfer();dt.setData('text/plain',{json.dumps(text)});"
-        "el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true}));return true;})()"
-    )
-    if br.eval(paste_js) is not True:
-        br.activate_composer()
-        br.run("keyboard", "inserttext", re.sub(r"\s*\n+\s*", " ", text))
-    tail = next((ln.strip() for ln in reversed((text or "").splitlines()) if ln.strip()), "")
-    marker = tail[-24:] if tail else ""
-    time.sleep(0.05)
-    has_end = br.eval(f"(()=>{{const el=document.querySelector({json.dumps(_COMPOSER_SELECTOR)})||document.activeElement;"
-                      f"return !!(el&&(el.innerText||'').includes({json.dumps(marker)}));}})()") if marker else True
-    if has_end is not True:
-        br.activate_composer()
-        br.run("keyboard", "inserttext", re.sub(r"\s*\n+\s*", " ", text))
-        time.sleep(0.15)
 
 
 def _pace_new_tab() -> None:

@@ -568,13 +568,13 @@ def prune_idle_tabs() -> None:
     pid = config.read_pid(config.BROWSER_PID)
     if not pid or not winplat.pid_alive(pid) or not running_headless():
         return
+    protected = config.active_tab_targets()
     try:
         with config.file_lock(config.SESSION_TABS_FILE.with_suffix(".lock")):
             tabs = read_session_tabs()
             if tabs:
                 now, ttl = time.time(), config.session_tab_ttl()
                 open_ids = {str(p.get("id") or "") for p in cdp_pages()}
-                protected = config.active_tab_targets()
                 changed = False
                 for cid, info in list(tabs.items()):
                     tid, ts = str((info or {}).get("target_id") or ""), float((info or {}).get("ts") or 0)
@@ -598,8 +598,9 @@ def prune_idle_tabs() -> None:
         if not keep and len(empty) == len(pages):
             keep = next((p for p in empty if p.get("url") == "about:blank"), None) or next(iter(empty), None)
         for tab in empty:
-            if tab is not keep:
-                close_cdp_target(str(tab.get("id") or ""))
+            tid = str(tab.get("id") or "")
+            if tab is not keep and tid not in protected:
+                close_cdp_target(tid)
 
 
 def prewarm_tab(account: str | None = None, *, sync: bool = False) -> bool:

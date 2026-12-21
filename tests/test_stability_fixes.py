@@ -86,6 +86,12 @@ class TestCancelFencingAndWebStop(unittest.TestCase):
         m_kill.assert_called_once_with(999999)
         m_stop.assert_called_once_with(chat_url=sess.chat, target_id="TGT-1")
 
+        # Subsequent close_tab() must not issue a duplicate Stop CDP call
+        with mock.patch.object(chrome, "stop_chat_tabs") as m_stop2, \
+             mock.patch.object(chrome, "close_chat_tabs", return_value=1):
+            runner.close_tab(sess)
+        m_stop2.assert_not_called()
+
     def test_stop_chat_tabs_clicks_stop_on_matching_target(self) -> None:
         pages = [
             {"id": "T1", "url": "https://gemini.google.com/app/aaaa1111bbbb"},
@@ -392,6 +398,37 @@ class TestCdpDeadlineAndChatPruning(unittest.TestCase):
         self.assertFalse(stale_empty.exists())
         self.assertTrue(stale_with_chat.exists())
         self.assertTrue(fresh_empty.exists())
+
+    def test_stdio_session_wraps_startup_eof_as_runtime_error(self) -> None:
+        srv = {"name": "exits-fast", "command": sys.executable, "args": ["-c", "import sys; sys.exit(1)"]}
+        sess = client_proxy._StdioSession(srv)
+        try:
+            with self.assertRaises(RuntimeError):
+                sess.request("tools/list", {}, timeout=5.0)
+        finally:
+            sess.close()
+
+    def test_prune_idle_tabs_protects_active_blank_tabs(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="agyg-blank-"))
+        with mock.patch.object(config, "CACHE_DIR", tmp), \
+             mock.patch.object(config, "SESSION_TABS_FILE", tmp / "session-tabs.json"), \
+             mock.patch.object(config, "WARM_TAB_FILE", tmp / "warm-tab.json"), \
+             mock.patch.object(config, "ACTIVE_TABS_DIR", tmp / "active-tabs"), \
+             mock.patch.object(config, "read_pid", return_value=os.getpid()), \
+             mock.patch.object(chrome.winplat, "pid_alive", return_value=True), \
+             mock.patch.object(chrome, "running_headless", return_value=True):
+            config.register_active_tab("run-blank", "TID-ACTIVE-BLANK")
+            pages = [
+                {"id": "TID-WARM", "url": "https://gemini.google.com/app"},
+                {"id": "TID-ACTIVE-BLANK", "url": "https://gemini.google.com/app"},
+                {"id": "TID-ORPHAN-BLANK", "url": "https://gemini.google.com/app"},
+            ]
+            chrome.write_warm_state({"target_id": "TID-WARM", "busy": False, "pid": 0})
+            closed: list[str] = []
+            with mock.patch.object(chrome, "cdp_pages", return_value=pages), \
+                 mock.patch.object(chrome, "close_cdp_target", side_effect=lambda tid: closed.append(tid) or True):
+                chrome.prune_idle_tabs()
+            self.assertEqual(closed, ["TID-ORPHAN-BLANK"])
 
 
 if __name__ == "__main__":

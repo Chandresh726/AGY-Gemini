@@ -368,12 +368,12 @@ class _StdioSession:
         with self.lock:
             for attempt in range(2):
                 reused = self.is_alive()
-                if not reused:
-                    self._start(min(timeout, 30.0))
-                req_id = self.next_id
-                self.next_id += 1
-                msg = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
                 try:
+                    if not reused:
+                        self._start(min(timeout, 30.0))
+                    req_id = self.next_id
+                    self.next_id += 1
+                    msg = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
                     assert self.proc is not None and self.proc.stdin is not None
                     self.proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
                     self.proc.stdin.flush()
