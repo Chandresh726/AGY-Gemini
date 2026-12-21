@@ -273,7 +273,7 @@ class TestClientIntegration(unittest.TestCase):
         self.assertTrue(any(u.get("sessionUpdate") == "available_commands_update" for u in updates))
         self.assertTrue(any(u.get("sessionUpdate") == "session_info_update" and u.get("title") == "My Plan" for u in updates))
         self.assertTrue(any(u.get("sessionUpdate") == "plan" and u["entries"][0]["content"] == "Step 1" for u in updates))
-        self.assertTrue(any(u.get("sessionUpdate") == "agent_thought_chunk" and "[plan] Step 1" in u["content"]["text"] for u in updates))
+        self.assertFalse(any(u.get("sessionUpdate") == "agent_thought_chunk" and "[plan]" in u["content"]["text"] for u in updates))
 
         listed = by_id[7]["result"]["sessions"]
         self.assertTrue(any(item.get("title") == "My Plan" for item in listed))

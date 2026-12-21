@@ -430,6 +430,56 @@ class TestCdpDeadlineAndChatPruning(unittest.TestCase):
                 chrome.prune_idle_tabs()
             self.assertEqual(closed, ["TID-ORPHAN-BLANK"])
 
+    def test_resumed_turn_ignores_previous_reply_until_dom_count_grows(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="agyg-resumed-"))
+        chat_url = "https://gemini.google.com/app/abcdef123456"
+        qdir = inbox.state_dir(tmp) / "questions"
+        qdir.mkdir(parents=True, exist_ok=True)
+        (qdir / "q2.md").write_text("follow up", encoding="utf-8")
+        with inbox.lock(tmp):
+            inbox.write_state(tmp, {
+                "delivered": ["q2"],
+                "session": {"id": "s1", "chat": chat_url, "started": time.time(), "hb": time.time()},
+            })
+        br = mock.Mock()
+        br.target_id = "T1"
+        polls = [
+            # Same replyCount=1 as previous_response, even though text changed slightly — must NOT leak!
+            {"url": chat_url, "allowed": "", "generating": True, "thought": "old thought changed",
+             "reply": "Submitted the full analysis of q1 (finished streaming later) " + "x" * 140,
+             "thoughtCount": 1, "replyCount": 1, "banners": []},
+        ]
+        progress_lines: list[str] = []
+
+        def _poll():
+            if polls:
+                return polls.pop(0)
+            inbox.submit_answer(tmp, "q2", "clean answer for q2")
+            return {"url": chat_url, "allowed": "", "generating": False, "thought": "", "reply": "",
+                    "thoughtCount": 2, "replyCount": 2, "banners": []}
+
+        br.poll_state.side_effect = _poll
+        args = SimpleNamespace(
+            queue_only=False, timeout=30.0, window=0.0, session_id="agyg-res1",
+            persistent_chat=True, model="deep", account="",
+        )
+        prev = {"url": chat_url, "thought": "old thought", "reply": "Submitted the full analysis of q1",
+                "thoughtCount": 1, "replyCount": 1}
+        t_now = [1000.0]
+
+        def _fake_sleep(_s):
+            t_now[0] += 4.0
+
+        with mock.patch.object(bridge, "_log_progress", side_effect=progress_lines.append), \
+             mock.patch.object(bridge.time, "time", side_effect=lambda: t_now[0]), \
+             mock.patch.object(bridge.time, "sleep", side_effect=_fake_sleep):
+            code = bridge._poll_until_done(
+                tmp, "q2", "follow up", args, br,
+                used_warm=False, run_owner="own1", sess_key="s1", t0=t_now[0], previous_response=prev,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(progress_lines, [])
+
 
 if __name__ == "__main__":
     unittest.main()

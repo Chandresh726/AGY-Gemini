@@ -233,7 +233,7 @@ def tool_content(rec: dict) -> list:
 
 class ACPSink(Sink):
     def __init__(self, sid: str) -> None:
-        self.sid, self.error_message, self._last_plan_step = sid, None, ""
+        self.sid, self.error_message = sid, None
         self._plan_only_ids: set = set()
 
     async def progress(self, line: str) -> None:
@@ -257,12 +257,6 @@ class ACPSink(Sink):
             ]
             if entries:
                 await notify(self.sid, {"sessionUpdate": "plan", "entries": entries})
-                done = sum(1 for e in entries if e["status"] == "completed")
-                active = next((e["content"] for e in entries if e["status"] == "in_progress"), "")
-                note = f"{active} ({done}/{len(entries)} done)" if active else (f"All {len(entries)} steps completed" if done == len(entries) else "")
-                if note and note != self._last_plan_step:
-                    self._last_plan_step = note
-                    await text_update(self.sid, "agent_thought_chunk", f"[plan] {note}\n")
                 self._plan_only_ids.add(rec.get("id"))
                 return
         tool_name, raw_input, _ = _unwrap_tool(rec)

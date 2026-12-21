@@ -988,8 +988,9 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
             st = _read_bridge_state()
             s, delivered = _turn_session(st, qid), qid in st.get("delivered", [])
             state = br.poll_state()
-            for f in ("thought", "reply"):
-                if state[f] == previous_response.get(f):
+            for f, count_k in (("thought", "thoughtCount"), ("reply", "replyCount")):
+                prev_cnt, cur_cnt = previous_response.get(count_k), state.get(count_k)
+                if (prev_cnt is not None and cur_cnt is not None and cur_cnt <= prev_cnt) or state[f] == previous_response.get(f):
                     state[f] = ""
             url = state["url"]
             _check_google_verification(url)

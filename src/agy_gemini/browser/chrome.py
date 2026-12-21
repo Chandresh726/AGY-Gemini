@@ -376,20 +376,25 @@ class Browser:
             'const r=el.getBoundingClientRect(),s=getComputedStyle(el);'
             'return r.width>0&&r.height>0&&s.visibility!=="hidden"&&s.display!=="none";});'
             'const generating=stopBtn||busyEl;'
-            'const thought=([...document.querySelectorAll("model-thoughts,.thought-content,.thinking-content")].pop()?.innerText||"").trim();'
-            'const reply=([...document.querySelectorAll("message-content")].pop()?.innerText||"");'
+            'const thoughtEls=[...document.querySelectorAll("model-thoughts,.thought-content,.thinking-content")];'
+            'const thought=(thoughtEls[thoughtEls.length-1]?.innerText||"").trim();'
+            'const replyEls=[...document.querySelectorAll("message-content")];'
+            'const reply=(replyEls[replyEls.length-1]?.innerText||"");'
             + BANNERS_JS +
-            'return {url:location.href,allowed,generating,thought,reply,banners};})()',
+            'return {url:location.href,allowed,generating,thought,reply,thoughtCount:thoughtEls.length,replyCount:replyEls.length,banners};})()',
             retry=True,
         )
         if not isinstance(res, dict):
-            return {"url": "", "allowed": "", "generating": False, "thought": "", "reply": "", "banners": []}
+            return {"url": "", "allowed": "", "generating": False, "thought": "", "reply": "",
+                    "thoughtCount": 0, "replyCount": 0, "banners": []}
         allowed_val = res.get("allowed")
         allowed_str = ("Allow once" if allowed_val else "") if isinstance(allowed_val, bool) else str(allowed_val or "")
         return {
             "url": str(res.get("url") or ""), "allowed": allowed_str,
             "generating": bool(res.get("generating")), "thought": str(res.get("thought") or ""),
             "reply": str(res.get("reply") or ""),
+            "thoughtCount": int(res.get("thoughtCount") or 0),
+            "replyCount": int(res.get("replyCount") or 0),
             "banners": [str(x) for x in res["banners"]] if isinstance(res.get("banners"), list) else [],
         }
 
