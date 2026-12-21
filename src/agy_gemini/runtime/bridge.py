@@ -779,23 +779,28 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: floa
                task: bool = False, account: str | None = None, connector: str | None = None,
                *, reuse_tab: bool = False, resume_chat: str | None = None,
                persistent_chat: bool = False, session_id: str = "") -> tuple[str, dict]:
-    with config.file_lock(config.CACHE_DIR / "browser-probe.lock", timeout=120):
-        return _start_chat_locked(br, project, qid, question, window, model, task=task, account=account,
-                                  connector=connector, reuse_tab=reuse_tab, resume_chat=resume_chat,
-                                  persistent_chat=persistent_chat, session_id=session_id)
-
-
-def _start_chat_locked(br: Browser, project: Path, qid: str, question: str, window: float, model: str | None,
-                       task: bool = False, account: str | None = None, connector: str | None = None,
-                       *, reuse_tab: bool = False, resume_chat: str | None = None,
-                       persistent_chat: bool = False, session_id: str = "") -> tuple[str, dict]:
     account = account_default() if account is None else account
     connector = connector or connector_name()
-    ensure_browser()
     target_url = resume_chat or gemini_chat_url(account)
+    run_owner = os.environ.get("AGY_GEMINI_RUN_KEY") or f"pid-{os.getpid()}"
+    with config.file_lock(config.CACHE_DIR / "browser-probe.lock", timeout=120):
+        ensure_browser()
+        if not reuse_tab:
+            _pace_new_tab()
+            br.run("tab", "new", target_url)
+        if br.target_id:
+            config.register_active_tab(run_owner, br.target_id)
+    return _start_chat_in_tab(br, project, qid, question, window, model, task=task, account=account,
+                              connector=connector, target_url=target_url, reuse_tab=reuse_tab,
+                              resume_chat=resume_chat, persistent_chat=persistent_chat,
+                              session_id=session_id, run_owner=run_owner)
+
+
+def _start_chat_in_tab(br: Browser, project: Path, qid: str, question: str, window: float, model: str | None,
+                       task: bool = False, account: str = "", connector: str = "", target_url: str = "",
+                       *, reuse_tab: bool = False, resume_chat: str | None = None,
+                       persistent_chat: bool = False, session_id: str = "", run_owner: str = "") -> tuple[str, dict]:
     if not reuse_tab:
-        _pace_new_tab()
-        br.run("tab", "new", target_url)
         try:
             _wait_for_gemini_editor(br, target_url=target_url, allow_recovery=True)
         except GoogleVerificationError:
@@ -808,6 +813,8 @@ def _start_chat_locked(br: Browser, project: Path, qid: str, question: str, wind
         if _is_google_verification_url(br.run("get", "url", check=False)) and not _recover_google_verification(br, target_url):
             raise GoogleVerificationError(runner.GOOGLE_VERIFICATION_HINT)
         log("reusing open Gemini conversation tab" if resume_chat else "reusing pre-loaded Gemini tab")
+    if br.target_id and run_owner:
+        config.register_active_tab(run_owner, br.target_id)
 
     shown_email = check_account(br, account)
     _dismiss_apps_promo(br)
@@ -1031,17 +1038,39 @@ def _recent_mcp_activity(activity_file: Path, now: float, window_s: float = 30.0
 
 def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespace, br: Browser,
                      used_warm: bool, run_owner: str, sess_key: str | None, t0: float, previous_response: dict) -> int:
-    answer_path = inbox.state_dir(project) / "answers" / f"{qid}.md"
     activity_file, turn_sid = config.activity_path(), str(getattr(a, "session_id", "") or "").strip()
+    state_file = inbox.state_dir(project) / "bridge.json"
     last_check = last_hb = 0.0
     restarted, idle_checks, off_chat_checks, poll_interval = False, 0, 0, 3.0
     thought_cursor = reply_cursor = ""
+    cached_st: dict | None = None
+    cached_st_mtime = -1
+    seen_mcp_activity = False
+    last_mcp_ts = 0.0
+    lost_tab_since = 0.0
+    lost_tab_logged = False
+    lost_tab_grace_s = float(_env_int("AGY_GEMINI_LOST_TAB_GRACE", 300))
+
+    def _read_bridge_state() -> dict:
+        nonlocal cached_st, cached_st_mtime
+        try:
+            mtime = state_file.stat().st_mtime_ns
+        except OSError:
+            mtime = -1
+        if cached_st is not None and mtime != -1 and mtime == cached_st_mtime:
+            return cached_st
+        with inbox.lock(project):
+            cached_st = inbox.read_state(project)
+        try:
+            cached_st_mtime = state_file.stat().st_mtime_ns
+        except OSError:
+            cached_st_mtime = -1
+        return cached_st
 
     while time.time() - t0 < a.timeout:
         if (text := inbox.read_answer(project, qid)) is not None and text.strip():
             if not a.queue_only:
-                with inbox.lock(project):
-                    cur_chat = str(_turn_session(inbox.read_state(project), qid).get("chat") or "")
+                cur_chat = str(_turn_session(_read_bridge_state(), qid).get("chat") or "")
                 if not chrome.conversation_id(cur_chat):
                     for attempt in range(3):
                         if chrome.conversation_id(live := br.run("get", "url", check=False)):
@@ -1063,16 +1092,14 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
         now = time.time()
         if a.queue_only and now - last_check > 10:
             last_check = now
-            with inbox.lock(project):
-                st = inbox.read_state(project)
+            st = _read_bridge_state()
             if qid not in st.get("delivered", []) and not inbox.alive(st.get("session") or {}, now):
                 log(f"{qid}: the session stopped waiting before picking this up (--queue-only)")
                 return 4
         elif not a.queue_only and now - last_check > poll_interval:
             last_check = now
-            with inbox.lock(project):
-                st = inbox.read_state(project)
-                s, delivered = _turn_session(st, qid), qid in st.get("delivered", [])
+            st = _read_bridge_state()
+            s, delivered = _turn_session(st, qid), qid in st.get("delivered", [])
             state = br.poll_state()
             for f in ("thought", "reply"):
                 if state[f] == previous_response.get(f):
@@ -1083,11 +1110,16 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
             if re.search(r"/app/[0-9a-f]+", url_norm) and chat_norm != url_norm and chat_norm.endswith("/app"):
                 s["chat"] = url
                 _record_chat_url(project, qid, url, a.window)
+                cached_st_mtime = -1
                 chat_norm = url_norm
                 log(f"chat: {url}")
             active_mcp = _recent_mcp_activity(activity_file, now, window_s=30.0, sid=turn_sid)
+            if active_mcp:
+                seen_mcp_activity = True
+                last_mcp_ts = now
             if chat_norm and url_norm == chat_norm:
                 off_chat_checks = 0
+                lost_tab_since = 0.0
                 if state["allowed"]:
                     log(f'{qid}: clicked "{state["allowed"]}" on tool permission prompt')
                     idle_checks = 0
@@ -1110,7 +1142,16 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
             else:
                 poll_interval = 10.0
                 off_chat_checks = 0 if active_mcp else off_chat_checks + 1
-                ended = (not delivered and not inbox.alive(s, now)) or (off_chat_checks >= 6 and now - float(s.get("started", 0)) > 60)
+                if not url and (delivered or seen_mcp_activity):
+                    if not lost_tab_since:
+                        lost_tab_since = now
+                    if not lost_tab_logged and off_chat_checks >= 2:
+                        lost_tab_logged = True
+                        log(f"{qid}: lost contact with the Gemini tab; continuing to wait for submit_answer over MCP")
+                    quiet_for = now - max(last_mcp_ts, lost_tab_since)
+                    ended = quiet_for >= lost_tab_grace_s
+                else:
+                    ended = (not delivered and not inbox.alive(s, now)) or (off_chat_checks >= 6 and now - float(s.get("started", 0)) > 60)
 
             if ended and inbox.read_answer(project, qid) is None:
                 thought_cursor, t_chunk = _emit_progress_delta(thought_cursor, state["thought"], flush=True)
@@ -1164,7 +1205,7 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
 
     if used_warm:
         release_warm_tab(owner=run_owner, discard=True)
-    log(f"{qid}: no answer within {a.timeout}s; it may still arrive at {answer_path}")
+    log(f"{qid}: no answer within {a.timeout}s; it may still arrive at {inbox.state_dir(project) / 'answers' / f'{qid}.md'}")
     return 1
 
 
@@ -1238,6 +1279,7 @@ def _main(argv: list[str] | None = None) -> int:
     try:
         return _poll_until_done(project, qid, question, a, br, used_warm, run_owner, sess_key, t0, prev)
     finally:
+        config.unregister_active_tab(run_owner)
         br.close(close_target=False)
 
 

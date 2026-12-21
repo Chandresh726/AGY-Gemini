@@ -184,9 +184,13 @@ class _WebSocket:
         self._send_frame(0x1, text.encode("utf-8"))
 
     def recv_text(self, timeout: float = 30.0) -> str:
-        self._sock.settimeout(timeout)
+        deadline = time.monotonic() + max(0.05, float(timeout))
         fragments: list[bytes] = []
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"WebSocket recv timed out after {timeout:.1f}s")
+            self._sock.settimeout(remaining)
             b1, b2 = self._read_exact(2)
             fin, opcode, masked, length = bool(b1 & 0x80), b1 & 0x0F, bool(b2 & 0x80), b2 & 0x7F
             if length == 126:

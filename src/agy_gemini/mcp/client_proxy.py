@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import os
+import queue
 import subprocess
 import threading
 import time
@@ -19,9 +21,13 @@ BRIDGES_LOCK = config.STATE_DIR / "client-bridges.lock"
 TOOLS_CACHE_FILE = config.STATE_DIR / "client-tools-cache.json"
 _TOOLS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 _TOOLS_CACHE_TTL_S = 60.0
+_TOOLS_CACHE_LOCK = threading.Lock()
 _HTTP_SESSIONS: dict[tuple[str, tuple[tuple[str, str], ...]], tuple[float, str]] = {}
 _HTTP_SESSIONS_TTL_S = 600.0
 _HTTP_SESSIONS_LOCK = threading.Lock()
+_STDIO_POOL: dict[str, "_StdioSession"] = {}
+_STDIO_POOL_TTL_S = 300.0
+_STDIO_POOL_LOCK = threading.Lock()
 _BRIDGES_CACHE: tuple[str, int, int, float, dict[str, dict[str, Any]]] | None = None
 _BRIDGES_PID_TTL_S = 2.0
 
@@ -248,40 +254,167 @@ def _http_mcp_request(srv: dict[str, Any], method: str, params: dict[str, Any], 
     return resp.get("result") if isinstance(resp.get("result"), dict) else {"value": resp.get("result")}
 
 
-def _stdio_mcp_request(srv: dict[str, Any], method: str, params: dict[str, Any], timeout: float = 60.0) -> dict[str, Any]:
-    cmd = str(srv.get("command") or "").strip()
-    if not cmd:
-        raise RuntimeError("MCP stdio server entry is missing 'command'")
-    env = {**os.environ, **_normalize_kv(srv.get("env"))}
-    flags = (winplat.CREATE_NO_WINDOW | winplat.CREATE_NEW_PROCESS_GROUP) if winplat.IS_WINDOWS else 0
-    proc = subprocess.Popen(
-        [cmd, *(str(a) for a in (srv.get("args") or ()))],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, creationflags=flags)
-    try:
-        msgs = [_MCP_INIT_MSG, _MCP_INITIALIZED_MSG, {"jsonrpc": "2.0", "id": 2, "method": method, "params": params}]
-        payload = "".join(json.dumps(m) + "\n" for m in msgs).encode("utf-8")
-        try:
-            out, err = proc.communicate(input=payload, timeout=timeout)
-        except subprocess.TimeoutExpired as e:
-            winplat.kill_tree(proc.pid)
-            raise RuntimeError(f"MCP stdio {method} timed out after {timeout}s") from e
-        for line in (out or b"").decode("utf-8", errors="replace").splitlines():
-            if not (line := line.strip()).startswith("{"):
+class _StdioSession:
+    """Persistent stdio MCP server subprocess with a dedicated line-reader queue."""
+
+    def __init__(self, srv: dict[str, Any]):
+        self.srv = srv
+        self.lock = threading.Lock()
+        self.proc: subprocess.Popen | None = None
+        self.lines: queue.Queue[str | None] = queue.Queue()
+        self.err_tail: list[str] = []
+        self.next_id = 2
+        self.last_used = time.monotonic()
+
+    def is_alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def close(self) -> None:
+        proc, self.proc = self.proc, None
+        if proc is not None:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if proc.poll() is None:
+                winplat.kill_tree(proc.pid)
+            try:
+                proc.wait(timeout=1.0)
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    def _start(self, timeout: float) -> None:
+        self.close()
+        cmd = str(self.srv.get("command") or "").strip()
+        if not cmd:
+            raise RuntimeError("MCP stdio server entry is missing 'command'")
+        env = {**os.environ, **_normalize_kv(self.srv.get("env"))}
+        flags = (winplat.CREATE_NO_WINDOW | winplat.CREATE_NEW_PROCESS_GROUP) if winplat.IS_WINDOWS else 0
+        proc = subprocess.Popen(
+            [cmd, *(str(a) for a in (self.srv.get("args") or ()))],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=env, creationflags=flags,
+        )
+        lines: queue.Queue[str | None] = queue.Queue()
+        err_tail: list[str] = []
+
+        def _pump_out():
+            assert proc.stdout is not None
+            try:
+                for raw in proc.stdout:
+                    lines.put(raw.decode("utf-8", errors="replace"))
+            except OSError:
+                pass
+            finally:
+                lines.put(None)
+
+        def _pump_err():
+            assert proc.stderr is not None
+            try:
+                for raw in proc.stderr:
+                    txt = raw.decode("utf-8", errors="replace").strip()
+                    if txt:
+                        err_tail.append(txt)
+                        if len(err_tail) > 20:
+                            del err_tail[:-20]
+            except OSError:
+                pass
+
+        threading.Thread(target=_pump_out, daemon=True).start()
+        threading.Thread(target=_pump_err, daemon=True).start()
+        self.proc, self.lines, self.err_tail, self.next_id = proc, lines, err_tail, 2
+
+        init_payload = (json.dumps(_MCP_INIT_MSG) + "\n").encode("utf-8")
+        assert proc.stdin is not None
+        proc.stdin.write(init_payload)
+        proc.stdin.flush()
+        self._wait_for_id(1, "initialize", timeout)
+        proc.stdin.write((json.dumps(_MCP_INITIALIZED_MSG) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+
+    def _wait_for_id(self, req_id: int, method: str, timeout: float) -> dict[str, Any]:
+        deadline = time.monotonic() + max(0.5, float(timeout))
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                self.close()
+                raise RuntimeError(f"MCP stdio {method} timed out after {timeout}s")
+            try:
+                line = self.lines.get(timeout=rem)
+            except queue.Empty as e:
+                self.close()
+                raise RuntimeError(f"MCP stdio {method} timed out after {timeout}s") from e
+            if line is None:
+                err_txt = " | ".join(self.err_tail)[-400:]
+                self.close()
+                name = self.srv.get("name") or self.srv.get("command") or "stdio"
+                raise EOFError(f"MCP stdio server '{name}' returned no response for {method}. {err_txt}")
+            stripped = line.strip()
+            if not stripped.startswith("{"):
                 continue
             try:
-                msg = json.loads(line)
+                msg = json.loads(stripped)
             except ValueError:
                 continue
-            if isinstance(msg, dict) and msg.get("id") == 2:
+            if isinstance(msg, dict) and msg.get("id") == req_id:
                 if "error" in msg:
                     raise RuntimeError(f"MCP {method} error: {msg['error']}")
                 res = msg.get("result")
                 return res if isinstance(res, dict) else {"value": res}
-        err_txt = (err or b"").decode("utf-8", errors="replace").strip()[-400:]
-        raise RuntimeError(f"MCP stdio server '{srv.get('name') or cmd}' returned no response for {method}. {err_txt}")
-    finally:
-        if proc.poll() is None:
-            winplat.kill_tree(proc.pid)
+
+    def request(self, method: str, params: dict[str, Any], timeout: float) -> dict[str, Any]:
+        with self.lock:
+            for attempt in range(2):
+                reused = self.is_alive()
+                if not reused:
+                    self._start(min(timeout, 30.0))
+                req_id = self.next_id
+                self.next_id += 1
+                msg = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
+                try:
+                    assert self.proc is not None and self.proc.stdin is not None
+                    self.proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
+                    self.proc.stdin.flush()
+                    res = self._wait_for_id(req_id, method, timeout)
+                    self.last_used = time.monotonic()
+                    return res
+                except (BrokenPipeError, OSError, EOFError) as exc:
+                    self.close()
+                    if reused and attempt == 0:
+                        continue
+                    raise RuntimeError(str(exc)) from exc
+            raise RuntimeError(f"MCP stdio {method} failed after retry")
+
+
+def _cleanup_stdio_pool(*, force: bool = False) -> None:
+    now = time.monotonic()
+    stale: list[_StdioSession] = []
+    with _STDIO_POOL_LOCK:
+        for key in list(_STDIO_POOL):
+            sess = _STDIO_POOL[key]
+            if force or not sess.is_alive() or (now - sess.last_used) > _STDIO_POOL_TTL_S:
+                stale.append(_STDIO_POOL.pop(key))
+    for sess in stale:
+        sess.close()
+
+
+atexit.register(_cleanup_stdio_pool, force=True)
+
+
+def _stdio_mcp_request(srv: dict[str, Any], method: str, params: dict[str, Any], timeout: float = 60.0) -> dict[str, Any]:
+    cmd = str(srv.get("command") or "").strip()
+    if not cmd:
+        raise RuntimeError("MCP stdio server entry is missing 'command'")
+    _cleanup_stdio_pool()
+    key = _server_cache_key(srv)
+    with _STDIO_POOL_LOCK:
+        sess = _STDIO_POOL.get(key)
+        if sess is None:
+            sess = _StdioSession(srv)
+            _STDIO_POOL[key] = sess
+    return sess.request(method, params, timeout)
 
 
 def _mcp_request(srv: dict[str, Any], method: str, params: dict[str, Any], timeout: float = 60.0) -> dict[str, Any]:
@@ -309,13 +442,15 @@ def list_tools(bridge: dict[str, Any], *, query: str = "", refresh: bool = False
             continue
         sname = str(srv.get("name") or srv.get("url") or srv.get("command") or "mcp")
         ckey = _server_cache_key(srv)
-        cached = _TOOLS_CACHE.get(ckey)
+        with _TOOLS_CACHE_LOCK:
+            cached = _TOOLS_CACHE.get(ckey)
         if not refresh and cached and now - cached[0] < _TOOLS_CACHE_TTL_S:
             raw_tools = cached[1]
         else:
             res = _mcp_request(srv, "tools/list", {}, timeout=30.0)
             raw_tools = res.get("tools") if isinstance(res.get("tools"), list) else []
-            _TOOLS_CACHE[ckey] = (now, raw_tools)
+            with _TOOLS_CACHE_LOCK:
+                _TOOLS_CACHE[ckey] = (now, raw_tools)
         for t in raw_tools:
             if isinstance(t, dict) and t.get("name"):
                 item = {"server": sname, "name": str(t["name"]),

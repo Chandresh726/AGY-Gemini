@@ -561,12 +561,15 @@ class TestBridgeHelpers(unittest.TestCase):
             "https://gemini.google.com/app",       # second get url (bounced)
         ]
         with mock.patch.object(bridge, "ensure_browser"), \
+             mock.patch.object(bridge, "_pace_new_tab"), \
+             mock.patch.object(config, "file_lock", return_value=mock.MagicMock()), \
+             mock.patch.object(config, "register_active_tab"), \
              mock.patch.object(bridge, "wait_page_loaded"), \
              mock.patch.object(bridge, "check_account", return_value="owner@example.com"), \
              mock.patch.object(bridge, "_dismiss_apps_promo", return_value=None), \
              mock.patch.object(bridge.time, "sleep") as sleep_mock:
             with self.assertRaises(bridge.BridgeError) as ctx:
-                bridge._start_chat_locked(
+                bridge.start_chat(
                     br, proj, "q2", "hi", 0, None,
                     account="owner@example.com", connector="AGY-Gemini",
                     resume_chat=resume_url, persistent_chat=True,
@@ -586,6 +589,9 @@ class TestBridgeHelpers(unittest.TestCase):
         br_ok.ref.return_value = "@e1"
         br_ok.poll_state.return_value = {"url": resume_url}
         with mock.patch.object(bridge, "ensure_browser"), \
+             mock.patch.object(bridge, "_pace_new_tab"), \
+             mock.patch.object(config, "file_lock", return_value=mock.MagicMock()), \
+             mock.patch.object(config, "register_active_tab"), \
              mock.patch.object(bridge, "wait_page_loaded"), \
              mock.patch.object(bridge, "check_account", return_value="owner@example.com"), \
              mock.patch.object(bridge, "_dismiss_apps_promo", return_value=None), \
@@ -594,7 +600,7 @@ class TestBridgeHelpers(unittest.TestCase):
              mock.patch.object(bridge, "_paste_prompt"), \
              mock.patch.object(bridge, "_submit_prompt", return_value=resume_url), \
              mock.patch.object(bridge.time, "sleep", return_value=None):
-            url, _ = bridge._start_chat_locked(
+            url, _ = bridge.start_chat(
                 br_ok, proj, "q2", "hi", 0, None,
                 account="owner@example.com", connector="AGY-Gemini",
                 resume_chat=resume_url, persistent_chat=True,
@@ -614,10 +620,12 @@ class TestBridgeHelpers(unittest.TestCase):
                 br.run.return_value = challenge_url
                 with mock.patch.object(bridge, "ensure_browser"), \
                      mock.patch.object(bridge, "_pace_new_tab"), \
+                     mock.patch.object(config, "file_lock", return_value=mock.MagicMock()), \
+                     mock.patch.object(config, "register_active_tab"), \
                      mock.patch.object(config, "auto_open_verify_enabled", return_value=False), \
                      mock.patch.object(bridge, "check_account") as check_account:
                     with self.assertRaisesRegex(bridge.GoogleVerificationError, "browser open"):
-                        bridge._start_chat_locked(
+                        bridge.start_chat(
                             br, Path.cwd(), "q2", "hi", 0, None,
                             account="owner@example.com", connector="AGY-Gemini",
                             resume_chat=resume_chat, reuse_tab=reuse_tab,

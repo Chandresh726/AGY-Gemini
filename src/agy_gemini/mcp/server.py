@@ -288,7 +288,10 @@ class ProxyMCPServer(MCPServer):
     async def call_tool(self, name: str, arguments: dict, context=None):
         if self._tool_manager.get_tool(name) is not None:
             args = dict(arguments) if isinstance(arguments, dict) else {}
-            tok = _current_turn_sid.set(str(args.pop("session_id", "") or "").strip())
+            sid = str(args.pop("session_id", "") or "").strip()
+            if sid and config.is_session_cancelled(sid):
+                raise ToolError("This turn was cancelled by the user. Stop immediately and do not invoke further tools.")
+            tok = _current_turn_sid.set(sid)
             try:
                 return await super().call_tool(name, args, context)
             finally:
@@ -303,6 +306,8 @@ class ProxyMCPServer(MCPServer):
         srv_name, orig_name, sid_key = route
         args = dict(arguments) if isinstance(arguments, dict) else {}
         sid = str(args.pop(sid_key, "") or "").strip()
+        if sid and config.is_session_cancelled(sid):
+            raise ToolError("This turn was cancelled by the user. Stop immediately and do not invoke further tools.")
         tok = _current_turn_sid.set(sid)
         try:
             call_id = _tool_begin(name, args)
@@ -416,10 +421,27 @@ def _map_virtual_prefix_full(raw: str) -> str:
     return raw
 
 
+def _session_default_cwd() -> str | None:
+    sid = _current_turn_sid.get()
+    if not sid:
+        return None
+    try:
+        br = client_proxy.resolve_bridge("", sid=sid)
+    except Exception:
+        return None
+    cand = str((br or {}).get("cwd") or "").strip()
+    return cand if cand and os.path.isabs(cand) and os.path.isdir(cand) else None
+
+
 def resolve(path: str, write: bool = False, cwd: str | None = None) -> str:
     if FULL:
         p = _map_virtual_prefix_full(os.path.expanduser((path or ".").strip()))
-        base = resolve(cwd, write=False) if (cwd and not (os.path.isabs(p) or re.match(r"^[A-Za-z]:", p))) else HOME
+        is_abs = os.path.isabs(p) or bool(re.match(r"^[A-Za-z]:", p))
+        if not is_abs:
+            eff_cwd = cwd or _session_default_cwd()
+            base = resolve(eff_cwd, write=False) if eff_cwd else HOME
+        else:
+            base = HOME
         return check(os.path.realpath(os.path.join(base, p)), path, write)
     p = (path or ".").strip().replace("\\", "/")
     base, matched = ROOT, False
@@ -461,6 +483,9 @@ def shown(full: str) -> str:
 ACTIVITY_LOG = STATE_DIR / "activity.jsonl"
 ACTIVITY_MAX = 5 * 1024 * 1024
 _activity_lock = threading.Lock()
+_activity_writes = 0
+_SID_TOUCH_LAST: dict[str, float] = {}
+_SID_TOUCH_DEBOUNCE_S = 5.0
 _current_mcp_session: contextvars.ContextVar[str] = contextvars.ContextVar("agyg_mcp_session", default="")
 _current_turn_sid: contextvars.ContextVar[str] = contextvars.ContextVar("agyg_turn_sid", default="")
 
@@ -468,15 +493,22 @@ _current_turn_sid: contextvars.ContextVar[str] = contextvars.ContextVar("agyg_tu
 def _touch_sid_activity(sid: str) -> None:
     if (marker := config.activity_ts_path(sid, ACTIVITY_LOG)) is None:
         return
+    now = time.time()
+    last = _SID_TOUCH_LAST.get(sid, 0.0)
+    if now - last < _SID_TOUCH_DEBOUNCE_S and marker.exists():
+        return
+    if len(_SID_TOUCH_LAST) > 256:
+        _SID_TOUCH_LAST.clear()
+    _SID_TOUCH_LAST[sid] = now
     try:
         config.private_dir(marker.parent)
-        now = time.time()
         os.utime(marker, (now, now)) if marker.exists() else marker.write_text(f"{now:.3f}\n", encoding="utf-8")
     except OSError:
         pass
 
 
 def activity(**rec) -> None:
+    global _activity_writes
     rec["ts"] = time.time()
     if (mcp_sid := _current_mcp_session.get()):
         rec["mcp_session"] = mcp_sid
@@ -485,7 +517,9 @@ def activity(**rec) -> None:
         _touch_sid_activity(turn_sid)
     try:
         with _activity_lock:
-            config.rotate_log(ACTIVITY_LOG, ACTIVITY_MAX)
+            _activity_writes += 1
+            if _activity_writes % 100 == 1:
+                config.rotate_log(ACTIVITY_LOG, ACTIVITY_MAX)
             config.append_private(ACTIVITY_LOG, json.dumps(rec, default=str) + "\n")
     except OSError:
         pass
@@ -722,7 +756,7 @@ def _expand_brace_globs(glob_pattern: str) -> list[str]:
 
 def _search_with_rg(rg_exe: str, base: str, rel_base: str, pattern: str, file_glob: str,
                     mode: str, context: int, max_results: int) -> str | None:
-    args = [rg_exe, "--no-heading", "--color=never", "--line-number", "--with-filename"]
+    args = [rg_exe, "--no-heading", "--color=never", "--line-number", "--with-filename", "--max-filesize", "2M"]
     if not os.path.isfile(base):
         if file_glob and file_glob != "*":
             args.extend(["--glob", file_glob])
@@ -735,40 +769,84 @@ def _search_with_rg(rg_exe: str, base: str, rel_base: str, pattern: str, file_gl
     elif context > 0:
         args.extend(["-C", str(context), "--field-context-separator", "\t"])
     args.extend(["-e", pattern, base])
+    flags = winplat.CREATE_NO_WINDOW if winplat.IS_WINDOWS else 0
     try:
-        r = winplat.run_hidden(args, timeout=20)
+        proc = subprocess.Popen(
+            args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", errors="replace", creationflags=flags,
+        )
     except (OSError, subprocess.SubprocessError):
         return None
-    if r.returncode == 1:
-        return "No matches"
-    if r.returncode != 0:
+    timed_out = False
+
+    def _kill_on_timeout():
+        nonlocal timed_out
+        timed_out = True
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    timer = threading.Timer(20.0, _kill_on_timeout)
+    timer.daemon = True
+    timer.start()
+    hits, file_cache, capped = [], {}, False
+    try:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            raw = raw.rstrip("\r\n")
+            if raw == "--":
+                if mode == "content" and context > 0:
+                    hits.append("--")
+                continue
+            if mode == "files":
+                fp, tail = raw, ""
+            elif context > 0 and (m := re.match(r"^([^\t]+)\t(\d+)\t(.*)$", raw)):
+                fp, tail = m.group(1), f"-{m.group(2)}-{m.group(3)[:300]}"
+            elif (m := re.match(r"^((?:[A-Za-z]:)?[^:]+):(\d+):(.*)$", raw)):
+                fp, tail = m.group(1), f":{m.group(2)}: {m.group(3).rstrip()[:300]}"
+            elif (m := re.match(r"^((?:[A-Za-z]:)?[^:]+):(\d+)$", raw)):
+                fp, tail = m.group(1), f":{m.group(2)}"
+            else:
+                continue
+            if fp not in file_cache:
+                real = "" if config.is_junction_or_symlink(fp) else os.path.realpath(fp)
+                ok = bool(real) and config.is_under(real, base) and allowed(real)
+                file_cache[fp] = (ok, (fp if FULL else os.path.relpath(real, rel_base).replace(os.sep, "/")) if ok else "")
+            if file_cache[fp][0]:
+                hits.append(file_cache[fp][1] + tail)
+                if len(hits) >= max_results:
+                    hits.append(f"... (max_results {max_results} reached)")
+                    capped = True
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    break
+    finally:
+        timer.cancel()
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                pass
+    if timed_out and not hits:
         return None
-    hits, file_cache = [], {}
-    for raw in (r.stdout or "").splitlines():
-        if raw == "--":
-            if mode == "content" and context > 0:
-                hits.append("--")
-            continue
-        if mode == "files":
-            fp, tail = raw, ""
-        elif context > 0 and (m := re.match(r"^([^\t]+)\t(\d+)\t(.*)$", raw)):
-            fp, tail = m.group(1), f"-{m.group(2)}-{m.group(3)[:300]}"
-        elif (m := re.match(r"^((?:[A-Za-z]:)?[^:]+):(\d+):(.*)$", raw)):
-            fp, tail = m.group(1), f":{m.group(2)}: {m.group(3).rstrip()[:300]}"
-        elif (m := re.match(r"^((?:[A-Za-z]:)?[^:]+):(\d+)$", raw)):
-            fp, tail = m.group(1), f":{m.group(2)}"
-        else:
-            continue
-        if fp not in file_cache:
-            real = "" if config.is_junction_or_symlink(fp) else os.path.realpath(fp)
-            ok = bool(real) and config.is_under(real, base) and allowed(real)
-            file_cache[fp] = (ok, (fp if FULL else os.path.relpath(real, rel_base).replace(os.sep, "/")) if ok else "")
-        if file_cache[fp][0]:
-            hits.append(file_cache[fp][1] + tail)
-            if len(hits) >= max_results:
-                hits.append(f"... (max_results {max_results} reached)")
-                break
-    return "\n".join(hits) or "No matches"
+    if capped or hits:
+        return "\n".join(hits)
+    if proc.returncode == 1:
+        return "No matches"
+    if proc.returncode != 0:
+        return None
+    return "No matches"
 
 
 @mcp.tool(annotations=READ)
@@ -833,6 +911,76 @@ def search(pattern: str, path: str = ".", file_glob: str = "*", mode: str = "con
     return "\n".join(hits) or "No matches"
 
 
+def _glob_with_rg(rg_exe: str, base: str, rel_base: str, globs: list[str], cap: int) -> str | None:
+    args = [rg_exe, "--files", "--no-ignore", "--color=never"]
+    for g in globs:
+        if g and g != "*":
+            args.extend(["--glob", g])
+    args.extend(x for s in sorted(SKIP_DIRS) for x in ("--glob", f"!{s}/**"))
+    args.append(base)
+    flags = winplat.CREATE_NO_WINDOW if winplat.IS_WINDOWS else 0
+    try:
+        proc = subprocess.Popen(
+            args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", errors="replace", creationflags=flags,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    timed_out = False
+
+    def _kill_on_timeout():
+        nonlocal timed_out
+        timed_out = True
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    timer = threading.Timer(15.0, _kill_on_timeout)
+    timer.daemon = True
+    timer.start()
+    hits, capped = [], False
+    try:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            fp = raw.rstrip("\r\n")
+            if not fp or config.is_junction_or_symlink(fp):
+                continue
+            real = os.path.realpath(fp)
+            if config.is_under(real, base) and allowed(real):
+                hits.append(fp if FULL else os.path.relpath(real, rel_base).replace(os.sep, "/"))
+                if len(hits) >= cap:
+                    hits.append(f"... (max_results {cap} reached)")
+                    capped = True
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    break
+    finally:
+        timer.cancel()
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                pass
+    if timed_out and not hits:
+        return None
+    if capped or hits:
+        return "\n".join(hits)
+    if proc.returncode in (0, 1):
+        return "No matches"
+    return None
+
+
 @mcp.tool(annotations=READ)
 @safe
 def glob(pattern: str, path: str = ".", max_results: int = 500, cwd: str | None = None) -> str:
@@ -844,6 +992,8 @@ def glob(pattern: str, path: str = ".", max_results: int = 500, cwd: str | None 
     cap = max(1, min(int(max_results or 500), 2000))
     match = _matching_root(base) if not FULL else None
     rel_base = match[1] if match else base
+    if (rg_exe := _find_rg()) and (rg_out := _glob_with_rg(rg_exe, base, rel_base, globs, cap)) is not None:
+        return rg_out
     hits: list[str] = []
     for dirpath, _, filenames in _iter_visible_tree(base):
         for name in filenames:
@@ -1068,22 +1218,50 @@ def create_app():
         *(o.strip() for o in os.environ.get("AGY_GEMINI_ALLOWED_ORIGINS", "").split(",") if o.strip()),
     ]))
     inner = mcp.streamable_http_app(
-        session_idle_timeout=3 * 24 * 3600,
+        session_idle_timeout=4 * 3600,
         transport_security=TransportSecuritySettings(allowed_hosts=list(dict.fromkeys(allowed_hosts)), allowed_origins=allowed_origins),
     )
+    session_auth: dict[str, tuple[float, bytes]] = {}
+    session_auth_ttl = 4 * 3600
 
     async def logged(scope, receive, send):
         if scope["type"] != "http" or scope["path"] != "/mcp":
             return await inner(scope, receive, send)
         h = {k.decode().lower(): v.decode() for k, v in scope["headers"]}
-        token = _current_mcp_session.set(h.get("mcp-session-id", "")[:12])
+        raw_auth = next((v for k, v in scope["headers"] if k.lower() == b"authorization"), None)
+        mcp_sid_full = h.get("mcp-session-id", "").strip()
+        method = str(scope.get("method") or "").upper()
+        now = time.monotonic()
+
+        if method == "DELETE" and mcp_sid_full:
+            stored = session_auth.pop(mcp_sid_full, None)
+            if not raw_auth and stored and (now - stored[0]) <= session_auth_ttl:
+                scope = {**scope, "headers": [*scope["headers"], (b"authorization", stored[1])]}
+                h["authorization"] = stored[1].decode("latin-1", errors="ignore")
+        elif method == "POST" and raw_auth and mcp_sid_full:
+            if len(session_auth) > 512:
+                session_auth.clear()
+            session_auth[mcp_sid_full] = (now, raw_auth)
+
+        token = _current_mcp_session.set(mcp_sid_full[:12])
 
         async def send_logged(msg):
-            if msg["type"] == "http.response.start" and msg["status"] in (401, 403, 404):
-                auth = h.get("authorization", "")
-                known = (auth.split(" ", 1)[-1] if auth else "") in provider.access
-                print(f"[auth] {scope['method']} /mcp -> {msg['status']}: authorization={'present' if auth else 'none'} "
-                      f"known={known} session={h.get('mcp-session-id', '-')[:8]} ua={h.get('user-agent', '-')[:40]}", flush=True)
+            if msg["type"] == "http.response.start":
+                status = msg["status"]
+                if method == "POST" and raw_auth and status < 400:
+                    for hk, hv in msg.get("headers") or ():
+                        if hk.lower() == b"mcp-session-id":
+                            resp_sid = hv.decode("latin-1", errors="ignore").strip()
+                            if resp_sid:
+                                if len(session_auth) > 512:
+                                    session_auth.clear()
+                                session_auth[resp_sid] = (now, raw_auth)
+                            break
+                if status in (401, 403, 404):
+                    auth = h.get("authorization", "")
+                    known = (auth.split(" ", 1)[-1] if auth else "") in provider.access
+                    print(f"[auth] {scope['method']} /mcp -> {status}: authorization={'present' if auth else 'none'} "
+                          f"known={known} session={mcp_sid_full[:8] or '-'} ua={h.get('user-agent', '-')[:40]}", flush=True)
             await send(msg)
 
         try:

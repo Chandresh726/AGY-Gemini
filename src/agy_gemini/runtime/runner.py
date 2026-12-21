@@ -6,6 +6,8 @@ import asyncio
 import json
 import os
 import re
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -164,9 +166,16 @@ def strip_progress(line: str) -> tuple[bool, str]:
 
 
 def close_tab(session: Session) -> None:
+    tid = config.active_tab_for_run(session.run_key or "")
     try:
+        if session.cancelled:
+            if (stopped := chrome.stop_chat_tabs(session.chat, target_id=tid)):
+                config.debug(f"clicked Stop on {stopped} tab(s) for {session.id}")
         if (count := chrome.close_chat_tabs(session.chat)):
             config.debug(f"closed {count} tab(s) for {session.chat}")
+        elif session.cancelled and tid:
+            if chrome.close_cdp_target(tid):
+                config.debug(f"closed cancelled tab target {tid} for {session.id}")
     except (OSError, ValueError) as e:
         config.debug(f"close tab via CDP: {e}")
     try:
@@ -256,6 +265,17 @@ def is_plumbing(rec: dict) -> bool:
 
 async def tail_activity(session: Session, start: int, stop: asyncio.Event, sink: Sink) -> None:
     pos, shown, me, cwd, log_path = start, set(), session.run_key, session.cwd, config.activity_path()
+    cached_runs: dict[str, str] | None = None
+    cached_runs_ts = 0.0
+
+    def _get_runs() -> dict[str, str]:
+        nonlocal cached_runs, cached_runs_ts
+        now = time.monotonic()
+        if cached_runs is None or now - cached_runs_ts >= 1.0:
+            cached_runs = active_runs()
+            cached_runs_ts = now
+        return cached_runs
+
     while True:
         try:
             size = log_path.stat().st_size if log_path.exists() else 0
@@ -267,7 +287,6 @@ async def tail_activity(session: Session, start: int, stop: asyncio.Event, sink:
                     chunk = f.read()
                 cut = chunk.rfind(b"\n") + 1
                 pos += cut
-                batch_runs: dict[str, str] | None = None
                 for line in chunk[:cut].splitlines():
                     try:
                         rec = json.loads(line)
@@ -276,7 +295,7 @@ async def tail_activity(session: Session, start: int, stop: asyncio.Event, sink:
                     phase, rid = rec.get("phase"), rec.get("id")
                     if phase == "start":
                         if rec.get("tool") == "report_progress":
-                            batch_runs = active_runs() if batch_runs is None else batch_runs
+                            batch_runs = _get_runs()
                             args = rec.get("args") or {}
                             proj_arg = str(args.get("project") or "").strip()
                             has_sid = bool(str(rec.get("sid") or "").strip())
@@ -287,7 +306,7 @@ async def tail_activity(session: Session, start: int, stop: asyncio.Event, sink:
                             continue
                         if is_plumbing(rec):
                             continue
-                        batch_runs = active_runs() if batch_runs is None else batch_runs
+                        batch_runs = _get_runs()
                         if belongs_to(rec, me, cwd, runs=batch_runs, sid=session.id):
                             shown.add(rid)
                             await sink.tool_start(rec)
@@ -304,8 +323,18 @@ async def tail_activity(session: Session, start: int, stop: asyncio.Event, sink:
 
 
 def cancel(session: Session) -> None:
+    if session.id:
+        config.mark_session_cancelled(session.id)
     if session.proc and session.proc.returncode is None:
         session.cancelled = True
+        tid = config.active_tab_for_run(session.run_key or "")
+        chat_url = session.chat
+        if tid or chat_url:
+            threading.Thread(
+                target=chrome.stop_chat_tabs,
+                kwargs={"chat_url": chat_url, "target_id": tid},
+                daemon=True,
+            ).start()
         try:
             winplat.kill_tree(session.proc.pid)
         except OSError:
@@ -350,6 +379,8 @@ async def _post_turn_housekeeping(session: Session, *, cancelled: bool, account:
         idle = await asyncio.to_thread(prune_idle_browser)
         if idle and not cancelled and config.warm_tab_enabled():
             await asyncio.to_thread(chrome.prewarm_tab, account=account)
+        if idle:
+            await asyncio.to_thread(chats.prune_empty_sessions)
         if idle and config.auto_delete_chats_enabled():
             await asyncio.to_thread(chats.enqueue_stale_sessions)
             if chats.pending_count() > 0:
@@ -384,6 +415,8 @@ async def run_turn(
         start = 0
 
     session.run_key = f"{os.getpid()}-{session.id}"
+    if session.id:
+        config.clear_session_cancelled(session.id)
     marker = config.ACTIVE_DIR / session.run_key
     with config.file_lock(config.CACHE_DIR / "browser-tabs.lock"):
         config.write_private(marker, session.cwd, fsync=False)
@@ -410,6 +443,7 @@ async def run_turn(
         return status
     finally:
         marker.unlink(missing_ok=True)
+        config.unregister_active_tab(session.run_key)
         if window == "0" or session.cancelled:
             coro = _post_turn_housekeeping(session, cancelled=session.cancelled, account=session.chat_account or session.account)
             _spawn_bg(coro) if defer_housekeeping else await coro
@@ -418,6 +452,7 @@ async def run_turn(
 async def _run(session: Session, argv: list[str], start: int, text: str, window: str, sink: Sink, *,
                persistent_chat: bool, resume: str | None, skip_history: bool = False,
                defer_failure: bool = False, defer_housekeeping: bool = False, skip_local_health: bool = False) -> tuple[str, int, list[str], str]:
+    t0 = time.monotonic()
     flags = (winplat.CREATE_NO_WINDOW | winplat.CREATE_NEW_PROCESS_GROUP) if winplat.IS_WINDOWS else 0
     child_env = {**config.child_env(), "AGY_GEMINI_RUN_KEY": session.run_key,
                  **({"AGY_GEMINI_SESSION_ID": session.id} if session.id else {}),
@@ -473,6 +508,12 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     stop.set()
     await tailer
     session.proc = None
+    err_summary = (err_tail[-1][:180] if err_tail else "")
+    config.debug(
+        f"turn sid={session.id} qid={','.join(run_qids) or '-'} code={code} "
+        f"cancelled={session.cancelled} elapsed={time.monotonic() - t0:.1f}s"
+        + (f" err={err_summary}" if code != 0 and err_summary else "")
+    )
 
     keep_tab = (persistent_chat and code == 0 and not session.cancelled
                 and config.keep_session_tab_enabled() and bool(chrome.conversation_id(session.chat or resume or "")))

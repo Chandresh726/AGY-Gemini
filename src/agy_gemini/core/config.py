@@ -92,6 +92,8 @@ LOGS_DIR = HOME / "logs"
 TMP_DIR = HOME / "tmp"
 SESS_DIR = CACHE_DIR / "sessions"
 ACTIVE_DIR = CACHE_DIR / "active"
+ACTIVE_TABS_DIR = CACHE_DIR / "active-tabs"
+CANCEL_DIR = CACHE_DIR / "cancelled"
 CLI_LAST_DIR = CACHE_DIR / "cli-last"
 AGENT_LOG = CACHE_DIR / "agent.log"
 ACCOUNT_CACHE = CACHE_DIR / "accounts.json"
@@ -502,6 +504,111 @@ def active_session_ids() -> set[str]:
         except (ValueError, OSError):
             continue
     return active
+
+
+def _safe_marker_name(raw: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", (raw or "").strip()).strip("._-")[:120]
+
+
+def register_active_tab(run_key: str, target_id: str) -> None:
+    """Record the CDP target_id currently owned by an active run."""
+    key, tid = _safe_marker_name(run_key), (target_id or "").strip()
+    if not key or not tid:
+        return
+    try:
+        write_private(ACTIVE_TABS_DIR / key, f"{os.getpid()}:{tid}\n", fsync=False)
+    except OSError:
+        pass
+
+
+def unregister_active_tab(run_key: str) -> None:
+    key = _safe_marker_name(run_key)
+    if not key:
+        return
+    try:
+        (ACTIVE_TABS_DIR / key).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def active_tab_for_run(run_key: str) -> str:
+    key = _safe_marker_name(run_key)
+    if not key:
+        return ""
+    try:
+        raw = (ACTIVE_TABS_DIR / key).read_text(encoding="utf-8").strip()
+        return raw.split(":", 1)[1].strip() if ":" in raw else raw
+    except OSError:
+        return ""
+
+
+def active_tab_targets(*, exclude_run_key: str = "") -> set[str]:
+    """Return CDP target IDs currently owned by live runs (auto-prunes dead PIDs)."""
+    exclude = _safe_marker_name(exclude_run_key)
+    targets: set[str] = set()
+    try:
+        entries = list(ACTIVE_TABS_DIR.glob("*"))
+    except OSError:
+        return targets
+    for f in entries:
+        if exclude and f.name == exclude:
+            continue
+        try:
+            raw = f.read_text(encoding="utf-8").strip()
+            if ":" in raw:
+                pid_s, tid = raw.split(":", 1)
+                pid, tid = int(pid_s), tid.strip()
+            else:
+                pid, tid = int(f.name.split("-", 1)[0]), raw
+            if not pid_alive(pid):
+                f.unlink(missing_ok=True)
+                continue
+            if tid:
+                targets.add(tid)
+        except (ValueError, OSError):
+            f.unlink(missing_ok=True)
+    return targets
+
+
+def cancel_marker_path(sid: str) -> Path | None:
+    safe = _safe_marker_name(sid)
+    return (CANCEL_DIR / f"{safe}.cancel") if safe else None
+
+
+def mark_session_cancelled(sid: str) -> None:
+    """Fence a cancelled session ID so zombie Gemini turns cannot run further tools."""
+    marker = cancel_marker_path(sid)
+    if marker is None:
+        return
+    try:
+        write_private(marker, f"{time.time():.3f}\n", fsync=False)
+    except OSError:
+        pass
+
+
+def clear_session_cancelled(sid: str) -> None:
+    marker = cancel_marker_path(sid)
+    if marker is None:
+        return
+    try:
+        marker.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def is_session_cancelled(sid: str, *, ttl_s: float = 1800.0) -> bool:
+    """Return True if ``sid`` has an active (non-expired) cancellation fence."""
+    marker = cancel_marker_path(sid)
+    if marker is None or not marker.exists():
+        return False
+    try:
+        ts = float(marker.read_text(encoding="utf-8").strip() or "0")
+        if ts > 0 and time.time() - ts > ttl_s:
+            marker.unlink(missing_ok=True)
+            return False
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 @contextlib.contextmanager

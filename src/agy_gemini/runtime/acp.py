@@ -185,9 +185,10 @@ def prompt_text(blocks: list) -> str:
             try:
                 img_dir = config.private_dir(config.TMP_DIR / "acp-images")
                 now = time.time()
-                for entry in img_dir.glob("img-*"):
-                    if now - entry.stat().st_mtime > 3600.0:
-                        entry.unlink(missing_ok=True)
+                for pat in ("image-*", "audio-*", "img-*"):
+                    for entry in img_dir.glob(pat):
+                        if now - entry.stat().st_mtime > 3600.0:
+                            entry.unlink(missing_ok=True)
                 img_path = img_dir / f"{t}-{uuid.uuid4().hex[:12]}{ext}"
                 img_path.write_bytes(base64.b64decode(b["data"]))
                 parts.append(f'[Attached {t} "{img_path.name}" is saved at: {img_path}]')
@@ -406,7 +407,7 @@ async def handle(msg: dict) -> None:
                         chats.spawn_drain_background()
                     except OSError:
                         pass
-                for suffix in (".json", ".lock"):
+                for suffix in (".json", ".lock", ".turn.lock", ".meta.lock"):
                     (config.SESS_DIR / f"{sid}{suffix}").unlink(missing_ok=True)
             await reply({})
         elif method == "session/set_title":
@@ -415,9 +416,10 @@ async def handle(msg: dict) -> None:
             if not s:
                 return await reply(error={"code": -32602, "message": "unknown session"})
             title = str(p.get("title") or "").strip()[:200]
-            with config.file_lock(config.SESS_DIR / f"{s.id}.lock", blocking=False):
+            with config.file_lock(config.SESS_DIR / f"{s.id}.meta.lock", timeout=5):
+                prev_mcp, prev_kind, prev_proc = s.mcp_servers, s.client_kind, s.proc
                 s = sessions[s.id] = Session.load(s.id, s.cwd)
-                s.title = title
+                s.mcp_servers, s.client_kind, s.proc, s.title = prev_mcp, prev_kind, prev_proc, title
                 s.save()
             await reply({})
             await notify(s.id, {"sessionUpdate": "session_info_update", "title": title})
@@ -427,10 +429,10 @@ async def handle(msg: dict) -> None:
                 return await reply(error={"code": -32602, "message": "unknown session"})
             if p.get("modelId") not in ({m["modelId"] for m in available_models()} | set(config.VALID_MODELS)):
                 return await reply(error={"code": -32602, "message": f"unknown model {p.get('modelId')}"})
-            with config.file_lock(config.SESS_DIR / f"{s.id}.lock", blocking=False):
-                prev_mcp, prev_kind = s.mcp_servers, s.client_kind
+            with config.file_lock(config.SESS_DIR / f"{s.id}.meta.lock", timeout=5):
+                prev_mcp, prev_kind, prev_proc = s.mcp_servers, s.client_kind, s.proc
                 s = sessions[s.id] = Session.load(s.id, s.cwd)
-                s.mcp_servers, s.client_kind, s.model = prev_mcp, prev_kind, p["modelId"]
+                s.mcp_servers, s.client_kind, s.proc, s.model = prev_mcp, prev_kind, prev_proc, p["modelId"]
                 s.save()
             await reply({})
         elif method == "session/prompt":
@@ -450,10 +452,11 @@ async def handle(msg: dict) -> None:
                 output = await cmd.handler(s, cmd_args)
                 await text_update(sid, "agent_message_chunk", output)
                 return await reply({"stopReason": "end_turn"})
-            with config.file_lock(config.SESS_DIR / f"{sid}.lock", blocking=False):
-                prev_mcp, prev_kind = s.mcp_servers, s.client_kind
-                s = sessions[sid] = Session.load(sid, s.cwd)
-                s.mcp_servers, s.client_kind = prev_mcp, prev_kind or _detect_client_kind(prev_mcp)
+            with config.file_lock(config.SESS_DIR / f"{sid}.turn.lock", blocking=False):
+                with config.file_lock(config.SESS_DIR / f"{sid}.meta.lock", timeout=5):
+                    prev_mcp, prev_kind = s.mcp_servers, s.client_kind
+                    s = sessions[sid] = Session.load(sid, s.cwd)
+                    s.mcp_servers, s.client_kind = prev_mcp, prev_kind or _detect_client_kind(prev_mcp)
                 _sync_bridge(s)
                 if not await asyncio.to_thread(_ensure_server_running):
                     return await reply(error={"code": -32000, "message": "AGY-Gemini MCP server did not start. Run agy-gemini doctor for details."})
@@ -463,7 +466,10 @@ async def handle(msg: dict) -> None:
                 return await reply(error={"code": -32000, "message": sink.error_message})
             await reply({"stopReason": stop_reason})
         elif method == "session/cancel":
-            if (s := sessions.get(p.get("sessionId"))):
+            sid = str(p.get("sessionId") or "")
+            if sid:
+                config.mark_session_cancelled(sid)
+            if (s := sessions.get(sid)):
                 runner.cancel(s)
         elif mid is not None:
             await reply(error={"code": -32601, "message": f"method not found: {method}"})

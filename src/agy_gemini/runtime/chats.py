@@ -302,7 +302,7 @@ def spawn_drain_background(*, max_items: int = 50) -> bool:
                 "--drain-delete-queue", "--max-items", str(max(1, int(max_items)))]
         winplat.popen_detached(
             argv,
-            stdout=subprocess.DEVNULL,
+            stdout=log_fd if log_fd is not None else subprocess.DEVNULL,
             stderr=log_fd if log_fd is not None else subprocess.DEVNULL,
             stdin=subprocess.DEVNULL,
             env=chrome.browser_env(),
@@ -316,3 +316,27 @@ def spawn_drain_background(*, max_items: int = 50) -> bool:
                 os.close(log_fd)
             except OSError:
                 pass
+
+
+def prune_empty_sessions(*, max_age_days: float = 7.0) -> int:
+    """Remove stale session files that have no chat history and are not active."""
+    cutoff = time.time() - max(0.0, float(max_age_days)) * 86400.0
+    active = config.active_session_ids()
+    removed = 0
+    for fp in _iter_session_files():
+        sid = fp.stem
+        if sid in active:
+            continue
+        try:
+            st = fp.stat()
+            if st.st_mtime > cutoff:
+                continue
+            data = json.loads(fp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or data.get("chat") or data.get("prior_chats"):
+            continue
+        for suffix in (".json", ".lock", ".turn.lock", ".meta.lock"):
+            (config.SESS_DIR / f"{sid}{suffix}").unlink(missing_ok=True)
+        removed += 1
+    return removed

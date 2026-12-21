@@ -17,7 +17,7 @@ from agy_gemini.core import config, winplat
 
 WARM_SESSION = "agyg-warm"
 _WARM_MAX_AGE = 30 * 60
-_MAX_KEPT_SESSION_TABS = 2
+_MAX_KEPT_SESSION_TABS = 4
 
 SIGNED_OUT_JS = (
     'location.hostname === "accounts.google.com" || '
@@ -484,6 +484,59 @@ def find_open_chat_target(chat_url: str) -> str | None:
                  if conversation_id(str(p.get("url") or "")) == cid and p.get("id")), None)
 
 
+_STOP_GENERATION_JS = """(() => {
+  const btns = [...document.querySelectorAll('button[aria-label*="Stop"], button[aria-label*="stop"]')];
+  const visible = btns.find(b => {
+    const r = b.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && !b.disabled;
+  });
+  if (!visible) return false;
+  visible.click();
+  return true;
+})()"""
+
+
+def stop_generation_on_target(target_id: str, *, timeout: float = 4.0) -> bool:
+    """Click Gemini's Stop button on a live tab over CDP so cloud generation halts on cancel."""
+    tid = (target_id or "").strip()
+    if not tid or not cdp_up():
+        return False
+    port = config.cdp_port()
+    ws_url = cdp.find_target_ws(port, tid, timeout=min(timeout, 2.0))
+    if not ws_url:
+        return False
+    sess = None
+    try:
+        sess = cdp.CDPSession(port, tid, ws_url, timeout=timeout)
+        clicked = bool(sess.eval(_STOP_GENERATION_JS, timeout=timeout))
+        if clicked:
+            time.sleep(0.25)
+        return clicked
+    except (cdp.CDPError, OSError):
+        return False
+    finally:
+        if sess is not None:
+            sess.close(close_target=False)
+
+
+def stop_chat_tabs(chat_url: str | None = None, *, target_id: str = "") -> int:
+    """Click Stop on any open Gemini tab matching ``target_id`` or ``chat_url``."""
+    tids: list[str] = []
+    if (tid := (target_id or "").strip()):
+        tids.append(tid)
+    cid = conversation_id(chat_url or "")
+    if cid and cdp_up():
+        for p in cdp_pages():
+            ptid = str(p.get("id") or "")
+            if ptid and ptid not in tids and conversation_id(str(p.get("url") or "")) == cid:
+                tids.append(ptid)
+    stopped = 0
+    for tid in tids:
+        if stop_generation_on_target(tid):
+            stopped += 1
+    return stopped
+
+
 def record_session_tab(chat_url: str, target_id: str) -> None:
     cid = conversation_id(chat_url or "")
     if not cid or not target_id:
@@ -493,8 +546,15 @@ def record_session_tab(chat_url: str, target_id: str) -> None:
             tabs = read_session_tabs()
             tabs[cid] = {"target_id": target_id, "url": chat_url, "ts": time.time()}
             if len(tabs) > _MAX_KEPT_SESSION_TABS:
-                oldest = sorted(tabs.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0))
-                for old_cid, info in oldest[:len(tabs) - _MAX_KEPT_SESSION_TABS]:
+                protected = config.active_tab_targets()
+                protected.add(target_id)
+                idle = [
+                    (old_cid, info)
+                    for old_cid, info in sorted(tabs.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0))
+                    if str((info or {}).get("target_id") or "") not in protected
+                ]
+                excess = len(tabs) - _MAX_KEPT_SESSION_TABS
+                for old_cid, info in idle[:excess]:
                     tabs.pop(old_cid, None)
                     old_tid = str((info or {}).get("target_id") or "")
                     if old_tid and old_tid != target_id:
@@ -514,13 +574,14 @@ def prune_idle_tabs() -> None:
             if tabs:
                 now, ttl = time.time(), config.session_tab_ttl()
                 open_ids = {str(p.get("id") or "") for p in cdp_pages()}
+                protected = config.active_tab_targets()
                 changed = False
                 for cid, info in list(tabs.items()):
                     tid, ts = str((info or {}).get("target_id") or ""), float((info or {}).get("ts") or 0)
                     if not tid or tid not in open_ids:
                         tabs.pop(cid, None)
                         changed = True
-                    elif now - ts > ttl:
+                    elif tid not in protected and now - ts > ttl:
                         close_cdp_target(tid)
                         tabs.pop(cid, None)
                         changed = True
