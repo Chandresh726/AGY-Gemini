@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import os
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 from agy_gemini.browser import usage
+from agy_gemini.core import config
+from agy_gemini.runtime import chats
 
 LocalHandler = Callable[[Any, str], Awaitable[str]]
 
@@ -73,6 +76,33 @@ async def _handle_usage(session: Any, args: str) -> str:
     return usage.format_markdown(snap)
 
 
+async def _handle_status(session: Any, _args: str) -> str:
+    max_turns = config.max_turns_per_chat()
+    turns_str = f"{session.chat_turns} / {max_turns}" if max_turns > 0 else f"{session.chat_turns} (rollover disabled)"
+    ttl = config.chat_ttl_hours()
+    ttl_str = f"{ttl:g}h" if ttl > 0 else "disabled"
+    pending = chats.pending_count()
+    failed = chats.failed_count()
+    settings = config.server_settings()
+    try:
+        port = int(str(os.environ.get("PORT") or settings["PORT"]).strip())
+    except ValueError:
+        port = settings["PORT"]
+    local_url = f"http://127.0.0.1:{port}/health"
+    mcp_ok = await asyncio.to_thread(config.http_health_ok, local_url, 1.5, expect_app="agy-gemini")
+    lines = [
+        "**AGY-Gemini Session Status**",
+        f"- **Session:** `{session.id}`",
+        f"- **Model:** `{session.model}`",
+        f"- **Turns:** {turns_str}",
+        f"- **Gemini chat:** {session.chat or '(none — fresh chat on next turn)'}",
+        f"- **Chat cleanup:** auto-delete `{'on' if config.auto_delete_chats_enabled() else 'off'}` | TTL `{ttl_str}` | queued `{pending}` | failed `{failed}`",
+        f"- **Permissions:** `{'approval-required' if config.require_permission_enabled() else 'auto'}` (`AGY_GEMINI_REQUIRE_PERMISSION`)",
+        f"- **MCP server:** `{'healthy' if mcp_ok else 'unreachable'}` (`127.0.0.1:{port}`)",
+    ]
+    return "\n".join(lines)
+
+
 # Built-in slash commands advertised to ACP clients (order preserved in the `/` picker).
 register(SlashCommand(
     name="new",
@@ -84,4 +114,9 @@ register(SlashCommand(
     description="Show current Gemini session and weekly usage limits (local, no AI turn)",
     handler=_handle_usage,
     input_hint="[refresh]",
+))
+register(SlashCommand(
+    name="status",
+    description="Show session model, turn count, chat cleanup queue, and MCP server health (local, no AI turn)",
+    handler=_handle_status,
 ))

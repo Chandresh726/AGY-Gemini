@@ -315,6 +315,15 @@ def chat_ttl_hours() -> float:
     return _float_setting("AGY_GEMINI_CHAT_TTL_HOURS", 24.0)
 
 
+def require_permission_enabled() -> bool:
+    raw = child_env().get("AGY_GEMINI_REQUIRE_PERMISSION")
+    if raw is None or not raw.strip():
+        raw = read_env_file(SERVER_ENV).get("AGY_GEMINI_REQUIRE_PERMISSION")
+    if raw is None or not raw.strip():
+        return False
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
 def effective_setting(key: str, default: str = "") -> tuple[str, str]:
     """Return (value, source) where source is 'env', 'config', or 'default'."""
     entries = read_env_file(CONFIG)
@@ -605,6 +614,7 @@ def documented_keys() -> tuple[tuple[str, str], ...]:
         ("AGY_GEMINI_CHAT_FOOTER", "0"),
         ("AGY_GEMINI_CLIENT_FS", "0"),
         ("AGY_GEMINI_CLIENT_TERMINAL", "0"),
+        ("AGY_GEMINI_REQUIRE_PERMISSION", "0"),
         ("AGY_GEMINI_USAGE_CACHE_TTL", "90"),
         ("AGY_GEMINI_USAGE_PROVIDER_ID", ""),
         ("AGY_GEMINI_CACHE", str(CACHE_DIR)),

@@ -17,7 +17,7 @@ from agy_gemini import VERSION
 from agy_gemini.core import config
 from agy_gemini.core.winplat import utf8_stdio
 from agy_gemini.mcp import client_proxy
-from agy_gemini.runtime import chats, commands, runner
+from agy_gemini.runtime import chats, commands, inbox, runner
 from agy_gemini.runtime.runner import Session, Sink, valid_sid
 
 KIND = {
@@ -36,6 +36,7 @@ sessions: dict[str, Session] = {}
 _client_info: dict = {}
 _client_capabilities: dict = {}
 _pending_client_calls: dict[int, asyncio.Future] = {}
+_pending_client_sids: dict[int, str] = {}
 _next_client_id = 1000
 _rpc_url = ""
 _rpc_token = ""
@@ -84,17 +85,33 @@ async def call_client(method: str, params: dict | None = None, timeout: float = 
     cid = _next_client_id
     fut = asyncio.get_running_loop().create_future()
     _pending_client_calls[cid] = fut
+    sid = str((params or {}).get("sessionId") or "")
+    if sid:
+        _pending_client_sids[cid] = sid
     try:
         await send({"jsonrpc": "2.0", "id": cid, "method": method, "params": params or {}})
         return await asyncio.wait_for(fut, timeout=timeout)
     finally:
         _pending_client_calls.pop(cid, None)
+        _pending_client_sids.pop(cid, None)
+
+
+def _cancel_pending_client_calls(sid: str) -> None:
+    if not sid:
+        return
+    for cid, call_sid in list(_pending_client_sids.items()):
+        if call_sid == sid:
+            _pending_client_sids.pop(cid, None)
+            fut = _pending_client_calls.pop(cid, None)
+            if fut is not None and not fut.done():
+                fut.set_exception(RuntimeError("session cancelled"))
 
 
 def _resolve_client_response(msg: dict) -> bool:
     cid = msg.get("id")
     if cid is None or cid not in _pending_client_calls:
         return False
+    _pending_client_sids.pop(cid, None)
     fut = _pending_client_calls.pop(cid)
     if not fut.done():
         if msg.get("error") is not None:
@@ -216,7 +233,17 @@ def tool_title(rec: dict) -> tuple[str, list]:
     if tool == "ask_user":
         return f"ask_user: {str(a.get('message') or '')[:120]}", []
     path = a.get("path") or a.get("cwd")
-    locs = [{"path": path}] if path and (str(path).startswith("/") or re.match(r"^[A-Za-z]:[\\/]", str(path))) else []
+    locs: list[dict] = []
+    if path and (str(path).startswith("/") or re.match(r"^[A-Za-z]:[\\/]", str(path))):
+        loc: dict[str, object] = {"path": path}
+        if tool == "read_file" and a.get("offset") is not None and not isinstance(a["offset"], bool):
+            try:
+                line_no = int(a["offset"])
+                if line_no >= 1:
+                    loc["line"] = line_no
+            except (TypeError, ValueError):
+                pass
+        locs.append(loc)
     if unwrapped:
         return tool, locs
     return f"{tool} {path or ''}".strip(), locs
@@ -227,7 +254,7 @@ def tool_content(rec: dict) -> list:
     if tool == "edit_file" and a.get("path"):
         return [{"type": "diff", "path": a["path"], "oldText": a.get("old_string", ""), "newText": a.get("new_string", "")}]
     if tool == "write_file" and a.get("path"):
-        return [{"type": "diff", "path": a["path"], "oldText": None, "newText": a.get("content", "")}]
+        return [{"type": "diff", "path": a["path"], "oldText": rec.get("old_text"), "newText": a.get("content", "")}]
     return []
 
 
@@ -235,6 +262,7 @@ class ACPSink(Sink):
     def __init__(self, sid: str) -> None:
         self.sid, self.error_message = sid, None
         self._plan_only_ids: set = set()
+        self._terminal_ids: set = set()
 
     async def progress(self, line: str) -> None:
         is_prog, body = runner.strip_progress(line)
@@ -267,17 +295,38 @@ class ACPSink(Sink):
             "locations": locs, "content": tool_content(rec), "rawInput": raw_input,
         })
 
+    async def tool_progress(self, rec: dict) -> None:
+        if rec.get("id") in self._plan_only_ids:
+            return
+        tid = str(rec.get("terminal_id") or "").strip()
+        preview = str(rec.get("preview") or "")
+        if tid:
+            self._terminal_ids.add(rec.get("id"))
+            content = [{"type": "terminal", "terminalId": tid}]
+        elif preview:
+            content = [{"type": "content", "content": {"type": "text", "text": preview}}]
+        else:
+            return
+        await notify(self.sid, {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": f"agyg-{rec.get('id')}",
+            "status": "in_progress",
+            "content": content,
+        })
+
     async def tool_end(self, rec: dict) -> None:
         if rec.get("id") in self._plan_only_ids:
             self._plan_only_ids.discard(rec.get("id"))
             return
+        had_terminal = rec.get("id") in self._terminal_ids
+        self._terminal_ids.discard(rec.get("id"))
         preview = rec.get("preview") or ""
         raw_output = rec.get("raw_output")
         content = [{"type": "content", "content": {"type": "text", "text": preview}}] if preview else []
         await notify(self.sid, {
             "sessionUpdate": "tool_call_update", "toolCallId": f"agyg-{rec.get('id')}",
             "status": "completed" if rec.get("ok") else "failed",
-            **({"content": content} if rec.get("tool") not in ("edit_file", "write_file") else {}),
+            **({"content": content} if rec.get("tool") not in ("edit_file", "write_file") and not had_terminal else {}),
             "rawOutput": raw_output if raw_output is not None else {"preview": preview},
         })
 
@@ -303,6 +352,24 @@ class ACPSink(Sink):
             )
         if partial.strip():
             await text_update(self.sid, "agent_message_chunk", partial.strip())
+
+
+async def _replay_session_history(s: Session) -> None:
+    """Replay persisted Q&A turns on session/load so generic ACP clients restore transcript."""
+    if not s.qids or not s.cwd:
+        return
+    for qid in s.qids:
+        if not isinstance(qid, str) or not re.fullmatch(r"q\d+", qid):
+            continue
+        try:
+            q_text = (await asyncio.to_thread(inbox.read_question, s.cwd, qid) or "").strip()
+            a_text = (await asyncio.to_thread(inbox.read_answer, s.cwd, qid) or "").strip()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if q_text:
+            await text_update(s.id, "user_message_chunk", q_text)
+        if a_text:
+            await text_update(s.id, "agent_message_chunk", a_text)
 
 
 def _ensure_server_running() -> bool:
@@ -362,6 +429,8 @@ async def handle(msg: dict) -> None:
             s.client_kind = _detect_client_kind(s.mcp_servers)
             sessions[s.id] = s
             _sync_bridge(s)
+            if method == "session/load" and not s.proc:
+                await _replay_session_history(s)
             await reply({"models": {"currentModelId": s.model, "availableModels": available_models()}})
             await _emit_available_commands(s.id)
         elif method == "session/list":
@@ -386,6 +455,8 @@ async def handle(msg: dict) -> None:
             await reply({"sessions": items[:100]})
         elif method in ("session/close", "session/delete"):
             sid = p.get("sessionId")
+            if sid:
+                _cancel_pending_client_calls(str(sid))
             if (s := sessions.pop(sid, None)):
                 runner.cancel(s)
             client_proxy.unregister_bridge(str(sid or ""))
@@ -463,6 +534,7 @@ async def handle(msg: dict) -> None:
             sid = str(p.get("sessionId") or "")
             if sid:
                 config.mark_session_cancelled(sid)
+                _cancel_pending_client_calls(sid)
             if (s := sessions.get(sid)):
                 runner.cancel(s)
         elif mid is not None:
@@ -499,6 +571,7 @@ async def _serve() -> None:
             if not fut.done():
                 fut.cancel()
         _pending_client_calls.clear()
+        _pending_client_sids.clear()
         if pending:
             _, not_done = await asyncio.wait(pending, timeout=5)
             for t in not_done:

@@ -490,6 +490,11 @@ _SID_TOUCH_LAST: dict[str, float] = {}
 _SID_TOUCH_DEBOUNCE_S = 5.0
 _current_mcp_session: contextvars.ContextVar[str] = contextvars.ContextVar("agyg_mcp_session", default="")
 _current_turn_sid: contextvars.ContextVar[str] = contextvars.ContextVar("agyg_turn_sid", default="")
+_current_call_id: contextvars.ContextVar[str] = contextvars.ContextVar("agyg_call_id", default="")
+_SESSION_ALLOW_ALWAYS: dict[str, set[str]] = {}
+_PERM_LOCK = threading.Lock()
+_MAX_DIFF_OLD_BYTES = 256 * 1024
+_RUN_PROGRESS_INTERVAL_S = 1.0
 
 
 def _touch_sid_activity(sid: str) -> None:
@@ -544,13 +549,95 @@ def _result_ok(tool_name: str, result: object) -> bool:
     return not (text.startswith("[killed ") or (text.startswith("[exit code ") and not text.startswith("[exit code 0]")))
 
 
+def _capture_write_old_text(kwargs: dict) -> str | None:
+    raw_path = kwargs.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    try:
+        full = resolve(raw_path, write=False, cwd=kwargs.get("cwd"))
+        if config.is_junction_or_symlink(full) or not os.path.isfile(full):
+            return None
+        if os.path.getsize(full) > _MAX_DIFF_OLD_BYTES:
+            return None
+        with open(full, "r", encoding="utf-8", errors="strict", newline="") as f:
+            return f.read(4000)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+
+
+def _request_acp_permission(
+    tool_name: str, summary: str, *, path: str | None = None, cwd: str | None = None,
+) -> None:
+    """Request interactive approval via ACP session/request_permission when enabled."""
+    if not config.require_permission_enabled():
+        return
+    br = client_proxy.resolve_bridge(cwd or ROOT, sid=_current_turn_sid.get(), allow_ambiguous=False)
+    if not br or not br.get("rpc_url"):
+        raise PermissionError(
+            f"Permission required for {tool_name}, but no connected ACP client bridge is available to approve it."
+        )
+    sid = str(br.get("sid") or "")
+    if sid:
+        with _PERM_LOCK:
+            if tool_name in _SESSION_ALLOW_ALWAYS.get(sid, ()):
+                return
+    call_id = _current_call_id.get()
+    tool_call: dict[str, object] = {
+        "toolCallId": f"agyg-{call_id}" if call_id else f"agyg-perm-{secrets.token_hex(4)}",
+        "title": summary[:200],
+        "kind": "execute" if tool_name == "run_command" else "edit",
+        "status": "pending",
+    }
+    if path:
+        tool_call["locations"] = [{"path": path}]
+    try:
+        res = client_proxy.call_acp_client(
+            br,
+            "session/request_permission",
+            {
+                "sessionId": sid,
+                "toolCall": tool_call,
+                "options": [
+                    {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "allow_always", "name": f"Always allow {tool_name} for session", "kind": "allow_always"},
+                    {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
+                ],
+            },
+            timeout=300.0,
+        )
+    except RuntimeError as exc:
+        raise PermissionError(f"Permission check failed for {tool_name}: {exc}") from exc
+    outcome = (res or {}).get("outcome") if isinstance(res, dict) else None
+    if isinstance(outcome, dict) and outcome.get("outcome") == "selected":
+        option_id = str(outcome.get("optionId") or "")
+        if option_id == "allow_always":
+            if sid:
+                with _PERM_LOCK:
+                    if sid not in _SESSION_ALLOW_ALWAYS and len(_SESSION_ALLOW_ALWAYS) >= 256:
+                        _SESSION_ALLOW_ALWAYS.pop(next(iter(_SESSION_ALLOW_ALWAYS)))
+                    _SESSION_ALLOW_ALWAYS.setdefault(sid, set()).add(tool_name)
+            return
+        if option_id == "allow_once":
+            return
+    raise PermissionError(f"Permission denied by user for {tool_name}: {summary[:120]}")
+
+
 def _tool_begin(name: str, kwargs: dict) -> str:
     try:
         print(f"[tool] {name} {str(kwargs)[:160]}", flush=True)
     except OSError:
         pass
     call_id = secrets.token_hex(6)
-    activity(id=call_id, tool=name, phase="start", args={k: (v[:4000] if isinstance(v, str) else v) for k, v in kwargs.items()})
+    extra: dict[str, object] = {}
+    if name == "write_file":
+        old_text = _capture_write_old_text(kwargs)
+        if old_text is not None:
+            extra["old_text"] = old_text
+    activity(
+        id=call_id, tool=name, phase="start",
+        args={k: (v[:4000] if isinstance(v, str) else v) for k, v in kwargs.items()},
+        **extra,
+    )
     return call_id
 
 
@@ -567,10 +654,13 @@ def safe(fn):
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         call_id = _tool_begin(fn.__name__, kwargs)
+        tok = _current_call_id.set(call_id)
         try:
             result = fn(*args, **kwargs)
         except BaseException as exc:
             _tool_fail(call_id, fn.__name__, exc)
+        finally:
+            _current_call_id.reset(tok)
         activity(id=call_id, tool=fn.__name__, phase="end", ok=_result_ok(fn.__name__, result), preview=str(result)[:2000])
         return result
     return wrapper
@@ -657,6 +747,7 @@ _expand_brace_globs = fs_tools.expand_brace_globs
 def write_file(path: str, content: str, cwd: str | None = None) -> str:
     """Create a file, or overwrite it completely. Parent folders are created as needed."""
     full = resolve(path, write=True, cwd=cwd)
+    _request_acp_permission("write_file", f"write_file {shown(full)}", path=full, cwd=os.path.dirname(full))
     os.makedirs(os.path.dirname(full), exist_ok=True)
     existed = os.path.exists(full)
     fd = open_checked(full, os.O_WRONLY | os.O_CREAT, write=True)
@@ -671,6 +762,7 @@ def write_file(path: str, content: str, cwd: str | None = None) -> str:
 def edit_file(path: str, old_string: str, new_string: str, replace_all: bool = False, cwd: str | None = None) -> str:
     """Replace text in a file (exact, CRLF/LF-tolerant, or single-match indent-tolerant)."""
     full = resolve(path, write=True, cwd=cwd)
+    _request_acp_permission("edit_file", f"edit_file {shown(full)}", path=full, cwd=os.path.dirname(full))
     with open(open_checked(full, os.O_RDWR, write=True), "r+", encoding="utf-8", newline="") as f:
         updated, count = _apply_edit_text(f.read(), old_string, new_string, replace_all=replace_all)
         f.seek(0)
@@ -734,6 +826,7 @@ def delete_file(path: str, cwd: str | None = None) -> str:
         raise FileNotFoundError(f"No such file: {shown(full)}")
     if not os.path.isfile(full):
         raise ValueError(f"{shown(full)} is not a regular file")
+    _request_acp_permission("delete_file", f"delete_file {shown(full)}", path=full, cwd=os.path.dirname(full))
     os.unlink(full)
     return f"Deleted {shown(full)}"
 
@@ -768,6 +861,88 @@ def _shell_argv(shell: str, command: str, *, utf8_ps: bool = False) -> tuple[str
     return "cmd.exe", ["/d", "/s", "/c", command]
 
 
+_MAX_STREAM_BYTES = 4 * 1024 * 1024
+
+
+def _run_popen_streaming(proc: subprocess.Popen, *, timeout: int, call_id: str) -> tuple[bytes, str]:
+    """Read combined stdout/stderr from ``proc`` while emitting throttled live progress."""
+    buf = bytearray()
+    buf_lock = threading.Lock()
+    eof = threading.Event()
+    max_bytes = _MAX_STREAM_BYTES
+
+    def _reader() -> None:
+        try:
+            assert proc.stdout is not None
+            read_fn = getattr(proc.stdout, "read1", proc.stdout.read)
+            while chunk := read_fn(4096):
+                with buf_lock:
+                    rem_cap = max_bytes - len(buf)
+                    if rem_cap > 0:
+                        buf.extend(chunk[:rem_cap])
+        except (OSError, ValueError):
+            pass
+        finally:
+            eof.set()
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+    deadline = time.monotonic() + float(timeout)
+    last_emit = time.monotonic()
+    last_len = 0
+    timed_out = False
+    while not eof.is_set():
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            timed_out = True
+            break
+        eof.wait(timeout=min(0.25, max(0.05, _RUN_PROGRESS_INTERVAL_S), rem))
+        now = time.monotonic()
+        if call_id and not eof.is_set() and (now - last_emit) >= _RUN_PROGRESS_INTERVAL_S:
+            with buf_lock:
+                cur_len = len(buf)
+                tail_bytes = bytes(buf[-8192:]) if cur_len > last_len else b""
+            if tail_bytes:
+                last_len = cur_len
+                last_emit = now
+                skip = 0
+                while skip < 3 and skip < len(tail_bytes) and (tail_bytes[skip] & 0xC0) == 0x80:
+                    skip += 1
+                preview = tail_bytes[skip:].decode("utf-8", errors="replace")[-2000:]
+                activity(id=call_id, tool="run_command", phase="progress", preview=preview)
+    if timed_out:
+        winplat.kill_tree(proc.pid)
+        eof.wait(timeout=3.0)
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        status = f"killed after {timeout}s timeout"
+    else:
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            winplat.kill_tree(proc.pid)
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        status = f"exit code {proc.returncode}"
+    t.join(timeout=1.0)
+    if proc.stdout is not None and not t.is_alive():
+        try:
+            proc.stdout.close()
+        except (OSError, ValueError):
+            pass
+    with buf_lock:
+        return bytes(buf), status
+
+
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=ALLOW_NETWORK))
 @safe
 def run_command(command: str, timeout_seconds: int = 120, cwd: str = ".", shell: str = "cmd",
@@ -775,10 +950,12 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = ".", shell:
     """Run a command with cmd.exe (default) or powershell (shell='powershell'). Returns exit code and combined output (max timeout 600s).
     Set use_client_terminal=True to run inside the connected ACP client's terminal when supported."""
     timeout = max(1, min(int(timeout_seconds or 120), 600))
+    call_id = _current_call_id.get()
     if FULL:
         workdir = resolve(cwd)
         if not os.path.isdir(workdir):
             raise ValueError(f"{shown(workdir)} is not a directory")
+        _request_acp_permission("run_command", f"$ {command[:180]}", cwd=workdir)
         if use_client_terminal or os.environ.get("AGY_GEMINI_CLIENT_TERMINAL", "").strip().lower() in ("1", "true", "yes"):
             br = client_proxy.resolve_bridge(workdir, sid=_current_turn_sid.get(), allow_ambiguous=False)
             if br and br.get("rpc_url") and (br.get("client_capabilities") or {}).get("terminal"):
@@ -788,6 +965,8 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = ".", shell:
                     created = client_proxy.call_acp_client(
                         br, "terminal/create", {"sessionId": br["sid"], "command": t_cmd, "args": t_args, "cwd": workdir}, timeout=15.0)
                     if (tid := str((created or {}).get("terminalId") or "")):
+                        if call_id:
+                            activity(id=call_id, tool="run_command", phase="progress", terminal_id=tid)
                         exit_info = client_proxy.call_acp_client(br, "terminal/wait_for_exit", {"sessionId": br["sid"], "terminalId": tid}, timeout=float(timeout))
                         out_info = client_proxy.call_acp_client(br, "terminal/output", {"sessionId": br["sid"], "terminalId": tid}, timeout=15.0)
                         code = (exit_info or {}).get("exitCode")
@@ -805,24 +984,15 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = ".", shell:
         proc = subprocess.Popen(cmd_arg, cwd=workdir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL, env=_command_env(workdir),
                                 creationflags=winplat.CREATE_NO_WINDOW | winplat.CREATE_NEW_PROCESS_GROUP)
-        try:
-            out, _ = proc.communicate(timeout=timeout)
-            status = f"exit code {proc.returncode}"
-        except subprocess.TimeoutExpired:
-            winplat.kill_tree(proc.pid)
-            try:
-                out, _ = proc.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                out = b""
-            status = f"killed after {timeout}s timeout"
-        return f"[{status}]\n{_truncate((out or b'').decode('utf-8', errors='replace'))}"
+        out, status = _run_popen_streaming(proc, timeout=timeout, call_id=call_id)
+        return f"[{status}]\n{_truncate(out.decode('utf-8', errors='replace'))}"
 
     workdir = ROOT
     if cwd and cwd.strip() not in (".", SANDBOX_PATH, SANDBOX_PATH + "/"):
         workdir = resolve(cwd)
         if not os.path.isdir(workdir):
             raise ValueError(f"{shown(workdir)} is not a directory")
+    _request_acp_permission("run_command", f"$ {command[:180]}", cwd=workdir)
     code, out, err, timed_out = sandbox.run(command, workdir, timeout=timeout, allow_network=ALLOW_NETWORK,
                                             grant_root=workdir, extra_rx=EXTRA_RX)
     text = (out.rstrip("\n") + "\n" + err) if (out and err.strip()) else (err if err.strip() else out)

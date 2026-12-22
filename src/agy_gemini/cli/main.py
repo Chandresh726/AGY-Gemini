@@ -72,6 +72,9 @@ class TerminalSink:
         if not self.quiet:
             print(_format_tool_start(rec), file=sys.stderr, flush=True)
 
+    async def tool_progress(self, rec: dict) -> None:
+        return None
+
     async def tool_end(self, rec: dict) -> None:
         if not self.quiet:
             print(f" {' ok' if rec.get('ok') else ' failed'}", file=sys.stderr, flush=True)
