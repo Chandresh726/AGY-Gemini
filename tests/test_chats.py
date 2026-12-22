@@ -27,11 +27,13 @@ class TestChatsCleanup(unittest.TestCase):
         self.sess_dir.mkdir(parents=True, exist_ok=True)
         self.active_dir.mkdir(parents=True, exist_ok=True)
         self.queue_file = self.cache_dir / "delete-queue.json"
+        self.failed_file = self.cache_dir / "delete-failed.json"
         self._patches = [
             mock.patch.object(config, "CACHE_DIR", self.cache_dir),
             mock.patch.object(config, "SESS_DIR", self.sess_dir),
             mock.patch.object(config, "ACTIVE_DIR", self.active_dir),
             mock.patch.object(config, "DELETE_QUEUE_FILE", self.queue_file),
+            mock.patch.object(config, "DELETE_FAILED_FILE", self.failed_file),
         ]
         for p in self._patches:
             p.start()
@@ -186,6 +188,183 @@ class TestChatsCleanup(unittest.TestCase):
             self.assertIn("--drain-delete-queue", argv)
             self.assertIn("10", argv)
             self.assertIsInstance(mock_popen.call_args.kwargs["stderr"], int)
+
+    def test_enqueue_stale_sessions_preserves_mtime_and_prunes_only_stale_empty(self) -> None:
+        old_fp = self._write_session(
+            "agyg-ancient",
+            chat="https://gemini.google.com/app/1111222233334444",
+            age_hours=200.0,
+        )
+        fresh_empty = self._write_session("agyg-fresh-empty", chat=None, age_hours=0.0)
+        orig_mtime = old_fp.stat().st_mtime
+        res = chats.enqueue_stale_sessions(ttl_hours=24.0)
+        self.assertEqual(res["queued"], 1)
+        self.assertAlmostEqual(old_fp.stat().st_mtime, orig_mtime, delta=1.0)
+        # Stale session that still owns a chat must be kept.
+        old_with_chat = self._write_session(
+            "agyg-old-chat",
+            chat="https://gemini.google.com/app/5555666677778888",
+            age_hours=200.0,
+        )
+        # Because mtime was preserved (> 7 days), prune_empty_sessions removes only the stale chatless file.
+        self.assertEqual(chats.prune_empty_sessions(max_age_days=7.0), 1)
+        self.assertFalse(old_fp.exists())
+        self.assertTrue(old_with_chat.exists())
+        self.assertTrue(fresh_empty.exists())
+
+    def test_drain_dead_letters_after_max_attempts_and_cli_retry(self) -> None:
+        url = "https://gemini.google.com/app/dddddddddddddddd"
+        chats.enqueue_chat(url, account="user@example.com", reason="ttl")
+        with mock.patch.object(chats, "delete_chat_in_browser", return_value=(False, "menu_not_found")):
+            for _ in range(chats._MAX_ATTEMPTS):
+                summary = chats.drain_delete_queue(max_items=10)
+        self.assertEqual(summary["dropped"], 1)
+        self.assertEqual(chats.pending_count(), 0)
+        failed = chats.read_failed()
+        self.assertIn("dddddddddddddddd", failed)
+        self.assertEqual(failed["dddddddddddddddd"]["last_error"], "menu_not_found")
+        self.assertEqual(failed["dddddddddddddddd"]["attempts"], chats._MAX_ATTEMPTS)
+
+        # CLI status and retry --no-drain move it back to the queue cleanly.
+        self.assertEqual(commands.cmd_chats(["status"]), 0)
+        self.assertEqual(commands.cmd_chats(["retry", "--no-drain"]), 0)
+        self.assertEqual(chats.failed_count(), 0)
+        q = chats.read_queue()
+        self.assertIn("dddddddddddddddd", q)
+        self.assertEqual(q["dddddddddddddddd"]["attempts"], 0)
+
+    def test_bridge_drain_delete_queue_logs_items_and_summary(self) -> None:
+        import io
+        from agy_gemini.runtime import bridge
+
+        chats.enqueue_chat("https://gemini.google.com/app/eeeeeeeeeeeeeeee", reason="ttl")
+        buf = io.StringIO()
+        with mock.patch.object(chats, "delete_chat_in_browser", return_value=(True, "deleted")), \
+             mock.patch.object(runner, "prune_idle_browser", return_value=True), \
+             mock.patch("sys.stderr", buf):
+            rc = bridge._main(["--drain-delete-queue", "--max-items", "5"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("delete eeeeeeeeeeeeeeee: ok (deleted)", out)
+        self.assertIn("drain summary: deleted=1 already_gone=0 failed=0 dropped=0 remaining=0 yielded=0", out)
+
+    def test_post_turn_housekeeping_sweeps_stale_even_when_busy(self) -> None:
+        s = runner.Session(id="agyg-hk", cwd=str(self.tmp))
+        with mock.patch.object(runner, "prune_idle_browser", return_value=False), \
+             mock.patch.object(chats, "enqueue_stale_sessions") as mock_sweep, \
+             mock.patch.object(chats, "spawn_drain_background") as mock_spawn:
+            asyncio.run(runner._post_turn_housekeeping(s, cancelled=False, account=None))
+        mock_sweep.assert_called_once()
+        mock_spawn.assert_not_called()
+
+    def test_run_enqueues_leaked_new_chat_on_failure_and_cancel(self) -> None:
+        class _FakeStream:
+            def __init__(self, lines: list[bytes]) -> None:
+                self._lines = list(lines)
+
+            async def readline(self) -> bytes:
+                return self._lines.pop(0) if self._lines else b""
+
+            async def read(self) -> bytes:
+                return b""
+
+        class _FakeStdin:
+            def write(self, _data: bytes) -> None:
+                pass
+
+            async def drain(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        class _FakeProc:
+            def __init__(self, url: str, rc: int) -> None:
+                self.pid = 999999
+                self.returncode = None
+                self.stdin = _FakeStdin()
+                self.stdout = _FakeStream([])
+                self.stderr = _FakeStream([
+                    b"[agy-gemini 10:00:00] chat account: user@example.com\n",
+                    f"[agy-gemini 10:00:01] q1: chat: {url}\n".encode("utf-8"),
+                ])
+                self._rc = rc
+
+            async def wait(self) -> int:
+                self.returncode = self._rc
+                return self._rc
+
+        class _NullSink(runner.Sink):
+            async def progress(self, line: str) -> None:
+                pass
+
+            async def answer(self, text: str, chat: str | None) -> None:
+                pass
+
+            async def failed(self, code: int, hint: str, tail: list[str], out: str) -> None:
+                pass
+
+        # 1. Non-zero exit on a brand-new chat enqueues it with reason="failed".
+        s_fail = runner.Session(id="agyg-fail1", cwd=str(self.tmp))
+        proc_fail = _FakeProc("https://gemini.google.com/app/f111111111111111", rc=1)
+        with mock.patch("asyncio.create_subprocess_exec", return_value=proc_fail), \
+             mock.patch.object(runner, "tail_activity", new=mock.AsyncMock()), \
+             mock.patch.object(runner, "close_tab"):
+            asyncio.run(runner._run(
+                s_fail, ["fake"], 0, "hi", "0", _NullSink(),
+                persistent_chat=True, resume=None,
+            ))
+        q = chats.read_queue()
+        self.assertIn("f111111111111111", q)
+        self.assertEqual(q["f111111111111111"]["reason"], "failed")
+        self.assertEqual(q["f111111111111111"]["account"], "user@example.com")
+
+        # 2. Cancelled brand-new chat enqueues it with reason="cancelled".
+        s_cancel = runner.Session(id="agyg-cancel1", cwd=str(self.tmp))
+        proc_cancel = _FakeProc("https://gemini.google.com/app/f222222222222222", rc=1)
+
+        async def _cancel_wait() -> int:
+            s_cancel.cancelled = True
+            proc_cancel.returncode = 1
+            return 1
+
+        proc_cancel.wait = _cancel_wait  # type: ignore[method-assign]
+        with mock.patch("asyncio.create_subprocess_exec", return_value=proc_cancel), \
+             mock.patch.object(runner, "tail_activity", new=mock.AsyncMock()), \
+             mock.patch.object(runner, "close_tab"):
+            status, *_ = asyncio.run(runner._run(
+                s_cancel, ["fake"], 0, "hi", "0", _NullSink(),
+                persistent_chat=True, resume=None,
+            ))
+        self.assertEqual(status, "cancelled")
+        q = chats.read_queue()
+        self.assertIn("f222222222222222", q)
+        self.assertEqual(q["f222222222222222"]["reason"], "cancelled")
+
+        # 3. Windowed reuse (non-resume with existing saved chat) failing before creating a new chat must NOT enqueue it.
+        s_win = runner.Session(id="agyg-win1", cwd=str(self.tmp), chat="https://gemini.google.com/app/f333333333333333")
+        proc_win = _FakeProc("https://gemini.google.com/app/f333333333333333", rc=8)
+        proc_win.stderr = _FakeStream([b"[agy-gemini 10:00:00] error: MCP server unreachable\n"])
+        with mock.patch("asyncio.create_subprocess_exec", return_value=proc_win), \
+             mock.patch.object(runner, "tail_activity", new=mock.AsyncMock()), \
+             mock.patch.object(runner, "close_tab"):
+            asyncio.run(runner._run(
+                s_win, ["fake"], 0, "hi", "10", _NullSink(),
+                persistent_chat=False, resume=None,
+            ))
+        self.assertNotIn("f333333333333333", chats.read_queue())
+
+        # 4. Stale-session sweep skips an expired session whose turn.lock is held.
+        s_locked = runner.Session(id="agyg-locked1", cwd=str(self.tmp), chat="https://gemini.google.com/app/f444444444444444")
+        s_locked.save()
+        fp_locked = config.SESS_DIR / "agyg-locked1.json"
+        old = time.time() - 48 * 3600
+        os.utime(fp_locked, (old, old))
+        with config.file_lock(config.SESS_DIR / "agyg-locked1.turn.lock", blocking=False):
+            stats = chats.enqueue_stale_sessions(ttl_hours=24.0)
+        self.assertEqual(stats["queued"], 0)
+        self.assertGreaterEqual(stats["skipped_active"], 1)
+        self.assertNotIn("f444444444444444", chats.read_queue())
 
 
 if __name__ == "__main__":

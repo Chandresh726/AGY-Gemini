@@ -102,6 +102,7 @@ BROWSER_PID = CACHE_DIR / "browser.pid"
 WARM_TAB_FILE = CACHE_DIR / "warm-tab.json"
 SESSION_TABS_FILE = CACHE_DIR / "session-tabs.json"
 DELETE_QUEUE_FILE = CACHE_DIR / "delete-queue.json"
+DELETE_FAILED_FILE = CACHE_DIR / "delete-failed.json"
 BROWSER_PROFILE = _path_from_env("AGY_GEMINI_BROWSER_PROFILE", HOME / "browser-profile")
 SERVER_LOG = LOGS_DIR / "server.log"
 SERVER_PID = LOGS_DIR / "server.pid"
@@ -283,7 +284,7 @@ def auto_allow_all() -> bool:
 
 
 def max_turns_per_chat() -> int:
-    return _int_setting("AGY_GEMINI_MAX_TURNS_PER_CHAT", 15)
+    return _int_setting("AGY_GEMINI_MAX_TURNS_PER_CHAT", 30)
 
 
 def keep_session_tab_enabled() -> bool:
@@ -312,6 +313,15 @@ def auto_delete_chats_enabled() -> bool:
 
 def chat_ttl_hours() -> float:
     return _float_setting("AGY_GEMINI_CHAT_TTL_HOURS", 24.0)
+
+
+def require_permission_enabled() -> bool:
+    raw = child_env().get("AGY_GEMINI_REQUIRE_PERMISSION")
+    if raw is None or not raw.strip():
+        raw = read_env_file(SERVER_ENV).get("AGY_GEMINI_REQUIRE_PERMISSION")
+    if raw is None or not raw.strip():
+        return False
+    return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
 def effective_setting(key: str, default: str = "") -> tuple[str, str]:
@@ -593,7 +603,7 @@ def documented_keys() -> tuple[tuple[str, str], ...]:
         ("AGY_GEMINI_HISTORY_CHARS", "6000"),
         ("AGY_GEMINI_WARM_TAB", "1"),
         ("AGY_GEMINI_AUTO_ALLOW_ALL", "1"),
-        ("AGY_GEMINI_MAX_TURNS_PER_CHAT", "15"),
+        ("AGY_GEMINI_MAX_TURNS_PER_CHAT", "30"),
         ("AGY_GEMINI_KEEP_SESSION_TAB", "1"),
         ("AGY_GEMINI_SESSION_TAB_TTL", "300"),
         ("AGY_GEMINI_NEW_TAB_COOLDOWN", "2.0"),
@@ -604,6 +614,7 @@ def documented_keys() -> tuple[tuple[str, str], ...]:
         ("AGY_GEMINI_CHAT_FOOTER", "0"),
         ("AGY_GEMINI_CLIENT_FS", "0"),
         ("AGY_GEMINI_CLIENT_TERMINAL", "0"),
+        ("AGY_GEMINI_REQUIRE_PERMISSION", "0"),
         ("AGY_GEMINI_USAGE_CACHE_TTL", "90"),
         ("AGY_GEMINI_USAGE_PROVIDER_ID", ""),
         ("AGY_GEMINI_CACHE", str(CACHE_DIR)),

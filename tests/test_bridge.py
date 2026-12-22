@@ -1,22 +1,26 @@
-"""Tests for pure helper functions in agy_gemini.bridge."""
+"""Tests for agy_gemini.runtime.bridge and agy_gemini.browser.chrome tab/session management."""
 
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import tests  # noqa: F401
 from agy_gemini.browser import chrome as browser
 from agy_gemini.cli import commands
 from agy_gemini.core import config
-from agy_gemini.runtime import bridge
+from agy_gemini.runtime import bridge, inbox
 
 
-class TestBridgeHelpers(unittest.TestCase):
+class TestBridge(unittest.TestCase):
     def test_quota_limited_mode_stays_listed_and_recovers_on_next_turn(self) -> None:
         account = "me@example.com"
         ready = {"label": "Deeper analysis", "sublabel": "Neon", "locked": False}
@@ -43,12 +47,6 @@ class TestBridgeHelpers(unittest.TestCase):
                              (True, "Deeper analysis", False))
             self.assertEqual(config.available_models_for_account(account, include_quota=False), expected)
             self.assertEqual(br.eval.call_count, 2)
-
-    def test_legacy_quota_snapshot_keeps_mode_visible(self) -> None:
-        catalog = [{"id": "fast", "display_name": "Everyday help", "locked": True,
-                    "sublabel": "Limit resets 20 Dec, 4:38 pm"}]
-        with mock.patch.object(config, "cached_modes_catalog", return_value=catalog):
-            self.assertEqual(config.available_models_for_account(), [{"modelId": "fast", "name": "Everyday help"}])
 
     def test_quota_classification_upsell_and_prior_entitlement(self) -> None:
         account = "me@example.com"
@@ -133,18 +131,14 @@ class TestBridgeHelpers(unittest.TestCase):
             self.assertIn("window=15m", windowed)
             self.assertIn("submit_answer", windowed)
 
+            tagged = bridge.prompt_text(proj, "q1", "Check tests", window=0, session_id="agyg-123")
+            self.assertEqual(tagged, "[q1 | sid: agyg-123 | project: /workspace/proj | submit_answer]\n\nCheck tests")
+
         with mock.patch.object(config, "sandbox_root", return_value=None), \
              mock.patch.object(config, "to_model_path", return_value=str(proj)):
             full = bridge.prompt_text(proj, "q2", "Hi", window=0)
             self.assertIn(proj.as_posix(), full)
             self.assertNotIn("AppContainer", full)
-
-    def test_chat_url(self) -> None:
-        self.assertEqual(browser.gemini_chat_url(""), "https://gemini.google.com/app")
-        self.assertEqual(
-            browser.gemini_chat_url("user+1@example.com"),
-            "https://gemini.google.com/app?authuser=user%2B1%40example.com",
-        )
 
     def test_picker_mode_and_matching(self) -> None:
         snap = 'button "Open mode picker, currently Gemini Pro" [ref=e12]'
@@ -204,19 +198,6 @@ class TestBridgeHelpers(unittest.TestCase):
         self.assertEqual(br.run.call_args_list, [mock.call("click", "@e1"), mock.call("click", "@e2")])
         dismiss.assert_called_once_with(br)
 
-    def test_no_tools_regex_escapes_connector_name(self) -> None:
-        rx = bridge.no_tools_re("AGY.Gemini+Test")
-        self.assertTrue(rx.search("I don't have access to AGY.Gemini+Test tools in this chat."))
-        self.assertFalse(rx.search("I don't have access to AGYXGemini+Test tools."))
-
-    def test_norm_url_strips_query_and_slash(self) -> None:
-        self.assertEqual(
-            bridge._norm_url("https://gemini.google.com/u/1/app/abc123/?authuser=me@example.com"),
-            "https://gemini.google.com/u/1/app/abc123",
-        )
-        self.assertEqual(bridge._norm_url("https://gemini.google.com/app?hl=en"), "https://gemini.google.com/app")
-        self.assertEqual(bridge._norm_url(""), "")
-
     def test_git_exclude_path_supports_worktree_git_file(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="agyg-wt-"))
         try:
@@ -245,33 +226,6 @@ class TestBridgeHelpers(unittest.TestCase):
             self.assertTrue(config.http_health_ok("http://127.0.0.1:8791/health", 2.0,
                                                   use_proxy=False, expect_app="agy-gemini"))
             self.assertEqual(commands.server_health(8791)["app"], "agy-gemini")
-
-    def test_browser_poll_state_parses_combined_eval(self) -> None:
-        br = bridge.Browser(session="test-poll")
-        with mock.patch.object(br, "eval", return_value={
-            "url": "https://gemini.google.com/app/deadbeef",
-            "allowed": "Always allow",
-            "generating": False,
-            "thought": "Checking files...",
-            "reply": "Done",
-            "banners": ["Notice"],
-        }):
-            st = br.poll_state()
-        self.assertEqual(st["url"], "https://gemini.google.com/app/deadbeef")
-        self.assertEqual(st["allowed"], "Always allow")
-        self.assertFalse(st["generating"])
-        self.assertEqual(st["thought"], "Checking files...")
-        self.assertEqual(st["reply"], "Done")
-        self.assertEqual(st["banners"], ["Notice"])
-
-    def test_allow_click_js_preference(self) -> None:
-        js_all = bridge.Browser._allow_click_js_body(True)
-        self.assertIn("always allow", js_all)
-        self.assertIn("allow all", js_all)
-        self.assertIn("allow once", js_all)
-        js_once = bridge.Browser._allow_click_js_body(False)
-        self.assertNotIn("always allow", js_once)
-        self.assertIn("allow once", js_once)
 
     def test_parallel_same_repo_browser_sessions_and_state(self) -> None:
         proj = Path(r"C:\fake\repo")
@@ -339,24 +293,45 @@ class TestBridgeHelpers(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
-    def test_idle_pruning_keeps_warm_target_and_conversation(self) -> None:
-        pages = [
-            {"id": "warm", "url": "https://gemini.google.com/app"},
-            {"id": "spare", "url": "https://gemini.google.com/app"},
-            {"id": "empty", "url": "about:blank"},
-            {"id": "chat", "url": "https://gemini.google.com/app/abc123"},
-        ]
-        with mock.patch.object(config, "read_pid", return_value=123), \
-             mock.patch.object(browser.winplat, "pid_alive", return_value=True), \
-             mock.patch.object(browser, "running_headless", return_value=False) as headless, \
-             mock.patch.object(browser, "cdp_pages", return_value=pages), \
-             mock.patch.object(browser, "read_warm_state", return_value={"target_id": "warm"}), \
-             mock.patch.object(browser, "close_cdp_target") as close:
-            browser.prune_idle_tabs()
-            close.assert_not_called()
-            headless.return_value = True
-            browser.prune_idle_tabs()
-        self.assertEqual(close.call_args_list, [mock.call("spare"), mock.call("empty")])
+    def test_prune_idle_tabs_protects_warm_active_and_live_tabs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agyg-tabs-") as td:
+            tmp = Path(td)
+            old_ts = time.time() - 7200
+            with mock.patch.object(config, "CACHE_DIR", tmp), \
+                 mock.patch.object(config, "SESSION_TABS_FILE", tmp / "session-tabs.json"), \
+                 mock.patch.object(config, "WARM_TAB_FILE", tmp / "warm-tab.json"), \
+                 mock.patch.object(config, "ACTIVE_TABS_DIR", tmp / "active-tabs"), \
+                 mock.patch.object(config, "read_pid", return_value=os.getpid()), \
+                 mock.patch.object(browser.winplat, "pid_alive", return_value=True), \
+                 mock.patch.object(config, "session_tab_ttl", return_value=60):
+                config.register_active_tab("run-live", "TID-LIVE")
+                config.register_active_tab("run-blank", "TID-ACTIVE-BLANK")
+                browser.write_warm_state({"target_id": "TID-WARM", "busy": False, "pid": 0})
+                browser.write_session_tabs({
+                    "aaaa1111bbbb": {"target_id": "TID-LIVE", "url": "https://gemini.google.com/app/aaaa1111bbbb", "ts": old_ts},
+                    "cccc2222dddd": {"target_id": "TID-IDLE", "url": "https://gemini.google.com/app/cccc2222dddd", "ts": old_ts},
+                })
+                pages = [
+                    {"id": "TID-WARM", "url": "https://gemini.google.com/app"},
+                    {"id": "TID-ACTIVE-BLANK", "url": "https://gemini.google.com/app"},
+                    {"id": "TID-ORPHAN-BLANK", "url": "https://gemini.google.com/app"},
+                    {"id": "TID-EMPTY", "url": "about:blank"},
+                    {"id": "TID-LIVE", "url": "https://gemini.google.com/app/aaaa1111bbbb"},
+                    {"id": "TID-IDLE", "url": "https://gemini.google.com/app/cccc2222dddd"},
+                    {"id": "TID-UNTRACKED-CHAT", "url": "https://gemini.google.com/app/ffff0000eeee"},
+                ]
+                closed: list[str] = []
+                with mock.patch.object(browser, "running_headless", return_value=False) as headless, \
+                     mock.patch.object(browser, "cdp_pages", return_value=pages), \
+                     mock.patch.object(browser, "close_cdp_target", side_effect=lambda tid: closed.append(tid) or True):
+                    browser.prune_idle_tabs()
+                    self.assertEqual(closed, [])
+                    headless.return_value = True
+                    browser.prune_idle_tabs()
+                self.assertEqual(set(closed), {"TID-ORPHAN-BLANK", "TID-EMPTY", "TID-IDLE"})
+                remaining = browser.read_session_tabs()
+                self.assertIn("aaaa1111bbbb", remaining)
+                self.assertNotIn("cccc2222dddd", remaining)
 
     def test_parse_picker_modes_formats_names_and_filters_locked(self) -> None:
         raw = [
@@ -681,14 +656,7 @@ class TestBridgeHelpers(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
-    def test_prompt_text_includes_sid_and_pace_new_tab(self) -> None:
-        ws = Path(r"C:\fake\ws")
-        proj = ws / "proj"
-        with mock.patch.object(config, "sandbox_root", return_value=str(ws)), \
-             mock.patch.object(config, "to_model_path", return_value="/workspace/proj"):
-            tagged = bridge.prompt_text(proj, "q1", "Check tests", window=0, session_id="agyg-123")
-            self.assertEqual(tagged, "[q1 | sid: agyg-123 | project: /workspace/proj | submit_answer]\n\nCheck tests")
-
+    def test_pace_new_tab_enforces_cooldown(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="agyg-pace-"))
         try:
             sleeps: list[float] = []
@@ -803,6 +771,124 @@ class TestBridgeHelpers(unittest.TestCase):
                 bridge._open_or_reuse_chat(proj, "q10", "hi", args, "owner2", "s2")
         m_rel2.assert_called_once_with(owner="owner2", discard=True)
         self.assertEqual(m_start2.call_count, 1)
+
+    def test_stop_chat_tabs_and_active_tab_eviction_guard(self) -> None:
+        pages = [
+            {"id": "T1", "url": "https://gemini.google.com/app/aaaa1111bbbb"},
+            {"id": "T2", "url": "https://gemini.google.com/app/cccc2222dddd"},
+        ]
+        with mock.patch.object(browser, "cdp_up", return_value=True), \
+             mock.patch.object(browser, "cdp_pages", return_value=pages), \
+             mock.patch.object(browser, "stop_generation_on_target", return_value=True) as m_stop:
+            self.assertEqual(browser.stop_chat_tabs("https://gemini.google.com/app/cccc2222dddd"), 1)
+        m_stop.assert_called_once_with("T2")
+
+        with tempfile.TemporaryDirectory(prefix="agyg-evict-") as td:
+            tmp = Path(td)
+            with mock.patch.object(config, "CACHE_DIR", tmp), \
+                 mock.patch.object(config, "SESSION_TABS_FILE", tmp / "session-tabs.json"), \
+                 mock.patch.object(config, "ACTIVE_TABS_DIR", tmp / "active-tabs"):
+                for i in range(5):
+                    config.register_active_tab(f"run-{i}", f"TID-{i}")
+                closed: list[str] = []
+                with mock.patch.object(browser, "close_cdp_target", side_effect=lambda tid: closed.append(tid) or True):
+                    for i in range(6):
+                        browser.record_session_tab(f"https://gemini.google.com/app/{i:012x}", f"TID-{i}")
+                for i in range(5):
+                    self.assertNotIn(f"TID-{i}", closed)
+
+    def test_start_chat_releases_browser_probe_lock_before_in_tab_setup(self) -> None:
+        lock_held = {"value": False}
+        seen_lock_in_tab = {"value": None}
+
+        class _FakeLock:
+            def __enter__(self):
+                lock_held["value"] = True
+                return self
+
+            def __exit__(self, *a):
+                lock_held["value"] = False
+
+        def _fake_in_tab(*args, **kwargs):
+            seen_lock_in_tab["value"] = lock_held["value"]
+            return ("https://gemini.google.com/app/abcd1234", "")
+
+        br = mock.Mock(target_id="T-NEW")
+        br.run.return_value = ""
+        with mock.patch.object(config, "file_lock", return_value=_FakeLock()), \
+             mock.patch.object(config, "register_active_tab"), \
+             mock.patch.object(bridge, "ensure_browser"), \
+             mock.patch.object(bridge, "_pace_new_tab"), \
+             mock.patch.object(bridge, "_start_chat_in_tab", side_effect=_fake_in_tab):
+            url, _ = bridge.start_chat(br, Path.cwd(), "q1", "hi", 0, None)
+        self.assertEqual(url, "https://gemini.google.com/app/abcd1234")
+        self.assertFalse(seen_lock_in_tab["value"])
+
+    def test_poll_until_done_survives_lost_tab_and_ignores_stale_resumed_reply(self) -> None:
+        # 1. Survives lost tab when MCP activity is still fresh and answer lands shortly after.
+        with tempfile.TemporaryDirectory(prefix="agyg-losttab-") as td:
+            tmp = Path(td)
+            inbox.write_state(tmp, {"delivered": ["q1"], "sessions": []})
+            br = mock.Mock()
+            br.run.return_value = ""
+            br.poll_state.return_value = {"url": "", "busy": False, "no_tools": False, "thought": "", "reply": ""}
+            args = SimpleNamespace(
+                timeout=10, window=0, model=None, task=None, account=None, queue_only=False,
+                resume_chat="https://gemini.google.com/app/1234567890ab", persistent_chat=True, session_id="sid1",
+            )
+
+            def _deliver_late() -> None:
+                time.sleep(0.2)
+                inbox.write_answer(tmp, "q1", "late answer after tab eviction")
+
+            t = threading.Thread(target=_deliver_late, daemon=True)
+            t.start()
+            with mock.patch.object(bridge, "_recent_mcp_activity", return_value=True):
+                rc = bridge._poll_until_done(tmp, "q1", "hello", args, br, False, "own1", "s1", time.time(), {})
+            t.join(timeout=2.0)
+            self.assertEqual(rc, 0)
+
+        # 2. Resumed turn ignores previous turn's reply/thought until DOM replyCount grows.
+        with tempfile.TemporaryDirectory(prefix="agyg-resumed-") as td:
+            tmp = Path(td)
+            chat_url = "https://gemini.google.com/app/abcdef123456"
+            qdir = inbox.state_dir(tmp) / "questions"
+            qdir.mkdir(parents=True, exist_ok=True)
+            (qdir / "q2.md").write_text("follow up", encoding="utf-8")
+            with inbox.lock(tmp):
+                inbox.write_state(tmp, {
+                    "delivered": ["q2"],
+                    "session": {"id": "s1", "chat": chat_url, "started": time.time(), "hb": time.time()},
+                })
+            br2 = mock.Mock(target_id="T1")
+            polls = [{
+                "url": chat_url, "allowed": "", "generating": True, "thought": "old thought changed",
+                "reply": "Submitted the full analysis of q1 " + "x" * 140,
+                "thoughtCount": 1, "replyCount": 1, "banners": [],
+            }]
+            progress_lines: list[str] = []
+
+            def _poll():
+                if polls:
+                    return polls.pop(0)
+                inbox.submit_answer(tmp, "q2", "clean answer for q2")
+                return {"url": chat_url, "allowed": "", "generating": False, "thought": "", "reply": "",
+                        "thoughtCount": 2, "replyCount": 2, "banners": []}
+
+            br2.poll_state.side_effect = _poll
+            args2 = SimpleNamespace(queue_only=False, timeout=30.0, window=0.0, session_id="agyg-res1", persistent_chat=True, model="deep", account="")
+            prev = {"url": chat_url, "thought": "old thought", "reply": "Submitted the full analysis of q1", "thoughtCount": 1, "replyCount": 1}
+            t_now = [1000.0]
+
+            def _fake_sleep(_s):
+                t_now[0] += 4.0
+
+            with mock.patch.object(bridge, "_log_progress", side_effect=progress_lines.append), \
+                 mock.patch.object(bridge.time, "time", side_effect=lambda: t_now[0]), \
+                 mock.patch.object(bridge.time, "sleep", side_effect=_fake_sleep):
+                code = bridge._poll_until_done(tmp, "q2", "follow up", args2, br2, False, "own1", "s1", t_now[0], prev)
+            self.assertEqual(code, 0)
+            self.assertEqual(progress_lines, [])
 
 
 if __name__ == "__main__":

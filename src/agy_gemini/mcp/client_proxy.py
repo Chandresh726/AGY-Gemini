@@ -520,6 +520,10 @@ def call_tool(bridge: dict[str, Any], tool_name: str, arguments: dict[str, Any] 
                         {"name": tool_name, "arguments": arguments if isinstance(arguments, dict) else {}}, timeout=timeout)
 
 
+class SessionCancelledError(RuntimeError):
+    """Raised when an ACP client RPC is aborted because its session was cancelled or closed."""
+
+
 def call_acp_client(bridge: dict[str, Any], method: str, params: dict[str, Any], *, timeout: float = 60.0) -> Any:
     rpc_url = str(bridge.get("rpc_url") or "").strip()
     if not rpc_url:
@@ -533,5 +537,8 @@ def call_acp_client(bridge: dict[str, Any], method: str, params: dict[str, Any],
         raise RuntimeError(f"ACP RPC bridge error: {e}") from e
     if isinstance(data, dict) and data.get("error"):
         err = data["error"]
-        raise RuntimeError(f"ACP client RPC {method} failed: {err.get('message') if isinstance(err, dict) else err}")
+        msg = err.get("message") if isinstance(err, dict) else err
+        if isinstance(err, dict) and err.get("cancelled"):
+            raise SessionCancelledError(f"ACP client RPC {method} cancelled: {msg}")
+        raise RuntimeError(f"ACP client RPC {method} failed: {msg}")
     return data.get("result") if isinstance(data, dict) else data

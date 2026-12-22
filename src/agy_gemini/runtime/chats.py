@@ -56,6 +56,49 @@ def pending_count() -> int:
     return len(read_queue())
 
 
+def read_failed() -> dict[str, dict]:
+    data = config.read_json(config.DELETE_FAILED_FILE, {})
+    return {str(k): v for k, v in data.items() if isinstance(v, dict)} if isinstance(data, dict) else {}
+
+
+def write_failed(data: dict[str, dict]) -> None:
+    if not data:
+        config.DELETE_FAILED_FILE.unlink(missing_ok=True)
+        return
+    config.write_json(config.DELETE_FAILED_FILE, data, fsync=False)
+
+
+def failed_count() -> int:
+    return len(read_failed())
+
+
+def requeue_failed() -> int:
+    """Move dead-lettered chats back into the delete queue with reset attempt counts."""
+    with config.file_lock(config.DELETE_QUEUE_FILE.with_suffix(".lock")):
+        failed = read_failed()
+        if not failed:
+            return 0
+        q = read_queue()
+        now = round(time.time(), 1)
+        moved = 0
+        for cid, entry in failed.items():
+            url = str(entry.get("url") or "")
+            if not url or not chrome.conversation_id(url):
+                continue
+            if cid not in q:
+                q[cid] = {
+                    "url": chrome.normalize_url(url),
+                    "account": str(entry.get("account") or "").strip(),
+                    "reason": str(entry.get("reason") or "retry").strip(),
+                    "queued_at": now,
+                    "attempts": 0,
+                }
+                moved += 1
+        write_queue(q)
+        write_failed({})
+    return moved
+
+
 def enqueue_chat(url: str | None, *, account: str = "", reason: str = "") -> bool:
     if not url or not (cid := chrome.conversation_id(url)):
         return False
@@ -124,7 +167,12 @@ def enqueue_stale_sessions(
             skipped_active += 1
             continue
         try:
-            with config.file_lock(config.SESS_DIR / f"{sid}.lock", blocking=False):
+            with config.file_lock(config.SESS_DIR / f"{sid}.meta.lock", blocking=False):
+                if sid in config.active_session_ids():
+                    skipped_active += 1
+                    continue
+                with config.file_lock(config.SESS_DIR / f"{sid}.turn.lock", blocking=False):
+                    pass
                 st, data = fp.stat(), json.loads(fp.read_text(encoding="utf-8"))
                 if not isinstance(data, dict):
                     continue
@@ -151,7 +199,12 @@ def enqueue_stale_sessions(
                 if len(kept_prior) != len(prior):
                     data["prior_chats"], changed = kept_prior, True
                 if changed:
+                    orig_atime, orig_mtime = st.st_atime, st.st_mtime
                     config.write_private(fp, json.dumps(data))
+                    try:
+                        os.utime(fp, (orig_atime, orig_mtime))
+                    except OSError:
+                        pass
         except (BlockingIOError, OSError, ValueError, TimeoutError):
             skipped_active += 1
     return {"sessions_scanned": scanned, "queued": queued, "skipped_active": skipped_active}
@@ -265,6 +318,11 @@ def drain_delete_queue(*, max_items: int = 50, force: bool = False, on_item: Cal
                     if isinstance(entry, dict):
                         attempts = int(entry.get("attempts") or 0) + 1
                         if attempts >= _MAX_ATTEMPTS:
+                            failed_map = read_failed()
+                            dead = dict(entry)
+                            dead.update({"attempts": attempts, "last_error": status, "failed_at": round(time.time(), 1)})
+                            failed_map[cid] = dead
+                            write_failed(failed_map)
                             q.pop(cid, None)
                             summary["dropped"] += 1
                         else:

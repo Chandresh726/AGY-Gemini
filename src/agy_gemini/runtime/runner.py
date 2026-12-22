@@ -116,6 +116,7 @@ class Sink:
     async def progress(self, line: str) -> None: ...
     async def update(self, text: str) -> None: ...
     async def tool_start(self, rec: dict) -> None: ...
+    async def tool_progress(self, rec: dict) -> None: ...
     async def tool_end(self, rec: dict) -> None: ...
     async def answer(self, text: str, chat: str | None) -> None: ...
     async def failed(self, code: int, hint: str, stderr_tail: list[str], partial: str) -> None: ...
@@ -312,6 +313,8 @@ async def tail_activity(session: Session, start: int, stop: asyncio.Event, sink:
                         if belongs_to(rec, me, cwd, runs=batch_runs, sid=session.id):
                             shown.add(rid)
                             await sink.tool_start(rec)
+                    elif phase == "progress" and rid in shown:
+                        await sink.tool_progress(rec)
                     elif phase == "end" and rid in shown:
                         await sink.tool_end(rec)
         except (FileNotFoundError, OSError):
@@ -384,9 +387,9 @@ async def _post_turn_housekeeping(session: Session, *, cancelled: bool, account:
             await asyncio.to_thread(chrome.prewarm_tab, account=account)
         if idle:
             await asyncio.to_thread(chats.prune_empty_sessions)
-        if idle and config.auto_delete_chats_enabled():
+        if config.auto_delete_chats_enabled():
             await asyncio.to_thread(chats.enqueue_stale_sessions)
-            if chats.pending_count() > 0:
+            if idle and chats.pending_count() > 0:
                 await asyncio.to_thread(chats.spawn_drain_background)
     except Exception as exc:
         config.debug(f"post-turn housekeeping: {exc}")
@@ -466,6 +469,7 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     session.proc, session.cancelled, session._stop_sent = proc, False, False
     stop = asyncio.Event()
     tailer = asyncio.create_task(tail_activity(session, start, stop, sink))
+    prior_cid = chrome.conversation_id(session.chat or "")
     session.chat = None if window == "0" else session.chat
     lead = history_note(session) if (session.started and window == "0" and not resume and not skip_history) else ""
     assert proc.stdin is not None
@@ -521,6 +525,17 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     keep_tab = (persistent_chat and code == 0 and not session.cancelled
                 and config.keep_session_tab_enabled() and bool(chrome.conversation_id(session.chat or resume or "")))
     need_close = (window == "0" or session.cancelled) and not keep_tab
+    new_cid = chrome.conversation_id(session.chat or "")
+    leaked_chat = session.chat if (not resume and new_cid and new_cid != prior_cid) else None
+    if leaked_chat and (session.cancelled or code != 0) and config.auto_delete_chats_enabled():
+        try:
+            chats.enqueue_chat(
+                leaked_chat,
+                account=verified_account or session.chat_account or session.account or "",
+                reason="cancelled" if session.cancelled else "failed",
+            )
+        except OSError:
+            pass
     if resume:
         session.chat = resume
     elif code != 0 and not session.started:

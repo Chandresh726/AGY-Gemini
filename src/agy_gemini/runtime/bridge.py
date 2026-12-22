@@ -1122,7 +1122,15 @@ def _main(argv: list[str] | None = None) -> int:
             ap.error("--resume-chat requires a Gemini conversation URL, --account, and --window 0")
         a.new = a.persistent_chat = True
     if a.drain_delete_queue:
-        chats.drain_delete_queue(max_items=a.max_items)
+        def _log_delete_item(cid: str, ok: bool, status: str) -> None:
+            log(f"delete {cid}: {'ok' if ok else 'failed'} ({status})")
+
+        summary = chats.drain_delete_queue(max_items=a.max_items, on_item=_log_delete_item)
+        log(
+            f"drain summary: deleted={summary['deleted']} already_gone={summary['already_gone']} "
+            f"failed={summary['failed']} dropped={summary['dropped']} "
+            f"remaining={summary['remaining']} yielded={summary['yielded']}"
+        )
         runner.prune_idle_browser()
         return 0
     if a.prewarm:
