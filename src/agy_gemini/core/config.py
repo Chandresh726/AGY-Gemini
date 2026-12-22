@@ -284,7 +284,7 @@ def auto_allow_all() -> bool:
 
 
 def max_turns_per_chat() -> int:
-    return _int_setting("AGY_GEMINI_MAX_TURNS_PER_CHAT", 15)
+    return _int_setting("AGY_GEMINI_MAX_TURNS_PER_CHAT", 30)
 
 
 def keep_session_tab_enabled() -> bool:
@@ -594,7 +594,7 @@ def documented_keys() -> tuple[tuple[str, str], ...]:
         ("AGY_GEMINI_HISTORY_CHARS", "6000"),
         ("AGY_GEMINI_WARM_TAB", "1"),
         ("AGY_GEMINI_AUTO_ALLOW_ALL", "1"),
-        ("AGY_GEMINI_MAX_TURNS_PER_CHAT", "15"),
+        ("AGY_GEMINI_MAX_TURNS_PER_CHAT", "30"),
         ("AGY_GEMINI_KEEP_SESSION_TAB", "1"),
         ("AGY_GEMINI_SESSION_TAB_TTL", "300"),
         ("AGY_GEMINI_NEW_TAB_COOLDOWN", "2.0"),
