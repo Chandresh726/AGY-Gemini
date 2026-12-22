@@ -940,11 +940,13 @@ def cmd_chats(argv: list[str]) -> int:
     rest = argv[1:] if argv and not argv[0].startswith("-") else argv
     if sub in ("status", "list"):
         q = chats.read_queue()
+        failed = chats.read_failed()
         ttl = config.chat_ttl_hours()
         print(f"Auto-delete:   {'on' if config.auto_delete_chats_enabled() else 'off'} (AGY_GEMINI_AUTO_DELETE_CHATS)\n"
               f"Idle chat TTL: {f'{ttl:g}h' if ttl > 0 else 'disabled'} (AGY_GEMINI_CHAT_TTL_HOURS)\n"
               f"Tracked chats: {len(chats.tracked_session_chats())} across local sessions\n"
-              f"Delete queue:  {len(q)} pending ({config.DELETE_QUEUE_FILE})")
+              f"Delete queue:  {len(q)} pending ({config.DELETE_QUEUE_FILE})\n"
+              f"Failed chats:  {len(failed)} dead-lettered ({config.DELETE_FAILED_FILE})")
         if q:
             print()
             for cid, item in sorted(q.items(), key=lambda kv: float((kv[1] or {}).get("queued_at") or 0))[:20]:
@@ -953,6 +955,13 @@ def cmd_chats(argv: list[str]) -> int:
                       f"{f' (retries={attempts})' if attempts else ''}  {item.get('url', '')}")
             if len(q) > 20:
                 print(f"  ... and {len(q) - 20} more")
+        if failed:
+            print("\nDead-lettered (run 'agy-gemini chats retry' to re-queue):")
+            for cid, item in sorted(failed.items(), key=lambda kv: float((kv[1] or {}).get("failed_at") or 0))[:10]:
+                err = item.get("last_error") or "-"
+                print(f"  {cid}  [{err}]  {item.get('url', '')}")
+            if len(failed) > 10:
+                print(f"  ... and {len(failed) - 10} more")
         return 0
     if sub == "clean":
         args = _parse_args("agy-gemini chats clean", rest, lambda p: (
@@ -994,7 +1003,26 @@ def cmd_chats(argv: list[str]) -> int:
             print("Started background cleanup worker." if started else "Queue is empty or worker could not start.")
             return 0
         return _drain_chats_foreground(max_items=args.max_items, force=args.force)
-    print("usage: agy-gemini chats [status|clean|drain] [options]", file=sys.stderr)
+    if sub == "retry":
+        args = _parse_args("agy-gemini chats retry", rest, lambda p: (
+            p.add_argument("--no-drain", action="store_true"),
+            p.add_argument("--background", action="store_true"),
+            p.add_argument("--force", action="store_true"),
+            p.add_argument("--max-items", type=int, default=100),
+        ))
+        if isinstance(args, int):
+            return args
+        moved = chats.requeue_failed()
+        pending = chats.pending_count()
+        print(f"Re-queued {moved} failed chat(s) (queue total: {pending}).")
+        if args.no_drain or pending == 0:
+            return 0
+        if args.background:
+            started = chats.spawn_drain_background(max_items=args.max_items)
+            print("Started background cleanup worker." if started else "Could not start background cleanup worker.")
+            return 0 if started else 1
+        return _drain_chats_foreground(max_items=args.max_items, force=args.force)
+    print("usage: agy-gemini chats [status|clean|drain|retry] [options]", file=sys.stderr)
     return 2
 
 

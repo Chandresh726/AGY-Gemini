@@ -384,9 +384,9 @@ async def _post_turn_housekeeping(session: Session, *, cancelled: bool, account:
             await asyncio.to_thread(chrome.prewarm_tab, account=account)
         if idle:
             await asyncio.to_thread(chats.prune_empty_sessions)
-        if idle and config.auto_delete_chats_enabled():
+        if config.auto_delete_chats_enabled():
             await asyncio.to_thread(chats.enqueue_stale_sessions)
-            if chats.pending_count() > 0:
+            if idle and chats.pending_count() > 0:
                 await asyncio.to_thread(chats.spawn_drain_background)
     except Exception as exc:
         config.debug(f"post-turn housekeeping: {exc}")
@@ -521,6 +521,16 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     keep_tab = (persistent_chat and code == 0 and not session.cancelled
                 and config.keep_session_tab_enabled() and bool(chrome.conversation_id(session.chat or resume or "")))
     need_close = (window == "0" or session.cancelled) and not keep_tab
+    leaked_chat = session.chat if (not resume and chrome.conversation_id(session.chat or "")) else None
+    if leaked_chat and (session.cancelled or code != 0) and config.auto_delete_chats_enabled():
+        try:
+            chats.enqueue_chat(
+                leaked_chat,
+                account=verified_account or session.chat_account or session.account or "",
+                reason="cancelled" if session.cancelled else "failed",
+            )
+        except OSError:
+            pass
     if resume:
         session.chat = resume
     elif code != 0 and not session.started:

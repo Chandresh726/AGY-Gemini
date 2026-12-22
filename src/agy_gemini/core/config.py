@@ -102,6 +102,7 @@ BROWSER_PID = CACHE_DIR / "browser.pid"
 WARM_TAB_FILE = CACHE_DIR / "warm-tab.json"
 SESSION_TABS_FILE = CACHE_DIR / "session-tabs.json"
 DELETE_QUEUE_FILE = CACHE_DIR / "delete-queue.json"
+DELETE_FAILED_FILE = CACHE_DIR / "delete-failed.json"
 BROWSER_PROFILE = _path_from_env("AGY_GEMINI_BROWSER_PROFILE", HOME / "browser-profile")
 SERVER_LOG = LOGS_DIR / "server.log"
 SERVER_PID = LOGS_DIR / "server.pid"
