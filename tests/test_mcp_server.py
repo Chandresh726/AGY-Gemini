@@ -687,17 +687,31 @@ class TestServerMCP(unittest.TestCase):
             self.assertEqual(status_to, "killed after 1s timeout")
             self.assertIn(b"start", out_to)
 
-            # 3. Buffer cap bounds memory while still draining stdout cleanly.
+            # 3. Buffer cap preserves head + rolling tail, reports omitted bytes, and keeps emitting progress.
             proc_cap = subprocess.Popen(
-                [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'x' * 50000); sys.stdout.buffer.flush()"],
+                [sys.executable, "-c",
+                 "import sys, time; sys.stdout.buffer.write(b'HEAD_MARK' + b'x' * 50000); sys.stdout.buffer.flush(); "
+                 "time.sleep(0.2); sys.stdout.buffer.write(b'TAIL_MARK'); sys.stdout.buffer.flush(); time.sleep(0.1)"],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
             )
-            with mock.patch.object(server, "_MAX_STREAM_BYTES", 1024):
+            with mock.patch.object(server, "_MAX_STREAM_BYTES", 1024), \
+                 mock.patch.object(server, "_RUN_PROGRESS_INTERVAL_S", 0.05):
                 out_cap, status_cap = server._run_popen_streaming(proc_cap, timeout=10, call_id="cap1")
             self.assertEqual(status_cap, "exit code 0")
-            self.assertEqual(len(out_cap), 1024)
+            self.assertIn(b"HEAD_MARK", out_cap)
+            self.assertIn(b"TAIL_MARK", out_cap)
+            self.assertIn(b"bytes omitted", out_cap)
 
-            # 4. Multi-byte UTF-8 boundary across tail slice does not emit leading replacement char.
+            # 4. Closing stdout early still waits until the remaining deadline and reports timeout accurately.
+            proc_eof = subprocess.Popen(
+                [sys.executable, "-c",
+                 "import os, time; os.close(1); os.close(2); time.sleep(5)"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            )
+            _, status_eof = server._run_popen_streaming(proc_eof, timeout=1, call_id="eof1")
+            self.assertEqual(status_eof, "killed after 1s timeout")
+
+            # 5. Multi-byte UTF-8 boundary across tail slice does not emit leading replacement char.
             script_utf8 = "import sys, time; sys.stdout.buffer.write(b'a' + ('\u2603' * 3000).encode('utf-8')); sys.stdout.buffer.flush(); time.sleep(0.3)"
             proc_u = subprocess.Popen(
                 [sys.executable, "-c", script_utf8],
@@ -709,17 +723,40 @@ class TestServerMCP(unittest.TestCase):
 
         lines = [json.loads(ln) for ln in act_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
         prog_live = [r for r in lines if r.get("phase") == "progress" and r.get("id") == "live1"]
+        prog_cap = [r for r in lines if r.get("phase") == "progress" and r.get("id") == "cap1"]
         prog_utf8 = [r for r in lines if r.get("phase") == "progress" and r.get("id") == "utf8_1"]
         self.assertTrue(prog_live and "step1" in prog_live[0]["preview"])
+        self.assertTrue(prog_cap and any("TAIL_MARK" in r["preview"] for r in prog_cap))
         self.assertTrue(prog_utf8 and not prog_utf8[-1]["preview"].startswith("\ufffd"))
 
-    def test_capture_write_old_text_preserves_crlf(self) -> None:
-        from agy_gemini.mcp import server
+    def test_capture_write_old_text_preserves_crlf_and_full_diff_cap(self) -> None:
+        from agy_gemini.mcp import client_proxy, server
 
         f = self.ws / "crlf_old.txt"
-        f.write_bytes(b"line1\r\nline2\r\n")
+        body = ("line1\r\n" * 1000) + "FINAL_END_MARKER\r\n"
+        f.write_bytes(body.encode("utf-8"))
         with mock.patch.object(server, "resolve", return_value=str(f)):
-            self.assertEqual(server._capture_write_old_text({"path": str(f), "cwd": str(self.ws)}), "line1\r\nline2\r\n")
+            captured = server._capture_write_old_text({"path": str(f), "cwd": str(self.ws)})
+            self.assertEqual(captured, body)
+            extra_ok = server._capture_write_diff_extra({"path": str(f), "cwd": str(self.ws), "content": "new"})
+            self.assertEqual(extra_ok["old_text"], body)
+            self.assertEqual(extra_ok["new_text"], "new")
+            with mock.patch.object(server, "_MAX_DIFF_OLD_BYTES", 100):
+                extra_big = server._capture_write_diff_extra({"path": str(f), "cwd": str(self.ws), "content": "new"})
+                self.assertTrue(extra_big.get("diff_omitted"))
+
+        # Session cancellation in client terminal RPC must not fall back to local Popen.
+        fake_bridge = {"sid": "agyg-term-c", "rpc_url": "http://127.0.0.1:9999", "rpc_token": "tok", "client_capabilities": {"terminal": True}}
+        with mock.patch.object(server, "FULL", True), \
+             mock.patch.object(server, "resolve", return_value=str(self.ws)), \
+             mock.patch.object(server, "_request_acp_permission"), \
+             mock.patch.object(client_proxy, "resolve_bridge", return_value=fake_bridge), \
+             mock.patch.object(client_proxy, "call_acp_client", side_effect=client_proxy.SessionCancelledError("session cancelled")), \
+             mock.patch("subprocess.Popen") as popen_mock:
+            with self.assertRaises(server.ToolError) as ctx:
+                server.run_command("echo hi", cwd=str(self.ws), use_client_terminal=True)
+            self.assertIn("SessionCancelledError", str(ctx.exception))
+            popen_mock.assert_not_called()
 
 
 if __name__ == "__main__":

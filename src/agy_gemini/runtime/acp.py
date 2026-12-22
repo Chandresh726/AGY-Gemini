@@ -104,7 +104,7 @@ def _cancel_pending_client_calls(sid: str) -> None:
             _pending_client_sids.pop(cid, None)
             fut = _pending_client_calls.pop(cid, None)
             if fut is not None and not fut.done():
-                fut.set_exception(RuntimeError("session cancelled"))
+                fut.set_exception(client_proxy.SessionCancelledError("session cancelled"))
 
 
 def _resolve_client_response(msg: dict) -> bool:
@@ -146,6 +146,8 @@ async def _handle_rpc_conn(reader: asyncio.StreamReader, writer: asyncio.StreamW
                 try:
                     res = await call_client(method, req.get("params") if isinstance(req.get("params"), dict) else {}, float(req.get("timeout") or 60.0))
                     writer.write(_reply_bytes("200 OK", {"result": res}))
+                except client_proxy.SessionCancelledError as e:
+                    writer.write(_reply_bytes("200 OK", {"error": {"message": str(e), "cancelled": True}}))
                 except Exception as e:
                     writer.write(_reply_bytes("200 OK", {"error": {"message": str(e)}}))
         await writer.drain()
@@ -254,7 +256,10 @@ def tool_content(rec: dict) -> list:
     if tool == "edit_file" and a.get("path"):
         return [{"type": "diff", "path": a["path"], "oldText": a.get("old_string", ""), "newText": a.get("new_string", "")}]
     if tool == "write_file" and a.get("path"):
-        return [{"type": "diff", "path": a["path"], "oldText": rec.get("old_text"), "newText": a.get("content", "")}]
+        if rec.get("diff_omitted"):
+            return []
+        new_text = rec["new_text"] if "new_text" in rec else a.get("content", "")
+        return [{"type": "diff", "path": a["path"], "oldText": rec.get("old_text"), "newText": new_text}]
     return []
 
 
@@ -354,16 +359,17 @@ class ACPSink(Sink):
             await text_update(self.sid, "agent_message_chunk", partial.strip())
 
 
-async def _replay_session_history(s: Session) -> None:
+async def _replay_session_history(s: Session, *, cwd: str | None = None) -> None:
     """Replay persisted Q&A turns on session/load so generic ACP clients restore transcript."""
-    if not s.qids or not s.cwd:
+    hist_cwd = cwd if cwd is not None else s.cwd
+    if not s.qids or not hist_cwd:
         return
     for qid in s.qids:
         if not isinstance(qid, str) or not re.fullmatch(r"q\d+", qid):
             continue
         try:
-            q_text = (await asyncio.to_thread(inbox.read_question, s.cwd, qid) or "").strip()
-            a_text = (await asyncio.to_thread(inbox.read_answer, s.cwd, qid) or "").strip()
+            q_text = (await asyncio.to_thread(inbox.read_question, hist_cwd, qid) or "").strip()
+            a_text = (await asyncio.to_thread(inbox.read_answer, hist_cwd, qid) or "").strip()
         except (OSError, RuntimeError, ValueError):
             continue
         if q_text:
@@ -421,6 +427,11 @@ async def handle(msg: dict) -> None:
             await _emit_available_commands(sid)
         elif method in ("session/load", "session/resume", "unstable_resumeSession"):
             sid = p.get("sessionId")
+            saved_cwd: str | None = None
+            if method == "session/load" and sid and Session.exists(sid):
+                raw_saved = config.read_json(config.SESS_DIR / f"{sid}.json", None)
+                if isinstance(raw_saved, dict) and isinstance(raw_saved.get("cwd"), str):
+                    saved_cwd = raw_saved["cwd"]
             s = sessions.get(sid)
             if not s or not s.proc:
                 s = Session.load(sid, p.get("cwd"))
@@ -430,7 +441,7 @@ async def handle(msg: dict) -> None:
             sessions[s.id] = s
             _sync_bridge(s)
             if method == "session/load" and not s.proc:
-                await _replay_session_history(s)
+                await _replay_session_history(s, cwd=saved_cwd if saved_cwd is not None else s.cwd)
             await reply({"models": {"currentModelId": s.model, "availableModels": available_models()}})
             await _emit_available_commands(s.id)
         elif method == "session/list":

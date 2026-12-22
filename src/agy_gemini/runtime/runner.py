@@ -469,6 +469,7 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     session.proc, session.cancelled, session._stop_sent = proc, False, False
     stop = asyncio.Event()
     tailer = asyncio.create_task(tail_activity(session, start, stop, sink))
+    prior_cid = chrome.conversation_id(session.chat or "")
     session.chat = None if window == "0" else session.chat
     lead = history_note(session) if (session.started and window == "0" and not resume and not skip_history) else ""
     assert proc.stdin is not None
@@ -524,7 +525,8 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     keep_tab = (persistent_chat and code == 0 and not session.cancelled
                 and config.keep_session_tab_enabled() and bool(chrome.conversation_id(session.chat or resume or "")))
     need_close = (window == "0" or session.cancelled) and not keep_tab
-    leaked_chat = session.chat if (not resume and chrome.conversation_id(session.chat or "")) else None
+    new_cid = chrome.conversation_id(session.chat or "")
+    leaked_chat = session.chat if (not resume and new_cid and new_cid != prior_cid) else None
     if leaked_chat and (session.cancelled or code != 0) and config.auto_delete_chats_enabled():
         try:
             chats.enqueue_chat(

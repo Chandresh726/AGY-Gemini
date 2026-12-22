@@ -560,9 +560,28 @@ def _capture_write_old_text(kwargs: dict) -> str | None:
         if os.path.getsize(full) > _MAX_DIFF_OLD_BYTES:
             return None
         with open(full, "r", encoding="utf-8", errors="strict", newline="") as f:
-            return f.read(4000)
+            return f.read()
     except (OSError, ValueError, UnicodeDecodeError):
         return None
+
+
+def _capture_write_diff_extra(kwargs: dict) -> dict[str, object]:
+    """Capture complete before/after text for write_file diffs, or mark omitted if too large."""
+    content = kwargs.get("content")
+    if not isinstance(content, str) or len(content.encode("utf-8", errors="ignore")) > _MAX_DIFF_OLD_BYTES:
+        return {"diff_omitted": True}
+    raw_path = kwargs.get("path")
+    if isinstance(raw_path, str) and raw_path.strip():
+        try:
+            full = resolve(raw_path, write=False, cwd=kwargs.get("cwd"))
+            if not config.is_junction_or_symlink(full) and os.path.isfile(full):
+                old_text = _capture_write_old_text(kwargs)
+                if old_text is None:
+                    return {"diff_omitted": True}
+                return {"old_text": old_text, "new_text": content}
+        except (OSError, ValueError):
+            pass
+    return {"new_text": content}
 
 
 def _request_acp_permission(
@@ -630,9 +649,7 @@ def _tool_begin(name: str, kwargs: dict) -> str:
     call_id = secrets.token_hex(6)
     extra: dict[str, object] = {}
     if name == "write_file":
-        old_text = _capture_write_old_text(kwargs)
-        if old_text is not None:
-            extra["old_text"] = old_text
+        extra.update(_capture_write_diff_extra(kwargs))
     activity(
         id=call_id, tool=name, phase="start",
         args={k: (v[:4000] if isinstance(v, str) else v) for k, v in kwargs.items()},
@@ -866,20 +883,36 @@ _MAX_STREAM_BYTES = 4 * 1024 * 1024
 
 def _run_popen_streaming(proc: subprocess.Popen, *, timeout: int, call_id: str) -> tuple[bytes, str]:
     """Read combined stdout/stderr from ``proc`` while emitting throttled live progress."""
-    buf = bytearray()
+    head = bytearray()
+    tail = bytearray()
+    total_bytes = 0
     buf_lock = threading.Lock()
     eof = threading.Event()
     max_bytes = _MAX_STREAM_BYTES
+    head_cap = max(1, max_bytes // 2)
+    tail_cap = max(1, max_bytes - head_cap)
 
     def _reader() -> None:
+        nonlocal total_bytes
         try:
             assert proc.stdout is not None
             read_fn = getattr(proc.stdout, "read1", proc.stdout.read)
             while chunk := read_fn(4096):
                 with buf_lock:
-                    rem_cap = max_bytes - len(buf)
-                    if rem_cap > 0:
-                        buf.extend(chunk[:rem_cap])
+                    total_bytes += len(chunk)
+                    if len(head) < head_cap:
+                        take = head_cap - len(head)
+                        head.extend(chunk[:take])
+                        rem_chunk = chunk[take:]
+                    else:
+                        rem_chunk = chunk
+                    if rem_chunk:
+                        if len(rem_chunk) >= tail_cap:
+                            tail[:] = rem_chunk[-tail_cap:]
+                        else:
+                            tail.extend(rem_chunk)
+                            if len(tail) > tail_cap * 2:
+                                del tail[:-tail_cap]
         except (OSError, ValueError):
             pass
         finally:
@@ -889,7 +922,7 @@ def _run_popen_streaming(proc: subprocess.Popen, *, timeout: int, call_id: str) 
     t.start()
     deadline = time.monotonic() + float(timeout)
     last_emit = time.monotonic()
-    last_len = 0
+    last_total = 0
     timed_out = False
     while not eof.is_set():
         rem = deadline - time.monotonic()
@@ -900,16 +933,29 @@ def _run_popen_streaming(proc: subprocess.Popen, *, timeout: int, call_id: str) 
         now = time.monotonic()
         if call_id and not eof.is_set() and (now - last_emit) >= _RUN_PROGRESS_INTERVAL_S:
             with buf_lock:
-                cur_len = len(buf)
-                tail_bytes = bytes(buf[-8192:]) if cur_len > last_len else b""
+                cur_total = total_bytes
+                if cur_total > last_total:
+                    src = tail if tail else head
+                    tail_bytes = bytes(src[-8192:])
+                else:
+                    tail_bytes = b""
             if tail_bytes:
-                last_len = cur_len
+                last_total = cur_total
                 last_emit = now
                 skip = 0
                 while skip < 3 and skip < len(tail_bytes) and (tail_bytes[skip] & 0xC0) == 0x80:
                     skip += 1
                 preview = tail_bytes[skip:].decode("utf-8", errors="replace")[-2000:]
                 activity(id=call_id, tool="run_command", phase="progress", preview=preview)
+    if not timed_out:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            timed_out = True
+        else:
+            try:
+                proc.wait(timeout=rem)
+            except subprocess.TimeoutExpired:
+                timed_out = True
     if timed_out:
         winplat.kill_tree(proc.pid)
         eof.wait(timeout=3.0)
@@ -924,14 +970,6 @@ def _run_popen_streaming(proc: subprocess.Popen, *, timeout: int, call_id: str) 
             pass
         status = f"killed after {timeout}s timeout"
     else:
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            winplat.kill_tree(proc.pid)
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                pass
         status = f"exit code {proc.returncode}"
     t.join(timeout=1.0)
     if proc.stdout is not None and not t.is_alive():
@@ -940,7 +978,13 @@ def _run_popen_streaming(proc: subprocess.Popen, *, timeout: int, call_id: str) 
         except (OSError, ValueError):
             pass
     with buf_lock:
-        return bytes(buf), status
+        if len(tail) > tail_cap:
+            del tail[:-tail_cap]
+        omitted = total_bytes - len(head) - len(tail)
+        if omitted > 0:
+            marker = f"\n... ({omitted} bytes omitted from {total_bytes} bytes total) ...\n".encode("ascii")
+            return bytes(head) + marker + bytes(tail), status
+        return bytes(head) + bytes(tail), status
 
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=ALLOW_NETWORK))
@@ -971,6 +1015,8 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = ".", shell:
                         out_info = client_proxy.call_acp_client(br, "terminal/output", {"sessionId": br["sid"], "terminalId": tid}, timeout=15.0)
                         code = (exit_info or {}).get("exitCode")
                         return f"[{f'exit code {code}' if code is not None else 'exited'}]\n{_truncate(str((out_info or {}).get('output') or ''))}"
+                except client_proxy.SessionCancelledError:
+                    raise
                 except RuntimeError:
                     pass
                 finally:

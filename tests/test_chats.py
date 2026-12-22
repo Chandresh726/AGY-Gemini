@@ -341,6 +341,31 @@ class TestChatsCleanup(unittest.TestCase):
         self.assertIn("f222222222222222", q)
         self.assertEqual(q["f222222222222222"]["reason"], "cancelled")
 
+        # 3. Windowed reuse (non-resume with existing saved chat) failing before creating a new chat must NOT enqueue it.
+        s_win = runner.Session(id="agyg-win1", cwd=str(self.tmp), chat="https://gemini.google.com/app/f333333333333333")
+        proc_win = _FakeProc("https://gemini.google.com/app/f333333333333333", rc=8)
+        proc_win.stderr = _FakeStream([b"[agy-gemini 10:00:00] error: MCP server unreachable\n"])
+        with mock.patch("asyncio.create_subprocess_exec", return_value=proc_win), \
+             mock.patch.object(runner, "tail_activity", new=mock.AsyncMock()), \
+             mock.patch.object(runner, "close_tab"):
+            asyncio.run(runner._run(
+                s_win, ["fake"], 0, "hi", "10", _NullSink(),
+                persistent_chat=False, resume=None,
+            ))
+        self.assertNotIn("f333333333333333", chats.read_queue())
+
+        # 4. Stale-session sweep skips an expired session whose turn.lock is held.
+        s_locked = runner.Session(id="agyg-locked1", cwd=str(self.tmp), chat="https://gemini.google.com/app/f444444444444444")
+        s_locked.save()
+        fp_locked = config.SESS_DIR / "agyg-locked1.json"
+        old = time.time() - 48 * 3600
+        os.utime(fp_locked, (old, old))
+        with config.file_lock(config.SESS_DIR / "agyg-locked1.turn.lock", blocking=False):
+            stats = chats.enqueue_stale_sessions(ttl_hours=24.0)
+        self.assertEqual(stats["queued"], 0)
+        self.assertGreaterEqual(stats["skipped_active"], 1)
+        self.assertNotIn("f444444444444444", chats.read_queue())
+
 
 if __name__ == "__main__":
     unittest.main()

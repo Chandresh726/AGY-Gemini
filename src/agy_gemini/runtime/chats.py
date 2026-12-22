@@ -167,7 +167,12 @@ def enqueue_stale_sessions(
             skipped_active += 1
             continue
         try:
-            with config.file_lock(config.SESS_DIR / f"{sid}.lock", blocking=False):
+            with config.file_lock(config.SESS_DIR / f"{sid}.meta.lock", blocking=False):
+                if sid in config.active_session_ids():
+                    skipped_active += 1
+                    continue
+                with config.file_lock(config.SESS_DIR / f"{sid}.turn.lock", blocking=False):
+                    pass
                 st, data = fp.stat(), json.loads(fp.read_text(encoding="utf-8"))
                 if not isinstance(data, dict):
                     continue

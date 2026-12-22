@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import os
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -77,6 +76,13 @@ async def _handle_usage(session: Any, args: str) -> str:
 
 
 async def _handle_status(session: Any, _args: str) -> str:
+    from agy_gemini.runtime import runner
+
+    if session.id and runner.Session.exists(session.id):
+        fresh = runner.Session.load(session.id, session.cwd)
+        session.chat = fresh.chat
+        session.chat_turns = fresh.chat_turns
+        session.model = fresh.model
     max_turns = config.max_turns_per_chat()
     turns_str = f"{session.chat_turns} / {max_turns}" if max_turns > 0 else f"{session.chat_turns} (rollover disabled)"
     ttl = config.chat_ttl_hours()
@@ -84,10 +90,7 @@ async def _handle_status(session: Any, _args: str) -> str:
     pending = chats.pending_count()
     failed = chats.failed_count()
     settings = config.server_settings()
-    try:
-        port = int(str(os.environ.get("PORT") or settings["PORT"]).strip())
-    except ValueError:
-        port = settings["PORT"]
+    port = settings["PORT"]
     local_url = f"http://127.0.0.1:{port}/health"
     mcp_ok = await asyncio.to_thread(config.http_health_ok, local_url, 1.5, expect_app="agy-gemini")
     lines = [

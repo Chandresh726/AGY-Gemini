@@ -266,6 +266,27 @@ class TestACP(unittest.TestCase):
             asyncio.run(acp.handle({"id": 11, "method": "session/resume", "params": {"sessionId": "agyg-hist1", "cwd": str(self.ws)}}))
         self.assertNotIn("user_message_chunk", [m["params"]["update"].get("sessionUpdate") for m in sent_resume if m.get("method") == "session/update"])
 
+        # session/load with a different cwd still reads history from the saved workspace, not the new project.
+        other_ws = self.tmp / "other_project"
+        (other_ws / config.STATE_FOLDER / "questions").mkdir(parents=True, exist_ok=True)
+        (other_ws / config.STATE_FOLDER / "answers").mkdir(parents=True, exist_ok=True)
+        (other_ws / config.STATE_FOLDER / "questions" / "q1.md").write_text("OTHER PROJECT SECRET\n", encoding="utf-8")
+        (other_ws / config.STATE_FOLDER / "answers" / "q1.md").write_text("LEAKED\n", encoding="utf-8")
+        sent_other: list[dict] = []
+
+        async def cap_other(msg: dict) -> None:
+            sent_other.append(msg)
+
+        acp.sessions.pop("agyg-hist1", None)
+        with mock.patch.object(acp, "send", side_effect=cap_other), mock.patch.object(acp, "_sync_bridge"):
+            asyncio.run(acp.handle({"id": 13, "method": "session/load", "params": {"sessionId": "agyg-hist1", "cwd": str(other_ws)}}))
+        other_texts = [
+            (m["params"]["update"].get("content") or {}).get("text")
+            for m in sent_other
+            if m.get("method") == "session/update" and m["params"]["update"].get("sessionUpdate") in ("user_message_chunk", "agent_message_chunk")
+        ]
+        self.assertEqual(other_texts, ["What is 2+2?", "4"])
+
         # session/load skips replay when s.proc is active.
         acp.sessions["agyg-hist1"].proc = mock.Mock()
         sent_active: list[dict] = []
@@ -278,17 +299,20 @@ class TestACP(unittest.TestCase):
         self.assertNotIn("user_message_chunk", [m["params"]["update"].get("sessionUpdate") for m in sent_active if m.get("method") == "session/update"])
 
     def test_acp_session_cancel_aborts_pending_client_rpc(self) -> None:
+        from agy_gemini.mcp import client_proxy
+
         async def _run() -> None:
             with mock.patch.object(acp, "send", new=mock.AsyncMock()), \
                  mock.patch.object(config, "mark_session_cancelled"):
-                task = asyncio.create_task(
-                    acp.call_client("session/request_permission", {"sessionId": "agyg-canc1"}, timeout=30.0)
-                )
-                await asyncio.sleep(0.05)
-                await acp.handle({"method": "session/cancel", "params": {"sessionId": "agyg-canc1"}})
-                with self.assertRaises(RuntimeError) as ctx:
-                    await task
-                self.assertIn("cancelled", str(ctx.exception).lower())
+                for method in ("session/cancel", "session/close", "session/delete"):
+                    sid = f"agyg-canc-{method.split('/')[-1]}"
+                    task = asyncio.create_task(
+                        acp.call_client("terminal/wait_for_exit", {"sessionId": sid}, timeout=30.0)
+                    )
+                    await asyncio.sleep(0.05)
+                    await acp.handle({"id": 1, "method": method, "params": {"sessionId": sid}})
+                    with self.assertRaises(client_proxy.SessionCancelledError):
+                        await task
 
         asyncio.run(_run())
 
@@ -306,15 +330,24 @@ class TestACP(unittest.TestCase):
         assert m is not None
         self.assertEqual((m[0].name, m[1]), ("usage", "refresh"))
 
-        # /status returns session + health summary without calling Gemini.
+        # /status refreshes persisted session fields and uses managed server settings port (ignoring inherited PORT).
         st_cmd, st_args = commands.match_local_command("/status") or (None, "")
         assert st_cmd is not None and st_cmd.handler is not None
         s = runner.Session(id="agyg-stat1", cwd=str(self.ws), model="deep", chat="https://gemini.google.com/app/1111222233334444", chat_turns=4)
-        with mock.patch.object(config, "http_health_ok", return_value=True):
+        s.save()
+        # Simulate TTL cleanup clearing chat on disk while in-memory session still holds old values.
+        persisted = runner.Session.load("agyg-stat1", str(self.ws))
+        persisted.chat, persisted.chat_turns = None, 0
+        persisted.save()
+        with mock.patch.dict(os.environ, {"PORT": "3000"}), \
+             mock.patch.object(config, "server_settings", return_value={"PORT": 8791}), \
+             mock.patch.object(config, "http_health_ok", return_value=True) as health_mock:
             status_out = asyncio.run(st_cmd.handler(s, st_args))
         self.assertIn("agyg-stat1", status_out)
-        self.assertIn("4 / 30", status_out)
-        self.assertIn("healthy", status_out)
+        self.assertIn("0 / 30", status_out)
+        self.assertIn("(none", status_out)
+        self.assertIn("127.0.0.1:8791", status_out)
+        health_mock.assert_called_once_with("http://127.0.0.1:8791/health", 1.5, expect_app="agy-gemini")
 
         # /usage refresh is intercepted in session/prompt without starting an AI turn.
         sent: list[dict] = []
