@@ -890,6 +890,105 @@ class TestBridge(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(progress_lines, [])
 
+    def test_select_mode_update_cache_false_and_resume_skips_cache_write(self) -> None:
+        proj = Path(r"C:\ws\demo")
+        fake_br = mock.Mock(target_id="T1")
+        resume_url = "https://gemini.google.com/app/deadbeef12345678"
+        fake_br.run.return_value = resume_url
+        fake_br.eval.return_value = False
+        fake_br.ref.return_value = "@box"
+        fake_br.poll_state.return_value = {"url": resume_url}
+        with mock.patch.object(bridge, "_wait_for_gemini_editor"), \
+             mock.patch.object(bridge, "check_account", return_value="me@example.com"), \
+             mock.patch.object(bridge, "_dismiss_apps_promo", return_value=None), \
+             mock.patch.object(bridge, "_resolve_mode_target", return_value=("Auto", None)), \
+             mock.patch.object(bridge, "_select_mode", return_value=(True, "Auto", False)) as m_sel, \
+             mock.patch.object(bridge, "_type_connector", return_value=("@conn", [])), \
+             mock.patch.object(bridge, "_paste_prompt"), \
+             mock.patch.object(bridge, "_prepare_paste_text", return_value="hi"), \
+             mock.patch.object(bridge, "_extract_attached_images", return_value=[]), \
+             mock.patch.object(bridge, "_submit_prompt", return_value=resume_url):
+            bridge._start_chat_in_tab(
+                fake_br, proj, "q1", "hi", 0, "auto",
+                account="me@example.com", resume_chat=resume_url,
+            )
+            self.assertIs(m_sel.call_args.kwargs.get("update_cache"), False)
+            bridge._start_chat_in_tab(
+                fake_br, proj, "q2", "hi", 0, "auto",
+                account="me@example.com", resume_chat=None,
+            )
+            self.assertIs(m_sel.call_args.kwargs.get("update_cache"), True)
+
+        br_menu = mock.Mock()
+        snaps = iter([
+            'button "Open mode picker, currently Gemini Fast" [ref=e1]',
+            'menuitemradio "Everyday help Fast" [ref=e2]',
+        ])
+
+        def fake_run(cmd: str, *_args, **_kwargs) -> str:
+            if cmd == "snapshot":
+                return next(snaps)
+            if cmd == "find":
+                raise RuntimeError("not found")
+            return ""
+
+        br_menu.run.side_effect = fake_run
+        br_menu.eval.return_value = [{"label": "Everyday help", "sublabel": "Fast", "locked": False}]
+        with mock.patch.object(bridge, "_remember_picker_catalog") as m_rem:
+            ok, cur, upg = bridge._select_mode(
+                br_menu, "Auto", account="me@example.com", model_id="auto", update_cache=False,
+            )
+        self.assertFalse(ok)
+        self.assertFalse(upg)
+        self.assertEqual(cur, "Gemini Fast")
+        m_rem.assert_not_called()
+
+    def test_resume_submit_rejects_empty_composer_without_new_user_query(self) -> None:
+        self.assertIn("userQueryCount", bridge._SUBMIT_STATE_JS)
+        chat_url = "https://gemini.google.com/app/deadbeef12345678"
+        before = {"url": chat_url, "composer": "@connector [q2] hi",
+                  "generating": False, "canSend": True, "userQueryCount": 1, "dialog": None, "banners": []}
+        cleared_no_turn = {"url": chat_url, "composer": "",
+                           "generating": False, "canSend": False, "userQueryCount": 1, "dialog": None, "banners": []}
+        eval_failed = {"url": "", "composer": "", "generating": False, "canSend": False,
+                       "userQueryCount": None, "dialog": None, "banners": []}
+        added_turn = {"url": chat_url, "composer": "",
+                      "generating": False, "canSend": False, "userQueryCount": 2, "dialog": None, "banners": []}
+
+        self.assertFalse(bridge._accepted(cleared_no_turn, resume_chat=True,
+                                          before_composer=before["composer"], before_user_queries=1))
+        self.assertFalse(bridge._accepted(eval_failed, resume_chat=True,
+                                          before_composer=before["composer"], before_user_queries=1))
+        self.assertFalse(bridge._accepted(eval_failed, resume_chat=True,
+                                          before_composer=before["composer"], before_user_queries=None))
+        self.assertTrue(bridge._accepted(added_turn, resume_chat=True,
+                                         before_composer=before["composer"], before_user_queries=1))
+
+        legacy_cleared = {"url": chat_url, "composer": "",
+                          "generating": False, "canSend": False, "userQueryCount": None, "dialog": None, "banners": []}
+        self.assertTrue(bridge._accepted(legacy_cleared, resume_chat=True,
+                                         before_composer=before["composer"], before_user_queries=None))
+
+        br_drop = mock.Mock()
+        br_drop.eval.side_effect = [before, cleared_no_turn]
+        clock = {"t": 0.0}
+        def fake_mono() -> float:
+            clock["t"] += 20.0
+            return clock["t"]
+        with mock.patch.object(bridge.time, "sleep", return_value=None), \
+             mock.patch.object(bridge.time, "monotonic", side_effect=fake_mono):
+            with self.assertRaises(bridge.BridgeError) as ctx:
+                bridge._submit_prompt(br_drop, qid="q2", resume_chat=True, timeout_s=10)
+        self.assertIn("Prompt cleared from composer", str(ctx.exception))
+        self.assertIn("add a user turn", str(ctx.exception))
+        self.assertIn("user_queries=1->1", str(ctx.exception))
+
+        br_ok = mock.Mock()
+        br_ok.eval.side_effect = [before, cleared_no_turn, added_turn]
+        with mock.patch.object(bridge.time, "sleep", return_value=None):
+            url = bridge._submit_prompt(br_ok, qid="q2", resume_chat=True, timeout_s=10)
+        self.assertEqual(url, chat_url)
+
 
 if __name__ == "__main__":
     unittest.main()

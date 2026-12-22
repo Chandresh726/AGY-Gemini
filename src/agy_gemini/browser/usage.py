@@ -421,10 +421,11 @@ def fetch_usage(
                     )
 
             port = config.cdp_port()
+            usage_url = chrome.with_ui_lang(USAGE_URL)
             try:
-                tid, _ = cdp.create_tab(port, USAGE_URL, timeout=min(timeout, 20.0))
+                tid, _ = cdp.create_tab(port, usage_url, timeout=min(timeout, 20.0))
             except cdp.CDPError as exc:
-                raise UsageError(f"Could not open {USAGE_URL} in the bridge browser: {exc}") from exc
+                raise UsageError(f"Could not open {usage_url} in the bridge browser: {exc}") from exc
 
             br = chrome.Browser(session="agyg-usage")
             if not br.attach_target(tid):

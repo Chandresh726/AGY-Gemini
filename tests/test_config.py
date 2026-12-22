@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import threading
@@ -167,6 +168,52 @@ class TestConfigAndWinplat(unittest.TestCase):
         fake_pyw.unlink()
         with mock.patch.object(winplat, "IS_WINDOWS", True):
             self.assertEqual(winplat.pythonw_executable(str(fake_py)), str(fake_py))
+
+    def test_with_ui_lang_and_documented_key(self) -> None:
+        from agy_gemini.browser import chrome
+
+        keys = {k for k, _ in config.documented_keys()}
+        self.assertIn("AGY_GEMINI_UI_LANG", keys)
+        with mock.patch.dict(os.environ, {"AGY_GEMINI_UI_LANG": ""}, clear=False):
+            self.assertEqual(chrome.with_ui_lang("https://gemini.google.com/app"), "https://gemini.google.com/app")
+            self.assertEqual(chrome.gemini_chat_url("user@example.com"),
+                             "https://gemini.google.com/app?authuser=user%40example.com")
+        with mock.patch.dict(os.environ, {"AGY_GEMINI_UI_LANG": "en"}, clear=False):
+            self.assertEqual(chrome.with_ui_lang("https://gemini.google.com/app"),
+                             "https://gemini.google.com/app?hl=en")
+            self.assertEqual(chrome.with_ui_lang("https://gemini.google.com/app?authuser=u%40example.com"),
+                             "https://gemini.google.com/app?authuser=u%40example.com&hl=en")
+            self.assertEqual(chrome.with_ui_lang("https://gemini.google.com/app?hl=fr"),
+                             "https://gemini.google.com/app?hl=fr")
+
+    def test_pick_account_entry_skips_empty_default_catalog(self) -> None:
+        cache_file = self.tmp / "accounts.json"
+        real_catalog = [{"id": "auto", "label": "Auto", "display_name": "Auto", "locked": False}]
+        cache_file.write_text(json.dumps({
+            "default": {"task_mode": False},
+            "user@example.com": {"task_mode": True, "modes_catalog": real_catalog},
+        }), encoding="utf-8")
+        with mock.patch.object(config, "ACCOUNT_CACHE", cache_file), \
+             mock.patch.object(config, "effective_setting", return_value=("", "default")):
+            self.assertEqual(config.cached_modes_catalog(), real_catalog)
+
+        default_catalog = [{"id": "fast", "label": "Everyday help", "display_name": "Everyday help", "locked": False}]
+        cache_file.write_text(json.dumps({
+            "default": {"modes_catalog": default_catalog},
+            "user@example.com": {"modes_catalog": real_catalog},
+        }), encoding="utf-8")
+        with mock.patch.object(config, "ACCOUNT_CACHE", cache_file), \
+             mock.patch.object(config, "effective_setting", return_value=("", "default")):
+            self.assertEqual(config.cached_modes_catalog(), default_catalog)
+
+        cache_file.write_text(json.dumps({
+            "default": {"task_mode": True},
+            "a@example.com": {"modes_catalog": real_catalog},
+            "b@example.com": {"modes_catalog": default_catalog},
+        }), encoding="utf-8")
+        with mock.patch.object(config, "ACCOUNT_CACHE", cache_file), \
+             mock.patch.object(config, "effective_setting", return_value=("", "default")):
+            self.assertEqual(config.cached_modes_catalog(), [])
 
 
 if __name__ == "__main__":
