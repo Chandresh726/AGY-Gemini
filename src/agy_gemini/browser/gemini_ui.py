@@ -218,7 +218,10 @@ _SUBMIT_STATE_JS_HEAD = (
     'const sendBtn=document.querySelector(\'button[aria-label*="Send message"],button[aria-label="Send"]\');'
     'const canSend=!!(sendBtn&&!sendBtn.disabled&&sendBtn.getAttribute("aria-disabled")!=="true");'
 )
-_SUBMIT_STATE_JS_TAIL = 'return {url:location.href,composer,generating,canSend,dialog,banners};})()'
+_SUBMIT_STATE_JS_TAIL = (
+    'const userQueryCount=document.querySelectorAll("user-query").length;'
+    'return {url:location.href,composer,generating,canSend,userQueryCount,dialog,banners};})()'
+)
 
 
 def _submit_state_js() -> str:
@@ -276,18 +279,34 @@ def _type_connector(br, box: str, connector: str, *, tries: int = 12, delay: flo
 def _submit_state(br) -> dict:
     res = br.eval(_submit_state_js())
     if not isinstance(res, dict):
-        return {"url": "", "composer": "", "generating": False, "canSend": False, "dialog": None, "banners": []}
+        return {"url": "", "composer": "", "generating": False, "canSend": False,
+                "userQueryCount": None, "dialog": None, "banners": []}
+    raw_uq = res.get("userQueryCount")
+    uq_count = raw_uq if isinstance(raw_uq, int) and not isinstance(raw_uq, bool) else None
     return {
         "url": str(res.get("url") or ""), "composer": str(res.get("composer") or ""),
         "generating": bool(res.get("generating")), "canSend": bool(res.get("canSend")),
+        "userQueryCount": uq_count,
         "dialog": res.get("dialog") if isinstance(res.get("dialog"), dict) else None,
         "banners": [str(x) for x in res["banners"]] if isinstance(res.get("banners"), list) else [],
     }
 
 
-def _accepted(state: dict, *, resume_chat: bool, before_composer: str) -> bool:
-    return bool(state.get("generating") or (not resume_chat and re.search(r"/app/[0-9a-f]+", state.get("url") or ""))
-                or (resume_chat and before_composer and not state.get("composer")))
+def _accepted(
+    state: dict,
+    *,
+    resume_chat: bool,
+    before_composer: str,
+    before_user_queries: int | None = None,
+) -> bool:
+    if state.get("generating") or (not resume_chat and re.search(r"/app/[0-9a-f]+", state.get("url") or "")):
+        return True
+    if not resume_chat:
+        return False
+    cur_uq = state.get("userQueryCount")
+    if before_user_queries is not None:
+        return isinstance(cur_uq, int) and not isinstance(cur_uq, bool) and cur_uq > before_user_queries
+    return bool(before_composer and state.get("url") and not state.get("composer"))
 
 
 def _prompt_still_in_composer(state: dict, marker: str) -> bool:

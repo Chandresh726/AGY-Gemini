@@ -248,7 +248,8 @@ def _dismiss_apps_promo(br: Browser) -> dict | None:
     return None
 
 
-def _select_mode(br: Browser, want: str, alias: str | None = None, account: str = "", model_id: str = "") -> tuple[bool, str, bool]:
+def _select_mode(br: Browser, want: str, alias: str | None = None, account: str = "", model_id: str = "",
+                 *, update_cache: bool = True) -> tuple[bool, str, bool]:
     picker_ref, snap = None, ""
     for attempt in range(10):
         snap = br.run("snapshot", "-i")
@@ -274,7 +275,7 @@ def _select_mode(br: Browser, want: str, alias: str | None = None, account: str 
     parsed_modes = []
     try:
         raw_modes = br.eval(_READ_PICKER_MODES_JS)
-        if (parsed_modes := parse_picker_modes(raw_modes if isinstance(raw_modes, list) else [])):
+        if (parsed_modes := parse_picker_modes(raw_modes if isinstance(raw_modes, list) else [])) and update_cache:
             _remember_picker_catalog(account, parsed_modes)
     except Exception:
         pass
@@ -562,6 +563,7 @@ def _resolve_mode_target(model: str, account: str) -> tuple[str, str | None]:
 def _submit_prompt(br: Browser, *, qid: str, resume_chat: bool, timeout_s: float = 60.0) -> str:
     before = _submit_state(br)
     before_composer = before["composer"]
+    before_uq = before.get("userQueryCount")
     marker = f"Question {qid}" if f"Question {qid}" in before_composer else before_composer[:40]
     br.activate_composer()
     br.run("press", "Enter")
@@ -575,7 +577,7 @@ def _submit_prompt(br: Browser, *, qid: str, resume_chat: bool, timeout_s: float
         st = _submit_state(br)
         _check_google_verification(st["url"])
         last_state = st
-        if _accepted(st, resume_chat=resume_chat, before_composer=before_composer):
+        if _accepted(st, resume_chat=resume_chat, before_composer=before_composer, before_user_queries=before_uq):
             return st["url"] or br.run("get", "url")
         if (limit_msg := extract_limit_message(*st["banners"])):
             raise UsageLimitError(f'Gemini usage limit reached: "{limit_msg}"')
@@ -609,7 +611,11 @@ def _submit_prompt(br: Browser, *, qid: str, resume_chat: bool, timeout_s: float
     if _prompt_still_in_composer(last_state, marker):
         status = f"Prompt stayed in composer (not submitted; Enter{' + Send button' if retried_send else ''} did not clear it)."
     elif not last_state["composer"]:
-        status = f"Prompt cleared from composer, but Gemini did not start responding or assign a chat URL within {timeout_s:.0f}s (url={url or 'unknown'})."
+        uq_note = (f", user_queries={before_uq}->{last_state.get('userQueryCount')}"
+                   if before_uq is not None or last_state.get("userQueryCount") is not None else "")
+        reason = "add a user turn" if resume_chat else "assign a chat URL"
+        status = (f"Prompt cleared from composer, but Gemini did not start responding or {reason} "
+                  f"within {timeout_s:.0f}s (url={url or 'unknown'}{uq_note}).")
     else:
         status = f"Submission state unclear after {timeout_s:.0f}s (url={url or 'unknown'})."
     raise BridgeError(f"{status}{dlg_desc}{f' Banner: {banners}.' if banners else ''}")
@@ -668,7 +674,7 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: floa
                persistent_chat: bool = False, session_id: str = "") -> tuple[str, dict]:
     account = account_default() if account is None else account
     connector = connector or connector_name()
-    target_url = resume_chat or gemini_chat_url(account)
+    target_url = chrome.with_ui_lang(resume_chat) if resume_chat else gemini_chat_url(account)
     run_owner = os.environ.get("AGY_GEMINI_RUN_KEY") or f"pid-{os.getpid()}"
     with config.file_lock(config.CACHE_DIR / "browser-probe.lock", timeout=120):
         ensure_browser()
@@ -733,7 +739,10 @@ def _start_chat_in_tab(br: Browser, project: Path, qid: str, question: str, wind
 
     if model:
         want, alias = _resolve_mode_target(model, shown_email or account)
-        ok, current, asked_upgrade = _select_mode(br, want, alias=alias, account=shown_email or account, model_id=model)
+        ok, current, asked_upgrade = _select_mode(
+            br, want, alias=alias, account=shown_email or account, model_id=model,
+            update_cache=(not resume_chat),
+        )
         if asked_upgrade:
             raise PlanError(f'This Google account can\'t use "{want}": Gemini asks to upgrade. Run `agy-gemini model refresh` to see available models.')
         if not ok:

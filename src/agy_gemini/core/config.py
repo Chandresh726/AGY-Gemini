@@ -157,10 +157,16 @@ def _pick_account_entry(account: str | None = None) -> dict:
     acct = (account if account is not None else (effective_setting("AGY_GEMINI_ACCOUNT", "")[0] or "")).strip().lower()
     if acct and isinstance(data.get(acct), dict):
         return data[acct]
-    if isinstance(data.get("default"), dict):
-        return data["default"]
-    entries = [v for v in data.values() if isinstance(v, dict) and isinstance(v.get("modes_catalog"), list)]
-    return entries[0] if len(entries) == 1 else {}
+    default_entry = data.get("default")
+    if isinstance(default_entry, dict) and isinstance(default_entry.get("modes_catalog"), list) and default_entry["modes_catalog"]:
+        return default_entry
+    entries = [
+        v for v in data.values()
+        if isinstance(v, dict) and isinstance(v.get("modes_catalog"), list) and v["modes_catalog"]
+    ]
+    if len(entries) == 1:
+        return entries[0]
+    return default_entry if isinstance(default_entry, dict) else {}
 
 
 def cached_modes_catalog(account: str | None = None) -> list[dict]:
@@ -590,6 +596,7 @@ def documented_keys() -> tuple[tuple[str, str], ...]:
         ("AGY_GEMINI_BROWSER", "(auto-detect Chrome/Edge/Brave/Vivaldi)"),
         ("AGY_GEMINI_BROWSER_PROFILE", str(BROWSER_PROFILE)),
         ("AGY_GEMINI_BROWSER_PROFILE_DIR", "Default"),
+        ("AGY_GEMINI_UI_LANG", ""),
         ("AGY_GEMINI_CDP_PORT", str(DEFAULT_CDP_PORT)),
         ("AGY_GEMINI_BROWSER_ARGS", ""),
         ("AGY_GEMINI_HEADLESS", "1"),

@@ -431,8 +431,21 @@ def _is_blank_gemini_url(url: str) -> bool:
     return p.netloc.lower() == "gemini.google.com" and bool(re.fullmatch(r"(?:/u/\d+)?/app/?", p.path or ""))
 
 
+def with_ui_lang(url: str) -> str:
+    lang = (os.environ.get("AGY_GEMINI_UI_LANG") or "").strip()
+    if not lang or not url:
+        return url
+    p = urllib.parse.urlsplit(url)
+    q = urllib.parse.parse_qsl(p.query, keep_blank_values=True)
+    if any(k == "hl" for k, _ in q):
+        return url
+    q.append(("hl", lang))
+    return urllib.parse.urlunsplit((p.scheme, p.netloc, p.path, urllib.parse.urlencode(q), p.fragment))
+
+
 def gemini_chat_url(account: str) -> str:
-    return f"https://gemini.google.com/app?authuser={urllib.parse.quote(account)}" if account else "https://gemini.google.com/app"
+    base = f"https://gemini.google.com/app?authuser={urllib.parse.quote(account)}" if account else "https://gemini.google.com/app"
+    return with_ui_lang(base)
 
 
 def conversation_id(url: str) -> str | None:
