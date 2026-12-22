@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import threading
@@ -167,6 +168,77 @@ class TestConfigAndWinplat(unittest.TestCase):
         fake_pyw.unlink()
         with mock.patch.object(winplat, "IS_WINDOWS", True):
             self.assertEqual(winplat.pythonw_executable(str(fake_py)), str(fake_py))
+
+    def test_thought_level_validation_and_env_default(self) -> None:
+        self.assertEqual(config.VALID_THOUGHT_LEVELS, ("low", "medium", "high"))
+        self.assertEqual(config.valid_thought_level("MEDIUM"), "medium")
+        self.assertEqual(config.valid_thought_level(" high "), "high")
+        self.assertEqual(config.valid_thought_level("invalid"), "low")
+        self.assertEqual(config.valid_thought_level(None), "low")
+        with mock.patch.object(config, "child_env", return_value={"AGY_GEMINI_THOUGHT_LEVEL": "high"}):
+            self.assertEqual(config.current_default_thought_level(), "high")
+        with mock.patch.object(config, "child_env", return_value={"AGY_GEMINI_THOUGHT_LEVEL": "bogus"}):
+            self.assertEqual(config.current_default_thought_level(), "low")
+
+    def test_dynamic_acp_models_task_chat_split_and_future_models(self) -> None:
+        cache_file = self.tmp / "accounts.json"
+        data = {
+            "user@example.com": {
+                "task_mode": True,
+                "task_mode_ids": ["fast", "deep"],
+                "thinking_levels": [
+                    {"value": "low", "name": "Low", "description": "Fast"},
+                    {"value": "medium", "name": "Medium", "description": "Balanced"},
+                    {"value": "high", "name": "High", "description": "Deep"},
+                    {"value": "extra_high", "name": "Extra High", "description": "Max"},
+                ],
+                "modes_catalog": [
+                    {"id": "auto", "label": "Auto", "model_name": "", "display_name": "Auto", "locked": False},
+                    {"id": "fast", "label": "Everyday help", "model_name": "Helium", "display_name": "Helium (Everyday help)", "locked": False},
+                    {"id": "deep", "label": "Deeper analysis", "model_name": "Neon", "display_name": "Neon (Deeper analysis)", "locked": False},
+                    {"id": "code", "label": "Code & complex work", "model_name": "Carbon", "display_name": "Carbon (Code & complex work)", "locked": True, "has_lock": True},
+                ],
+            }
+        }
+        cache_file.write_text(json.dumps(data), encoding="utf-8")
+        with mock.patch.object(config, "ACCOUNT_CACHE", cache_file), \
+             mock.patch.object(config, "effective_setting", return_value=("", "default")), \
+             mock.patch.object(config, "child_env", return_value={}):
+            models = config.acp_models_for_account()
+            self.assertEqual(models, [
+                {"modelId": "chat:auto", "name": "Auto (Chat)"},
+                {"modelId": "chat:fast", "name": "Helium (Chat)"},
+                {"modelId": "chat:deep", "name": "Neon (Chat)"},
+                {"modelId": "task:fast", "name": "Helium (Task)"},
+                {"modelId": "task:deep", "name": "Neon (Task)"},
+            ])
+            self.assertEqual(config.current_default_acp_model(), "chat:auto")
+            with mock.patch.object(config, "child_env", return_value={"AGY_GEMINI_MODEL": "task:fast"}):
+                self.assertEqual(config.current_default_acp_model(), "task:fast")
+            with mock.patch.object(config, "child_env", return_value={"AGY_GEMINI_MODEL": "deep"}):
+                self.assertEqual(config.current_default_acp_model(), "deep")
+            self.assertEqual(config.valid_thought_level("extra_high"), "extra_high")
+            self.assertFalse(config.model_supports_thought_level("task:deep"))
+            self.assertTrue(config.model_supports_thought_level("chat:deep"))
+            self.assertFalse(config.model_supports_thought_level("chat:auto"))
+
+            data["user@example.com"]["modes_catalog"][3]["locked"] = False
+            data["user@example.com"]["task_mode_ids"] = ["code", "fast", "deep"]
+            cache_file.write_text(json.dumps(data), encoding="utf-8")
+            ids_unlocked = [m["modelId"] for m in config.acp_models_for_account()]
+            self.assertEqual(
+                ids_unlocked,
+                ["chat:auto", "chat:fast", "chat:deep", "chat:code", "task:code", "task:fast", "task:deep"],
+            )
+
+            data["user@example.com"]["task_mode"] = False
+            data["user@example.com"].pop("thinking_levels")
+            cache_file.write_text(json.dumps(data), encoding="utf-8")
+            models_no_task = config.acp_models_for_account()
+            self.assertTrue(all(m["modelId"].startswith("chat:") for m in models_no_task))
+            self.assertEqual(models_no_task[0]["modelId"], "chat:auto")
+            self.assertEqual(config.current_default_acp_model(), "chat:auto")
+            self.assertEqual([x["value"] for x in config.cached_thinking_levels()], ["low", "medium", "high"])
 
 
 if __name__ == "__main__":

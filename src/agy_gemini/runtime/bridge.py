@@ -35,6 +35,7 @@ from agy_gemini.browser.gemini_ui import (
     _paste_prompt,
     _prompt_still_in_composer,
     _read_picker_mode,
+    _read_picker_thought_level,
     _submit_state,
     _submit_state_js,
     _type_connector,
@@ -42,7 +43,9 @@ from agy_gemini.browser.gemini_ui import (
     _wait_for_upload_ready,
     extract_limit_message,
     parse_picker_modes,
+    parse_thinking_levels,  # noqa: F401
     read_picker_modes,
+    read_picker_thinking_levels,
 )
 from agy_gemini.core import config
 from agy_gemini.core.winplat import utf8_stdio
@@ -248,7 +251,8 @@ def _dismiss_apps_promo(br: Browser) -> dict | None:
     return None
 
 
-def _select_mode(br: Browser, want: str, alias: str | None = None, account: str = "", model_id: str = "") -> tuple[bool, str, bool]:
+def _select_mode(br: Browser, want: str, alias: str | None = None, account: str = "", model_id: str = "",
+                 *, update_cache: bool = True) -> tuple[bool, str, bool]:
     picker_ref, snap = None, ""
     for attempt in range(10):
         snap = br.run("snapshot", "-i")
@@ -274,7 +278,7 @@ def _select_mode(br: Browser, want: str, alias: str | None = None, account: str 
     parsed_modes = []
     try:
         raw_modes = br.eval(_READ_PICKER_MODES_JS)
-        if (parsed_modes := parse_picker_modes(raw_modes if isinstance(raw_modes, list) else [])):
+        if (parsed_modes := parse_picker_modes(raw_modes if isinstance(raw_modes, list) else [])) and update_cache:
             _remember_picker_catalog(account, parsed_modes)
     except Exception:
         pass
@@ -319,6 +323,108 @@ def _select_mode(br: Browser, want: str, alias: str | None = None, account: str 
             time.sleep(0.25)
     picked = _read_picker_mode(snap)
     return _mode_matches(picked, want, alias), picked or current, False
+
+
+def _select_thought_level(br: Browser, want_level: str, *, model_id: str = "", current_mode: str = "",
+                          account: str = "") -> tuple[bool, str]:
+    target = config.valid_thought_level(want_level, account or None)
+    _, base_id = config.split_model_id(model_id)
+    if base_id == "auto" or _norm_label(current_mode) in ("auto", "gemini auto"):
+        return True, current_mode
+
+    level_vals = tuple(lv["value"] for lv in config.cached_thinking_levels(account or None)) or ("low", "medium", "high")
+    mode_label = current_mode
+    if not mode_label:
+        mode_label = _read_picker_mode(br.run("snapshot", "-i", check=False))
+    if _read_picker_thought_level(mode_label, level_vals) == target:
+        return True, mode_label
+
+    picker_ref, snap = None, ""
+    for attempt in range(5):
+        snap = br.run("snapshot", "-i")
+        if (m_btn := re.search(_PICKER_BTN_RE + r'[^\n]*?\bref=(e\d+)', snap)):
+            picker_ref = "@" + m_btn.group(1)
+            break
+        if attempt < 4:
+            time.sleep(0.5)
+    if not picker_ref:
+        log(f"thinking level: mode picker unavailable; keeping current setting ({target} applies to new chats)")
+        return False, mode_label
+
+    mode_label = _read_picker_mode(snap) or mode_label
+    if _read_picker_thought_level(mode_label, level_vals) == target:
+        return True, mode_label
+
+    br.run("click", picker_ref)
+    try:
+        br.wait_fn("!!document.querySelector('[role=\"menuitemradio\"][data-mode-id]')", 2500)
+    except Exception:
+        time.sleep(0.25)
+
+    trig_status = br.eval(
+        """(() => {
+            const menu = [...document.querySelectorAll('gem-menu, [role="menu"]')].find(el => el.getBoundingClientRect().width > 0);
+            if (!menu) return 'no-menu';
+            const trig = [...menu.querySelectorAll('gem-menu-item[role="menuitem"], [role="menuitem"]')].find(el =>
+                !el.getAttribute('data-mode-id') && el.getBoundingClientRect().width > 0 && /^\\s*thinking level\\b/i.test(el.innerText || '')
+            );
+            if (!trig) return 'missing';
+            if (trig.disabled || trig.hasAttribute('disabled') || trig.getAttribute('aria-disabled') === 'true') return 'disabled';
+            if (trig.getAttribute('aria-expanded') !== 'true') trig.click();
+            return 'ready';
+        })()"""
+    )
+    if trig_status != "ready":
+        br.run("press", "Escape", check=False)
+        log(f"thinking level: unavailable ({trig_status}) in this chat; continuing with current setting ({target} applies to new chats)")
+        return False, mode_label
+
+    try:
+        br.wait_fn(
+            "!![...document.querySelectorAll('[role=\"menuitemradio\"]')].find("
+            "el => !el.getAttribute('data-mode-id') && el.getBoundingClientRect().width > 0)",
+            2000,
+        )
+    except Exception:
+        time.sleep(0.25)
+
+    click_res = br.eval(
+        f"""(() => {{
+            const want = {json.dumps(target)};
+            const opt = [...document.querySelectorAll('[role="menuitemradio"]')].find(el =>
+                !el.getAttribute('data-mode-id') && el.getBoundingClientRect().width > 0 &&
+                new RegExp('^' + want + '\\\\b', 'i').test((el.innerText || '').trim())
+            );
+            if (!opt) return 'missing';
+            if (opt.disabled || opt.hasAttribute('disabled') || opt.getAttribute('aria-disabled') === 'true') return 'disabled';
+            if (opt.getAttribute('aria-checked') === 'true') return 'already';
+            opt.click();
+            return 'clicked';
+        }})()"""
+    )
+    if click_res == "already":
+        br.run("press", "Escape", check=False)
+        return True, mode_label
+    if click_res != "clicked":
+        br.run("press", "Escape", check=False)
+        log(f"thinking level: option {target!r} unavailable ({click_res}); continuing with current setting")
+        return False, mode_label
+
+    try:
+        br.wait_fn("![...document.querySelectorAll('[role=\"menuitemradio\"]')].some(el => el.getBoundingClientRect().width > 0)", 2500)
+    except Exception:
+        time.sleep(0.2)
+
+    picked = mode_label
+    for i in range(8):
+        snap = br.run("snapshot", "-i")
+        picked = _read_picker_mode(snap) or picked
+        if not re.search(r"\bmenuitemradio\b", snap) and _read_picker_thought_level(picked, level_vals) == target:
+            return True, picked
+        if i < 7:
+            time.sleep(0.25)
+    log(f"thinking level: requested {target!r} but picker shows {picked!r}; continuing")
+    return False, picked
 
 
 def check_account(br: Browser, account: str) -> str:
@@ -551,11 +657,11 @@ def _enter_task_mode(br: Browser, task_btn: str) -> None:
 
 
 def _resolve_mode_target(model: str, account: str) -> tuple[str, str | None]:
-    key = (model or "").strip().lower()
-    if (cached := config.cached_mode_entry(key, account)):
+    _, base_key = config.split_model_id(model)
+    if (cached := config.cached_mode_entry(base_key, account)):
         return str(cached["label"]), (str(cached.get("model_name") or "") or None)
-    if key in MODELS:
-        return MODELS[key], None
+    if base_key in MODELS:
+        return MODELS[base_key], None
     raise PlanError(f'Unknown Gemini model "{model}". Run `agy-gemini model refresh` to see available models.')
 
 
@@ -665,7 +771,7 @@ def _pace_new_tab() -> None:
 def start_chat(br: Browser, project: Path, qid: str, question: str, window: float, model: str | None,
                task: bool = False, account: str | None = None, connector: str | None = None,
                *, reuse_tab: bool = False, resume_chat: str | None = None,
-               persistent_chat: bool = False, session_id: str = "") -> tuple[str, dict]:
+               persistent_chat: bool = False, session_id: str = "", thought_level: str | None = None) -> tuple[str, dict]:
     account = account_default() if account is None else account
     connector = connector or connector_name()
     target_url = resume_chat or gemini_chat_url(account)
@@ -680,13 +786,14 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: floa
     return _start_chat_in_tab(br, project, qid, question, window, model, task=task, account=account,
                               connector=connector, target_url=target_url, reuse_tab=reuse_tab,
                               resume_chat=resume_chat, persistent_chat=persistent_chat,
-                              session_id=session_id, run_owner=run_owner)
+                              session_id=session_id, run_owner=run_owner, thought_level=thought_level)
 
 
 def _start_chat_in_tab(br: Browser, project: Path, qid: str, question: str, window: float, model: str | None,
                        task: bool = False, account: str = "", connector: str = "", target_url: str = "",
                        *, reuse_tab: bool = False, resume_chat: str | None = None,
-                       persistent_chat: bool = False, session_id: str = "", run_owner: str = "") -> tuple[str, dict]:
+                       persistent_chat: bool = False, session_id: str = "", run_owner: str = "",
+                       thought_level: str | None = None) -> tuple[str, dict]:
     if not reuse_tab:
         try:
             _wait_for_gemini_editor(br, target_url=target_url, allow_recovery=True)
@@ -731,22 +838,41 @@ def _start_chat_in_tab(br: Browser, project: Path, qid: str, question: str, wind
     elif persistent_chat:
         raise BridgeError("Could not verify the Google account for this conversation. Check the dedicated Gemini browser profile.")
 
+    mode_kind, base_model_id = config.split_model_id(model)
+    effective_task = (mode_kind == "task") if mode_kind else bool(task)
     if model:
         want, alias = _resolve_mode_target(model, shown_email or account)
-        ok, current, asked_upgrade = _select_mode(br, want, alias=alias, account=shown_email or account, model_id=model)
+        ok, current, asked_upgrade = _select_mode(
+            br, want, alias=alias, account=shown_email or account, model_id=base_model_id,
+            update_cache=(not resume_chat),
+        )
         if asked_upgrade:
             raise PlanError(f'This Google account can\'t use "{want}": Gemini asks to upgrade. Run `agy-gemini model refresh` to see available models.')
         if not ok:
-            raise PlanError(f'This Google account can\'t use "{want}": mode stayed on "{current or "unknown"}". Run `agy-gemini model refresh` to see available models.')
+            if resume_chat and base_model_id == "auto":
+                log(f'existing Task conversation does not offer "Auto"; continuing with {current or "current mode"}')
+            else:
+                raise PlanError(f'This Google account can\'t use "{want}": mode stayed on "{current or "unknown"}". Run `agy-gemini model refresh` to see available models.')
         log(f"model: {current}")
-    if task and not resume_chat:
-        if (task_btn := find_task_toggle(br, shown_email or account)):
-            _enter_task_mode(br, task_btn)
-            log("mode: Task")
-        elif _task_mode_known(shown_email or account):
-            log(f"the Task switch didn't load within {TASK_TOGGLE_WAIT}s (slow connection?); using Chat for this chat")
-        else:
-            log("this account has no Task mode; using Chat")
+        if not effective_task and base_model_id != "auto":
+            eff_level = config.valid_thought_level(thought_level, shown_email or account) if thought_level else config.current_default_thought_level()
+            tl_ok, tl_label = _select_thought_level(br, eff_level, model_id=base_model_id, current_mode=current,
+                                                    account=shown_email or account)
+            if tl_ok:
+                log(f"thinking level: {eff_level} ({tl_label or current})")
+    if not resume_chat:
+        entered_task = False
+        if effective_task:
+            if (task_btn := find_task_toggle(br, shown_email or account)):
+                _enter_task_mode(br, task_btn)
+                entered_task = True
+                log("mode: Task")
+            elif _task_mode_known(shown_email or account):
+                log(f"the Task switch didn't load within {TASK_TOGGLE_WAIT}s (slow connection?); using Chat for this chat")
+            else:
+                log("this account has no Task mode; using Chat")
+        if not entered_task:
+            log("mode: Chat")
 
     if (dlg := _dismiss_apps_promo(br)):
         h, b = dlg.get("heading") or "", " ".join((dlg.get("text") or "").split())[:300]
@@ -802,8 +928,42 @@ def _probe_account(account: str | None, connector: str | None) -> dict:
         acct_key = shown_account or account
         if catalog:
             _remember_picker_catalog(acct_key, catalog)
+        thinking_levels = read_picker_thinking_levels(br)
+        if not thinking_levels:
+            probe_mode = next(
+                (m for m in catalog if m.get("id") != "auto" and (not m.get("locked") or config.mode_quota_message(m))),
+                None,
+            )
+            if probe_mode:
+                try:
+                    ok_m, _, _ = _select_mode(
+                        br, str(probe_mode["label"]),
+                        alias=(str(probe_mode.get("model_name") or "") or None),
+                        account=acct_key, model_id=str(probe_mode["id"]),
+                    )
+                    if ok_m:
+                        thinking_levels = read_picker_thinking_levels(br)
+                except Exception:
+                    pass
+        if thinking_levels:
+            _update_account_info(acct_key, thinking_levels=thinking_levels)
         modes = {e["id"]: not e["locked"] or bool(config.mode_quota_message(e)) for e in catalog} or {"auto": True}
-        task_mode = bool(find_task_toggle(br, acct_key, wait_s=TASK_TOGGLE_WAIT))
+        task_btn = find_task_toggle(br, acct_key, wait_s=TASK_TOGGLE_WAIT)
+        task_mode = bool(task_btn)
+        task_mode_ids: list[str] | None = None
+        if task_btn:
+            try:
+                _enter_task_mode(br, task_btn)
+                task_catalog = read_picker_modes(br)
+                if task_catalog:
+                    task_mode_ids = [
+                        str(m["id"]).strip().lower()
+                        for m in task_catalog
+                        if m.get("id") and (not m.get("locked") or config.mode_quota_message(m))
+                    ]
+                    _update_account_info(acct_key, task_mode_ids=task_mode_ids)
+            except Exception:
+                pass
         has_connector = False
         if (box := br.try_ref(_PROMPT_BOX_RE, tries=3, delay=0.5)):
             conn_ref, _ = _type_connector(br, box, connector, tries=8, delay=0.5)
@@ -814,7 +974,9 @@ def _probe_account(account: str | None, connector: str | None) -> dict:
             "account": shown_account, "modes": modes,
             "models": [m for m in catalog if modes[m["id"]]],
             "locked_models": [m for m in catalog if not modes[m["id"]]],
-            "task_mode": task_mode, "connector": has_connector,
+            "task_mode": task_mode, "task_mode_ids": task_mode_ids,
+            "thinking_levels": thinking_levels,
+            "connector": has_connector,
             "url_prefix": m_prefix.group(1) if m_prefix else "https://gemini.google.com",
         }
     finally:
@@ -879,10 +1041,11 @@ def _open_or_reuse_chat(project: Path, qid: str, question: str, a: argparse.Name
     if not a.resume_chat:
         log(f"{qid}: opening a new chat for {project}")
     sid = getattr(a, "session_id", "") or ""
+    tl = getattr(a, "thought_level", None)
     try:
         url, prev = start_chat(br, project, qid, question, a.window, a.model, a.task, a.account,
                                reuse_tab=(used_warm or reused_open), resume_chat=a.resume_chat,
-                               persistent_chat=a.persistent_chat, session_id=sid)
+                               persistent_chat=a.persistent_chat, session_id=sid, thought_level=tl)
     except GoogleVerificationError:
         br.close(close_target=False)
         if used_warm:
@@ -898,14 +1061,15 @@ def _open_or_reuse_chat(project: Path, qid: str, question: str, a: argparse.Name
             br.close(close_target=False)
             br = Browser(project, run_key=sess_key)
             url, prev = start_chat(br, project, qid, question, a.window, a.model, a.task, a.account,
-                                   resume_chat=a.resume_chat, persistent_chat=a.persistent_chat, session_id=sid)
+                                   resume_chat=a.resume_chat, persistent_chat=a.persistent_chat, session_id=sid,
+                                   thought_level=tl)
         elif not used_warm:
             raise
         else:
             release_warm_tab(owner=run_owner, discard=True)
             used_warm, br = False, Browser(project, run_key=sess_key)
             url, prev = start_chat(br, project, qid, question, a.window, a.model, a.task, a.account,
-                                   persistent_chat=a.persistent_chat, session_id=sid)
+                                   persistent_chat=a.persistent_chat, session_id=sid, thought_level=tl)
     _record_chat_url(project, qid, url, a.window)
     if a.persistent_chat and config.keep_session_tab_enabled() and br.target_id and chrome.conversation_id(url):
         chrome.record_session_tab(url, br.target_id)
@@ -1083,7 +1247,8 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                         used_warm, br = False, Browser(project, run_key=sess_key)
                     else:
                         br.run("tab", "close", check=False)
-                    url, _ = start_chat(br, project, qid, question, a.window, a.model, a.task, a.account, session_id=turn_sid)
+                    url, _ = start_chat(br, project, qid, question, a.window, a.model, a.task, a.account,
+                                        session_id=turn_sid, thought_level=getattr(a, "thought_level", None))
                     _record_chat_url(project, qid, url, a.window)
                     log(f"chat: {url}")
                     idle_checks = off_chat_checks = 0
@@ -1102,6 +1267,8 @@ def _main(argv: list[str] | None = None) -> int:
     ap.add_argument("question", nargs="*")
     ap.add_argument("-C", "--project", default=".")
     ap.add_argument("--model", metavar="MODEL", help="model for a new chat (deep, fast, code, auto, or any discovered id/name)")
+    ap.add_argument("--thought-level", default=config.current_default_thought_level(),
+                    help="thinking level for Helium/Neon (low, medium, high)")
     ap.add_argument("--new", action="store_true")
     ap.add_argument("--resume-chat")
     ap.add_argument("--persistent-chat", action="store_true", help=argparse.SUPPRESS)
@@ -1117,6 +1284,7 @@ def _main(argv: list[str] | None = None) -> int:
     ap.add_argument("--drain-delete-queue", action="store_true")
     ap.add_argument("--max-items", type=int, default=50)
     a = ap.parse_args(argv)
+    a.thought_level = config.valid_thought_level(a.thought_level)
     if a.resume_chat:
         if not chrome.conversation_id(a.resume_chat) or not a.account or a.window != 0 or a.queue_only:
             ap.error("--resume-chat requires a Gemini conversation URL, --account, and --window 0")

@@ -301,6 +301,117 @@ class TestRunner(unittest.TestCase):
         # TerminalSink must handle phase="progress" records from tail_activity without raising.
         asyncio.run(TerminalSink().tool_progress({"id": "t1", "tool": "run_command", "preview": "working..."}))
 
+    def test_thought_level_and_chat_mode_persistence_and_cross_mode_notice(self) -> None:
+        legacy_path = config.SESS_DIR / "legacy-no-tl.json"
+        legacy_path.parent.mkdir(parents=True, exist_ok=True)
+        legacy_path.write_text(json.dumps({"cwd": str(self.ws), "model": "fast", "started": True}), encoding="utf-8")
+        with mock.patch.object(config, "current_default_thought_level", return_value="low"):
+            legacy = runner.Session.load("legacy-no-tl")
+        self.assertEqual(legacy.thought_level, "low")
+        argv = runner._build_bridge_argv(legacy, "0", "300", persistent_chat=True, resume=None)
+        self.assertEqual(argv[argv.index("--thought-level") + 1], "low")
+        self.assertIn("--task", argv)
+        chat_sess = runner.Session(id="chat-argv-1", cwd=str(self.ws), model="chat:fast", thought_level="high")
+        self.assertFalse(chat_sess.task)
+        chat_argv = runner._build_bridge_argv(chat_sess, "0", "300", persistent_chat=True, resume=None)
+        self.assertNotIn("--task", chat_argv)
+        self.assertEqual(chat_argv[chat_argv.index("--model") + 1], "chat:fast")
+
+        chat_url = "https://gemini.google.com/app/abcdef0123456789"
+        (config.SESS_DIR / "cm-legacy-task.json").write_text(
+            json.dumps({"cwd": str(self.ws), "model": "fast", "started": True, "chat": chat_url}), encoding="utf-8",
+        )
+        self.assertEqual(runner.Session.load("cm-legacy-task").chat_mode, "task")
+        (config.SESS_DIR / "cm-legacy-chat.json").write_text(
+            json.dumps({"cwd": str(self.ws), "model": "chat:fast", "started": True, "chat": chat_url}), encoding="utf-8",
+        )
+        self.assertEqual(runner.Session.load("cm-legacy-chat").chat_mode, "chat")
+
+        s = runner.Session(id="cm-persist", cwd=str(self.ws), model="chat:fast", started=True, chat=chat_url,
+                           chat_mode="chat", chat_account="test@example.com")
+        s.model = "task:deep"
+        s.task = True
+        s.save()
+        self.assertEqual(runner.Session.load("cm-persist").chat_mode, "chat")
+
+        def make_fake_bridge_script(name: str, stderr_lines: list[str]) -> list[str]:
+            p = self.tmp / f"{name}.py"
+            body = (
+                "import sys\n"
+                f"for ln in {stderr_lines!r}: print(ln, file=sys.stderr, flush=True)\n"
+                f"print('[agy-gemini 12:00:01] chat: {chat_url}', file=sys.stderr, flush=True)\n"
+                "print('[agy-gemini 12:00:01] chat account: test@example.com', file=sys.stderr, flush=True)\n"
+                "print('ok')\n"
+            )
+            p.write_text(body, encoding="utf-8")
+            return [sys.executable, str(p)]
+
+        s_mode_log = runner.Session(id="cm-from-log", cwd=str(self.ws), model="task:deep")
+        cmd_chat = make_fake_bridge_script("emit_chat", ["[agy-gemini 12:00:00] mode: Chat"])
+        with mock.patch.object(config, "BRIDGE_CMD", cmd_chat), \
+             mock.patch.dict(os.environ, {"AGY_GEMINI_ACTIVITY": str(self.activity)}), \
+             mock.patch.object(runner, "close_tab"):
+            asyncio.run(runner.run_turn(s_mode_log, "hi", RecordingSink(), persistent_chat=True))
+        self.assertEqual(runner.Session.load("cm-from-log").chat_mode, "chat")
+
+        s_fallback = runner.Session(id="cm-fallback", cwd=str(self.ws), model="task:fast")
+        cmd_none = make_fake_bridge_script("emit_none", [])
+        with mock.patch.object(config, "BRIDGE_CMD", cmd_none), \
+             mock.patch.dict(os.environ, {"AGY_GEMINI_ACTIVITY": str(self.activity)}), \
+             mock.patch.object(runner, "close_tab"):
+            asyncio.run(runner.run_turn(s_fallback, "hi", RecordingSink(), persistent_chat=True))
+        self.assertEqual(runner.Session.load("cm-fallback").chat_mode, "task")
+
+        async def run_with_stub(sess: runner.Session, prompt: str = "follow-up") -> list[str]:
+            sink = RecordingSink()
+            async def fake_run(*_args, **_kwargs):
+                return "end_turn", 0, [], "ok"
+            with mock.patch.object(runner, "_run", side_effect=fake_run), \
+                 mock.patch.object(runner, "_post_turn_housekeeping", return_value=None):
+                await runner.run_turn(sess, prompt, sink, persistent_chat=True)
+            return sink.progress_lines
+
+        s_c2t = runner.Session(id="cm-c2t", cwd=str(self.ws), model="task:fast", started=True,
+                               chat=chat_url, chat_mode="chat", chat_account="test@example.com")
+        c2t_lines = asyncio.run(run_with_stub(s_c2t))
+        self.assertTrue(any("Chat mode" in ln and "Task mode" in ln and "cannot switch" in ln for ln in c2t_lines))
+
+        s_t2c = runner.Session(id="cm-t2c", cwd=str(self.ws), model="chat:deep", started=True,
+                               chat=chat_url, chat_mode="task", chat_account="test@example.com")
+        t2c_lines = asyncio.run(run_with_stub(s_t2c))
+        self.assertTrue(any("Task mode" in ln and "Chat mode" in ln and "cannot switch" in ln for ln in t2c_lines))
+
+        s_c2c = runner.Session(id="cm-c2c", cwd=str(self.ws), model="chat:deep", started=True,
+                               chat=chat_url, chat_mode="chat", chat_account="test@example.com")
+        self.assertEqual(asyncio.run(run_with_stub(s_c2c)), [])
+
+        s_t2t = runner.Session(id="cm-t2t", cwd=str(self.ws), model="task:deep", started=True,
+                               chat=chat_url, chat_mode="task", chat_account="test@example.com")
+        self.assertEqual(asyncio.run(run_with_stub(s_t2t)), [])
+
+        s_new = runner.Session(id="cm-new", cwd=str(self.ws), model="chat:fast", started=True,
+                               chat=chat_url, chat_mode="chat", chat_account="test@example.com")
+        asyncio.run(run_with_stub(s_new, "/new fresh"))
+        self.assertEqual(s_new.chat_mode, "")
+
+        s_max = runner.Session(id="cm-max", cwd=str(self.ws), model="task:fast", started=True,
+                               chat=chat_url, chat_mode="task", chat_account="test@example.com", chat_turns=5)
+        with mock.patch.object(config, "max_turns_per_chat", return_value=5):
+            asyncio.run(run_with_stub(s_max))
+        self.assertEqual(s_max.chat_mode, "")
+
+        s_roll = runner.Session(id="cm-roll", cwd=str(self.ws), model="chat:fast", started=True,
+                                chat=chat_url, chat_mode="chat", chat_account="test@example.com")
+        roll_modes: list[str] = []
+        async def fake_roll_run(sess, argv, *_args, **_kwargs):
+            roll_modes.append(sess.chat_mode)
+            return ("end_turn", 1, ["boom"], "") if len(roll_modes) == 1 else ("end_turn", 0, [], "ok")
+        with mock.patch.object(runner, "_run", side_effect=fake_roll_run), \
+             mock.patch.object(runner, "_post_turn_housekeeping", return_value=None):
+            asyncio.run(runner.run_turn(s_roll, "retry", RecordingSink(), persistent_chat=True))
+        self.assertEqual(roll_modes, ["chat", ""])
+        self.assertEqual(s_roll.chat_mode, "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,7 +24,7 @@ REPLY_LIMIT = re.compile(
     re.I,
 )
 
-_READ_PICKER_MODES_JS = r'''(() => [...document.querySelectorAll('[role="menuitemradio"]')].map(el => {
+_READ_PICKER_MODES_JS = r'''(() => [...document.querySelectorAll('[role="menuitemradio"][data-mode-id]')].map(el => {
     const labelEl = el.querySelector('.label-container .label, .label');
     const subEl = el.querySelector('.label-container .sublabel, .sublabel');
     const textLines = (el.innerText || '').split(/\n+/).map(s => s.trim()).filter(Boolean);
@@ -128,15 +128,102 @@ def read_picker_modes(br, *, close_after: bool = True) -> list[dict]:
             br.run("press", "Escape", check=False)
 
 
-def _mode_matches(current: str, want: str, alias: str | None = None) -> bool:
+_READ_THINKING_LEVELS_JS = r'''(() => [...document.querySelectorAll('[role="menuitemradio"]:not([data-mode-id])')]
+    .filter(el => el.getBoundingClientRect().width > 0)
+    .map(el => {
+        const lines = (el.innerText || '').split(/\n+/).map(s => s.trim()).filter(Boolean);
+        const labelEl = el.querySelector('.label-container .label, .label');
+        const subEl = el.querySelector('.label-container .sublabel, .sublabel');
+        return {
+            label: (labelEl?.innerText || lines[0] || '').trim(),
+            sublabel: (subEl?.innerText || lines[1] || '').trim(),
+            disabled: el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('disabled'),
+        };
+    }))()'''
+
+
+def parse_thinking_levels(raw_items: list[dict]) -> list[dict[str, str]]:
+    """Normalize raw expanded Thinking level menu items into dynamic ACP select options."""
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for raw in raw_items or []:
+        if not isinstance(raw, dict) or raw.get("disabled"):
+            continue
+        label = _clean(raw.get("label"))
+        if not label:
+            continue
+        val = re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_")
+        if not val or val in seen:
+            continue
+        seen.add(val)
+        out.append({"value": val, "name": label, "description": _clean(raw.get("sublabel"))})
+    return out
+
+
+def read_picker_thinking_levels(br, *, close_after: bool = True) -> list[dict[str, str]]:
+    """Open mode picker, expand Thinking level if present, and parse options read-only."""
+    btn = br.try_ref(_PICKER_BTN_RE, tries=5, delay=0.5)
+    if not btn:
+        return []
+    br.run("click", btn)
+    try:
+        br.wait_fn("!!document.querySelector('[role=\"menuitemradio\"][data-mode-id]')", 2500)
+    except Exception:
+        time.sleep(0.25)
+    try:
+        status = br.eval(
+            """(() => {
+                const menu = [...document.querySelectorAll('gem-menu, [role="menu"]')].find(el => el.getBoundingClientRect().width > 0);
+                if (!menu) return 'no-menu';
+                const trig = [...menu.querySelectorAll('gem-menu-item[role="menuitem"], [role="menuitem"]')].find(el =>
+                    !el.getAttribute('data-mode-id') && el.getBoundingClientRect().width > 0 && /^\\s*thinking level\\b/i.test(el.innerText || '')
+                );
+                if (!trig) return 'missing';
+                if (trig.disabled || trig.hasAttribute('disabled') || trig.getAttribute('aria-disabled') === 'true') return 'disabled';
+                if (trig.getAttribute('aria-expanded') !== 'true') trig.click();
+                return 'ready';
+            })()"""
+        )
+        if status != "ready":
+            return []
+        try:
+            br.wait_fn(
+                "!![...document.querySelectorAll('[role=\"menuitemradio\"]:not([data-mode-id])')].find(el => el.getBoundingClientRect().width > 0)",
+                2000,
+            )
+        except Exception:
+            time.sleep(0.25)
+        raw = br.eval(_READ_THINKING_LEVELS_JS)
+        return parse_thinking_levels(raw if isinstance(raw, list) else [])
+    finally:
+        if close_after:
+            br.run("press", "Escape", check=False)
+
+
+def _read_picker_thought_level(current: str, level_values: tuple[str, ...] = ("low", "medium", "high")) -> str:
+    """Parse thinking level from picker button label; '' for Auto/unknown."""
+    cur = _norm_label(current)
+    if not cur or cur in ("auto", "gemini auto"):
+        return ""
+    alts = "|".join(re.escape(v.replace("_", " ")) for v in level_values if v)
+    if alts and (m := re.search(rf"\b({alts})$", cur)):
+        return m.group(1).replace(" ", "_")
+    return "low" if "low" in level_values else (level_values[0] if level_values else "")
+
+
+def _mode_matches(current: str, want: str, alias: str | None = None,
+                  *, level_values: tuple[str, ...] = ("low", "medium", "high")) -> bool:
     if not current:
         return False
     cur = _norm_label(current)
-    if cur == _norm_label(want):
+    alts = "|".join(re.escape(v.replace("_", " ")) for v in level_values if v)
+    base = re.sub(rf"\s+(?:{alts})$", "", cur) if alts else cur
+    w = _norm_label(want)
+    if cur == w or base == w:
         return True
     if alias:
         al = _norm_label(alias)
-        return cur == al or cur.endswith(" " + al)
+        return cur == al or cur.endswith(" " + al) or base == al or base.endswith(" " + al)
     return False
 
 

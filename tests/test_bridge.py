@@ -890,6 +890,161 @@ class TestBridge(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(progress_lines, [])
 
+    def test_thought_level_picker_parsing_matching_and_degradation(self) -> None:
+        self.assertIn('[data-mode-id]', bridge._READ_PICKER_MODES_JS)
+        self.assertEqual(bridge._read_picker_thought_level("Gemini Helium"), "low")
+        self.assertEqual(bridge._read_picker_thought_level("Helium Medium"), "medium")
+        self.assertEqual(bridge._read_picker_thought_level("Neon High"), "high")
+        self.assertEqual(bridge._read_picker_thought_level("Auto"), "")
+        self.assertTrue(bridge._mode_matches("Helium Medium", "Everyday help", "Helium"))
+        self.assertTrue(bridge._mode_matches("Neon High", "Deeper analysis", "Neon"))
+        self.assertTrue(bridge._mode_matches("Gemini Helium", "Everyday help", "Helium"))
+        self.assertFalse(bridge._mode_matches("Helium Medium", "Deeper analysis", "Neon"))
+
+        br_skip = mock.Mock()
+        self.assertEqual(bridge._select_thought_level(br_skip, "low", model_id="fast", current_mode="Gemini Helium"),
+                         (True, "Gemini Helium"))
+        self.assertEqual(bridge._select_thought_level(br_skip, "high", model_id="auto", current_mode="Auto"),
+                         (True, "Auto"))
+        br_skip.run.assert_not_called()
+
+        br_ok = mock.Mock()
+        br_ok.run.side_effect = [
+            'button "Open mode picker, currently Gemini Helium" [ref=e3]',
+            "",
+            'button "Open mode picker, currently Helium Medium" [ref=e3]',
+        ]
+        br_ok.eval.side_effect = ["ready", "clicked"]
+        self.assertEqual(bridge._select_thought_level(br_ok, "medium", model_id="fast", current_mode="Gemini Helium"),
+                         (True, "Helium Medium"))
+
+        br_miss = mock.Mock()
+        br_miss.run.side_effect = ['button "Open mode picker, currently Gemini Helium" [ref=e3]', "", ""]
+        br_miss.eval.return_value = "missing"
+        self.assertEqual(bridge._select_thought_level(br_miss, "high", model_id="fast", current_mode="Gemini Helium"),
+                         (False, "Gemini Helium"))
+        br_miss.run.assert_any_call("press", "Escape", check=False)
+
+        parsed_lv = bridge.parse_thinking_levels([
+            {"label": "Low", "sublabel": "Fast", "disabled": False},
+            {"label": "Extra High", "sublabel": "Thorough", "disabled": False},
+            {"label": "Locked", "sublabel": "Nope", "disabled": True},
+        ])
+        self.assertEqual(parsed_lv, [
+            {"value": "low", "name": "Low", "description": "Fast"},
+            {"value": "extra_high", "name": "Extra High", "description": "Thorough"},
+        ])
+
+    def test_explicit_task_and_chat_prefixes_control_bridge_mode(self) -> None:
+        proj = Path(r"C:\ws\demo")
+        fake_br = mock.Mock(target_id="T1")
+        fake_br.ref.return_value = "@box"
+        fake_br.poll_state.return_value = {"url": "https://gemini.google.com/app/abc"}
+        with mock.patch.object(bridge, "_wait_for_gemini_editor"), \
+             mock.patch.object(bridge, "check_account", return_value="me@example.com"), \
+             mock.patch.object(bridge, "_dismiss_apps_promo", return_value=None), \
+             mock.patch.object(bridge, "_resolve_mode_target", return_value=("Deeper analysis", "Neon")), \
+             mock.patch.object(bridge, "_select_mode", return_value=(True, "Gemini Neon", False)), \
+             mock.patch.object(bridge, "_select_thought_level", return_value=(True, "Neon High")) as m_tl, \
+             mock.patch.object(bridge, "find_task_toggle", return_value="@task") as m_find_task, \
+             mock.patch.object(bridge, "_enter_task_mode") as m_enter_task, \
+             mock.patch.object(bridge, "_type_connector", return_value=("@conn", [])), \
+             mock.patch.object(bridge, "_paste_prompt"), \
+             mock.patch.object(bridge, "_prepare_paste_text", return_value="hi"), \
+             mock.patch.object(bridge, "_extract_attached_images", return_value=[]), \
+             mock.patch.object(bridge, "_submit_prompt", return_value="https://gemini.google.com/app/abc"):
+            with mock.patch.object(bridge, "log") as m_log:
+                bridge._start_chat_in_tab(fake_br, proj, "q1", "hi", 0, "task:deep", task=False, thought_level="high")
+            m_tl.assert_not_called()
+            m_find_task.assert_called_once()
+            m_enter_task.assert_called_once_with(fake_br, "@task")
+            self.assertIn(mock.call("mode: Task"), m_log.call_args_list)
+
+            m_tl.reset_mock()
+            m_find_task.reset_mock()
+            m_enter_task.reset_mock()
+            with mock.patch.object(bridge, "find_task_toggle", return_value=None), \
+                 mock.patch.object(bridge, "_task_mode_known", return_value=True), \
+                 mock.patch.object(bridge, "log") as m_log:
+                bridge._start_chat_in_tab(fake_br, proj, "q1b", "hi", 0, "task:deep", task=True, thought_level="high")
+            m_enter_task.assert_not_called()
+            self.assertIn(mock.call("mode: Chat"), m_log.call_args_list)
+
+            m_tl.reset_mock()
+            m_find_task.reset_mock()
+            m_enter_task.reset_mock()
+            with mock.patch.object(bridge, "log") as m_log:
+                bridge._start_chat_in_tab(fake_br, proj, "q2", "hi", 0, "chat:deep", task=True, thought_level="medium")
+            m_tl.assert_called_once()
+            m_find_task.assert_not_called()
+            m_enter_task.assert_not_called()
+            self.assertIn(mock.call("mode: Chat"), m_log.call_args_list)
+
+            m_tl.reset_mock()
+            m_find_task.reset_mock()
+            m_enter_task.reset_mock()
+            with mock.patch.object(bridge, "log") as m_log:
+                bridge._start_chat_in_tab(fake_br, proj, "q3", "hi", 0, "chat:auto", task=True, thought_level="high")
+            m_tl.assert_not_called()
+            m_find_task.assert_not_called()
+            m_enter_task.assert_not_called()
+            self.assertIn(mock.call("mode: Chat"), m_log.call_args_list)
+
+    def test_resume_chat_auto_degrades_gracefully_without_overwriting_cache(self) -> None:
+        proj = Path(r"C:\ws\demo")
+        fake_br = mock.Mock(target_id="T1")
+        resume_url = "https://gemini.google.com/app/cafebabe12345678"
+        fake_br.run.return_value = resume_url
+        fake_br.eval.return_value = False
+        fake_br.ref.return_value = "@box"
+        fake_br.poll_state.return_value = {"url": resume_url}
+        with mock.patch.object(bridge, "_wait_for_gemini_editor"), \
+             mock.patch.object(bridge, "check_account", return_value="me@example.com"), \
+             mock.patch.object(bridge, "_dismiss_apps_promo", return_value=None), \
+             mock.patch.object(bridge, "_resolve_mode_target", return_value=("Auto", None)), \
+             mock.patch.object(bridge, "_select_mode", return_value=(False, "Gemini Helium", False)) as m_sel, \
+             mock.patch.object(bridge, "_type_connector", return_value=("@conn", [])), \
+             mock.patch.object(bridge, "_paste_prompt"), \
+             mock.patch.object(bridge, "_prepare_paste_text", return_value="hi"), \
+             mock.patch.object(bridge, "_extract_attached_images", return_value=[]), \
+             mock.patch.object(bridge, "_submit_prompt", return_value=resume_url):
+            url, _ = bridge._start_chat_in_tab(
+                fake_br, proj, "q1", "hi", 0, "chat:auto",
+                account="me@example.com", resume_chat=resume_url,
+            )
+            self.assertEqual(url, resume_url)
+            self.assertIs(m_sel.call_args.kwargs.get("update_cache"), False)
+
+            with self.assertRaises(bridge.PlanError):
+                bridge._start_chat_in_tab(
+                    fake_br, proj, "q2", "hi", 0, "chat:auto",
+                    account="me@example.com", resume_chat=None,
+                )
+
+        br_menu = mock.Mock()
+        snaps = iter([
+            'button "Open mode picker, currently Gemini Helium" [ref=e1]',
+            'menuitemradio "Everyday help Helium" [ref=e2]',
+        ])
+
+        def fake_run(cmd: str, *_args, **_kwargs) -> str:
+            if cmd == "snapshot":
+                return next(snaps)
+            if cmd == "find":
+                raise RuntimeError("not found")
+            return ""
+
+        br_menu.run.side_effect = fake_run
+        br_menu.eval.return_value = [{"label": "Everyday help", "sublabel": "Helium", "locked": False}]
+        with mock.patch.object(bridge, "_remember_picker_catalog") as m_rem:
+            ok, cur, upg = bridge._select_mode(
+                br_menu, "Auto", account="me@example.com", model_id="auto", update_cache=False,
+            )
+        self.assertFalse(ok)
+        self.assertFalse(upg)
+        self.assertEqual(cur, "Gemini Helium")
+        m_rem.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

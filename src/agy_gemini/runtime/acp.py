@@ -29,7 +29,13 @@ KIND = {
 AGENT_INFO = {"name": "agy-gemini", "title": "AGY-Gemini", "version": VERSION}
 _ACP_IMAGE_EXTS = set(config.MEDIA_EXTS)
 _BRIDGE_LOG_RE = re.compile(r"^\[agy-gemini \d{2}:\d{2}:\d{2}\]\s*")
-_BRIDGE_NOTICE_RE = re.compile(r"rolling over|starting a fresh|usage limit|switched this chat|error:|timed out|no tools", re.I)
+_BRIDGE_NOTICE_RE = re.compile(
+    r"rolling over|starting a fresh|usage limit|switched this chat|error:|timed out|no tools"
+    r"|cannot switch to .* mode in place"
+    r'|does not offer "Auto"'
+    r"|thinking level: (?:unavailable|mode picker unavailable|option .* unavailable)",
+    re.I,
+)
 
 out_lock = asyncio.Lock()
 sessions: dict[str, Session] = {}
@@ -43,7 +49,63 @@ _rpc_token = ""
 
 
 def available_models() -> list[dict[str, str]]:
-    return config.available_models_for_account()
+    return config.acp_models_for_account()
+
+
+def _allowed_model_ids() -> set[str]:
+    return (
+        {m["modelId"] for m in available_models()}
+        | {m["modelId"] for m in config.available_models_for_account()}
+        | set(config.VALID_MODELS)
+    )
+
+
+def _apply_session_model(s: Session, model_id: str) -> None:
+    s.model = model_id
+    mode_kind, _ = config.split_model_id(model_id)
+    if mode_kind == "task":
+        s.task = True
+    elif mode_kind == "chat":
+        s.task = False
+
+
+def _normalize_legacy_session_model(s: Session) -> bool:
+    """Map legacy unprefixed model IDs (e.g. 'fast') onto current task:/chat: ACP IDs."""
+    mode_kind, base_id = config.split_model_id(s.model)
+    if mode_kind or not base_id:
+        return False
+    available_ids = {m["modelId"] for m in available_models()}
+    candidates = (f"task:{base_id}", f"chat:{base_id}") if s.task else (f"chat:{base_id}", f"task:{base_id}")
+    for cand in candidates:
+        if cand in available_ids:
+            _apply_session_model(s, cand)
+            return True
+    return False
+
+
+def config_options_for_session(s: Session) -> list[dict]:
+    model_choices = available_models()
+    opts: list[dict] = [{
+        "id": "model",
+        "name": "Model",
+        "description": "Gemini Web model and mode (Task or Chat).",
+        "category": "model",
+        "type": "select",
+        "currentValue": s.model,
+        "options": [{"value": m["modelId"], "name": m["name"]} for m in model_choices],
+    }]
+    if config.model_supports_thought_level(s.model, task=s.task):
+        levels = config.cached_thinking_levels()
+        opts.append({
+            "id": "thought_level",
+            "name": "Thinking level",
+            "description": "Gemini Web thinking depth for Chat mode.",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": config.valid_thought_level(s.thought_level),
+            "options": [dict(lv) for lv in levels],
+        })
+    return opts
 
 
 def _detect_client_kind(mcp_servers: list | None = None) -> str:
@@ -416,14 +478,18 @@ async def handle(msg: dict) -> None:
         elif method == "authenticate":
             await reply({})
         elif method == "session/new":
-            sid, model = "agyg-" + uuid.uuid4().hex[:12], config.current_default_model()
+            sid, model = "agyg-" + uuid.uuid4().hex[:12], config.current_default_acp_model()
             mcp_servers = [m for m in (p.get("mcpServers") or ()) if isinstance(m, dict)]
             s = Session(id=sid, cwd=p.get("cwd") or os.getcwd(), model=model, started=False,
                         client_kind=_detect_client_kind(mcp_servers), mcp_servers=mcp_servers)
             sessions[sid] = s
             s.save()
             _sync_bridge(s)
-            await reply({"sessionId": sid, "models": {"currentModelId": model, "availableModels": available_models()}})
+            await reply({
+                "sessionId": sid,
+                "models": {"currentModelId": model, "availableModels": available_models()},
+                "configOptions": config_options_for_session(s),
+            })
             await _emit_available_commands(sid)
         elif method in ("session/load", "session/resume", "unstable_resumeSession"):
             sid = p.get("sessionId")
@@ -435,6 +501,8 @@ async def handle(msg: dict) -> None:
             s = sessions.get(sid)
             if not s or not s.proc:
                 s = Session.load(sid, p.get("cwd"))
+            if _normalize_legacy_session_model(s) and Session.exists(s.id):
+                s.save()
             if isinstance(p.get("mcpServers"), list):
                 s.mcp_servers = [m for m in p["mcpServers"] if isinstance(m, dict)]
             s.client_kind = _detect_client_kind(s.mcp_servers)
@@ -442,7 +510,10 @@ async def handle(msg: dict) -> None:
             _sync_bridge(s)
             if method == "session/load" and not s.proc:
                 await _replay_session_history(s, cwd=saved_cwd if saved_cwd is not None else s.cwd)
-            await reply({"models": {"currentModelId": s.model, "availableModels": available_models()}})
+            await reply({
+                "models": {"currentModelId": s.model, "availableModels": available_models()},
+                "configOptions": config_options_for_session(s),
+            })
             await _emit_available_commands(s.id)
         elif method == "session/list":
             want_cwd = os.path.normcase(os.path.normpath(str(p.get("cwd") or ""))) if p.get("cwd") else ""
@@ -503,14 +574,46 @@ async def handle(msg: dict) -> None:
             s = sessions.get(p.get("sessionId"))
             if not s:
                 return await reply(error={"code": -32602, "message": "unknown session"})
-            if p.get("modelId") not in ({m["modelId"] for m in available_models()} | set(config.VALID_MODELS)):
+            if p.get("modelId") not in _allowed_model_ids():
                 return await reply(error={"code": -32602, "message": f"unknown model {p.get('modelId')}"})
             with config.file_lock(config.SESS_DIR / f"{s.id}.meta.lock", timeout=5):
                 prev_mcp, prev_kind, prev_proc = s.mcp_servers, s.client_kind, s.proc
                 s = sessions[s.id] = Session.load(s.id, s.cwd)
-                s.mcp_servers, s.client_kind, s.proc, s.model = prev_mcp, prev_kind, prev_proc, p["modelId"]
+                s.mcp_servers, s.client_kind, s.proc = prev_mcp, prev_kind, prev_proc
+                _apply_session_model(s, p["modelId"])
                 s.save()
             await reply({})
+            await notify(s.id, {"sessionUpdate": "config_option_update", "configOptions": config_options_for_session(s)})
+        elif method == "session/set_config_option":
+            sid = p.get("sessionId")
+            s = sessions.get(sid) or (Session.load(sid, None) if Session.exists(sid) else None)
+            if not s:
+                return await reply(error={"code": -32602, "message": "unknown session"})
+            config_id = str(p.get("configId") or "").strip()
+            raw_val = p.get("value")
+            if config_id == "model":
+                if not isinstance(raw_val, str) or raw_val.strip() not in _allowed_model_ids():
+                    return await reply(error={"code": -32602, "message": f"unknown model {raw_val!r}"})
+                model_val = raw_val.strip()
+                with config.file_lock(config.SESS_DIR / f"{s.id}.meta.lock", timeout=5):
+                    prev_mcp, prev_kind, prev_proc = s.mcp_servers, s.client_kind, s.proc
+                    s = sessions[s.id] = Session.load(s.id, s.cwd)
+                    s.mcp_servers, s.client_kind, s.proc = prev_mcp, prev_kind, prev_proc
+                    _apply_session_model(s, model_val)
+                    s.save()
+                return await reply({"configOptions": config_options_for_session(s)})
+            if config_id != "thought_level":
+                return await reply(error={"code": -32602, "message": f"unknown config option {config_id}"})
+            norm_val = raw_val.strip().lower() if isinstance(raw_val, str) else ""
+            valid_levels = {lv["value"] for lv in config.cached_thinking_levels()}
+            if norm_val not in valid_levels:
+                return await reply(error={"code": -32602, "message": f"invalid thought_level {raw_val!r}"})
+            with config.file_lock(config.SESS_DIR / f"{s.id}.meta.lock", timeout=5):
+                prev_mcp, prev_kind, prev_proc = s.mcp_servers, s.client_kind, s.proc
+                s = sessions[s.id] = Session.load(s.id, s.cwd)
+                s.mcp_servers, s.client_kind, s.proc, s.thought_level = prev_mcp, prev_kind, prev_proc, norm_val
+                s.save()
+            await reply({"configOptions": config_options_for_session(s)})
         elif method == "session/prompt":
             sid = p.get("sessionId")
             s = sessions.get(sid) or (Session.load(sid, None) if Session.exists(sid) else None)

@@ -31,7 +31,7 @@ EXIT_HINTS = {
     8: "MCP server or tunnel is down",
     GOOGLE_VERIFICATION_EXIT: GOOGLE_VERIFICATION_HINT,
 }
-SAVED = ("cwd", "model", "started", "chat", "chat_account", "qids", "chat_turns", "prior_chats", "title")
+SAVED = ("cwd", "model", "thought_level", "started", "chat", "chat_mode", "chat_account", "qids", "chat_turns", "prior_chats", "title")
 HISTORY_KEEP = 6
 ABS_PATH = re.compile(r"(?<![\w.~-])(/[\w.@+-]+(?:/[\w.@+-]+)*)")
 INBOX_TOOLS = ("submit_answer", "report_progress")
@@ -58,8 +58,10 @@ class Session:
     id: str
     cwd: str
     model: str = ""
+    thought_level: str = ""
     started: bool = False
     chat: str | None = None
+    chat_mode: str = ""
     qids: list[str] = field(default_factory=list)
     task: bool = True
     window: str | None = None
@@ -81,6 +83,16 @@ class Session:
             raise ValueError(f"invalid session id: {self.id!r}")
         self.cwd = self.cwd or os.getcwd()
         self.model = self.model or config.current_default_model()
+        mode_kind, _ = config.split_model_id(self.model)
+        if mode_kind == "task":
+            self.task = True
+        elif mode_kind == "chat":
+            self.task = False
+        self.thought_level = config.valid_thought_level(self.thought_level) if self.thought_level else config.current_default_thought_level()
+        raw_chat_mode = str(self.chat_mode or "").strip().lower()
+        self.chat_mode = raw_chat_mode if raw_chat_mode in ("chat", "task") else ""
+        if self.chat and not self.chat_mode:
+            self.chat_mode = "task" if self.task else "chat"
         self.qids = list(self.qids or [])
         self.chat_turns = int(self.chat_turns or 0)
         self.prior_chats = list(self.prior_chats or [])
@@ -105,7 +117,9 @@ class Session:
         return cls(
             id=sid, cwd=cwd or data.get("cwd") or os.getcwd(),
             model=data.get("model") or config.current_default_model(),
+            thought_level=config.valid_thought_level(data.get("thought_level")) if data.get("thought_level") else config.current_default_thought_level(),
             started=bool(data.get("started", False)), chat=data.get("chat"),
+            chat_mode=str(data.get("chat_mode") or ""),
             chat_account=data.get("chat_account"), qids=data.get("qids") or [],
             chat_turns=int(data.get("chat_turns") or 0), prior_chats=list(data.get("prior_chats") or []),
             title=str(data.get("title") or ""),
@@ -362,13 +376,20 @@ def _archive_chat(session: Session, url: str | None) -> None:
             pass
 
 
+def _effective_task(session: Session) -> bool:
+    mode_kind, _ = config.split_model_id(session.model)
+    return (mode_kind == "task") if mode_kind else bool(session.task)
+
+
 def _build_bridge_argv(session: Session, window: str, timeout: str, *, persistent_chat: bool, resume: str | None) -> list[str]:
-    argv = [*config.BRIDGE_CMD, "-C", session.cwd, "--model", session.model]
+    effective_task = _effective_task(session)
+    argv = [*config.BRIDGE_CMD, "-C", session.cwd, "--model", session.model,
+            "--thought-level", config.valid_thought_level(session.thought_level)]
     if session.id:
         argv.extend(["--session-id", session.id])
     if persistent_chat:
         argv.append("--persistent-chat")
-    if session.task:
+    if effective_task:
         argv.append("--task")
     argv.extend(["--window", window, "--timeout", timeout])
     if resume:
@@ -405,14 +426,24 @@ async def run_turn(
     if forced_new:
         _archive_chat(session, session.chat)
         session.chat = session.chat_account = None
+        session.chat_mode = ""
         session.chat_turns = 0
         await sink.progress("[agy-gemini] starting a fresh Gemini thread (/new)")
     resume = session.chat if persistent_chat and session.started and session.chat_account else None
     max_turns = config.max_turns_per_chat()
     if persistent_chat and resume and max_turns > 0 and session.chat_turns >= max_turns:
         _archive_chat(session, resume)
-        session.chat, session.chat_turns, resume = None, 0, None
+        session.chat, session.chat_mode, session.chat_turns, resume = None, "", 0, None
         await sink.progress(f"[agy-gemini] rolling over to a fresh Gemini thread after {max_turns} turns")
+    if persistent_chat and resume and session.chat_mode in ("chat", "task"):
+        want_mode = "task" if _effective_task(session) else "chat"
+        if want_mode != session.chat_mode:
+            cur_label = "Task" if session.chat_mode == "task" else "Chat"
+            want_label = "Task" if want_mode == "task" else "Chat"
+            await sink.progress(
+                f"[agy-gemini] Current Gemini conversation is in {cur_label} mode and cannot switch to "
+                f"{want_label} mode in place; continuing in the existing conversation (start a new thread to switch modes)."
+            )
 
     argv = _build_bridge_argv(session, window, timeout, persistent_chat=persistent_chat, resume=resume)
     try:
@@ -433,7 +464,7 @@ async def run_turn(
             defer_housekeeping=defer_housekeeping, skip_local_health=skip_local_health)
         if status != "cancelled" and code in (1, 3) and persistent_chat and resume:
             _archive_chat(session, resume)
-            session.chat, session.chat_turns = None, 0
+            session.chat, session.chat_mode, session.chat_turns = None, "", 0
             await sink.progress("[agy-gemini] saved Gemini chat could not be resumed; rolling over to a fresh thread")
             try:
                 retry_start = config.activity_path().stat().st_size
@@ -471,6 +502,8 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     tailer = asyncio.create_task(tail_activity(session, start, stop, sink))
     prior_cid = chrome.conversation_id(session.chat or "")
     session.chat = None if window == "0" else session.chat
+    if window == "0" and not resume:
+        session.chat_mode = ""
     lead = history_note(session) if (session.started and window == "0" and not resume and not skip_history) else ""
     assert proc.stdin is not None
     proc.stdin.write((lead + text).encode("utf-8"))
@@ -480,9 +513,10 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     err_tail: list[str] = []
     run_qids: list[str] = []
     verified_account: str | None = None
+    seen_chat_mode = ""
 
     async def pump_err() -> None:
-        nonlocal verified_account
+        nonlocal verified_account, seen_chat_mode
         assert proc.stderr is not None
         while True:
             try:
@@ -496,6 +530,8 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
             if (am := re.fullmatch(r"\[agy-gemini [^\]]+\] chat account: ([^\s@]+@[^\s@]+)", line)):
                 verified_account = am.group(1)
                 continue
+            if (mm := re.fullmatch(r"\[agy-gemini [^\]]+\] mode: (Task|Chat)", line)):
+                seen_chat_mode = mm.group(1).lower()
             err_tail.append(_EMAIL_RE.sub("<redacted-email>", line))
             del err_tail[:-15]
             if (m := re.search(r"chat: (\S+)|open session \((\S+)\)", line)) and chrome.conversation_id(url := (m.group(1) or m.group(2))):
@@ -540,6 +576,7 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
         session.chat = resume
     elif code != 0 and not session.started:
         session.chat = None
+        session.chat_mode = ""
 
     async def _close_if_needed() -> None:
         if need_close:
@@ -554,6 +591,8 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
         session.chat_turns = (session.chat_turns + 1) if resume else 1
         if persistent_chat and not resume and verified_account and chrome.conversation_id(session.chat or ""):
             session.chat_account = verified_account
+        if not resume and chrome.conversation_id(session.chat or ""):
+            session.chat_mode = seen_chat_mode or ("task" if _effective_task(session) else "chat")
         session.qids = ((session.qids or []) + run_qids[-1:])[-HISTORY_KEEP:]
         session.save()
         await sink.answer(answer, session.chat)

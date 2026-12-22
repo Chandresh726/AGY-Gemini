@@ -109,6 +109,13 @@ SERVER_PID = LOGS_DIR / "server.pid"
 HOUSEKEEPING_LOG = LOGS_DIR / "housekeeping.log"
 
 VALID_MODELS = ("deep", "fast", "auto", "code")
+VALID_THOUGHT_LEVELS = ("low", "medium", "high")
+DEFAULT_THOUGHT_LEVEL = "low"
+DEFAULT_THINKING_LEVELS: tuple[dict[str, str], ...] = (
+    {"value": "low", "name": "Low", "description": "Fast and efficient"},
+    {"value": "medium", "name": "Medium", "description": "Balanced depth"},
+    {"value": "high", "name": "High", "description": "Extra thorough"},
+)
 MODEL_PICKER_LABELS = {
     "deep": "Deeper analysis",
     "fast": "Everyday help",
@@ -175,9 +182,18 @@ def _norm_mode_key(text: str) -> str:
     return re.sub(r"\s+", " ", str(text or "").replace("&", " and ").strip()).lower()
 
 
+def split_model_id(model_id: str | None) -> tuple[str | None, str]:
+    raw = (model_id or "").strip().lower()
+    for prefix in ("task:", "chat:"):
+        if raw.startswith(prefix) and raw[len(prefix):]:
+            return prefix[:-1], raw[len(prefix):]
+    return None, raw
+
+
 def cached_mode_entry(model_id: str, account: str | None = None) -> dict | None:
     """Look up a discovered mode entry by id, model_name, or label (case-insensitive)."""
-    key = _norm_mode_key(model_id)
+    _, base_id = split_model_id(model_id)
+    key = _norm_mode_key(base_id)
     if not key:
         return None
     for entry in cached_modes_catalog(account):
@@ -188,6 +204,37 @@ def cached_mode_entry(model_id: str, account: str | None = None) -> dict | None:
         ):
             return entry
     return None
+
+
+def cached_task_mode_enabled(account: str | None = None) -> bool:
+    return bool(_pick_account_entry(account).get("task_mode"))
+
+
+def cached_task_mode_ids(account: str | None = None) -> list[str] | None:
+    raw = _pick_account_entry(account).get("task_mode_ids")
+    if not isinstance(raw, list):
+        return None
+    return [str(x).strip().lower() for x in raw if str(x).strip()]
+
+
+def cached_thinking_levels(account: str | None = None) -> list[dict[str, str]]:
+    """Return cached thinking levels for ``account``, falling back to Low/Medium/High when absent."""
+    raw = _pick_account_entry(account).get("thinking_levels")
+    if isinstance(raw, list):
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            val = str(item.get("value") or "").strip().lower()
+            name = str(item.get("name") or "").strip()
+            desc = str(item.get("description") or "").strip()
+            if val and name and val not in seen:
+                seen.add(val)
+                out.append({"value": val, "name": name, "description": desc})
+        if out:
+            return out
+    return [dict(item) for item in DEFAULT_THINKING_LEVELS]
 
 
 def mode_is_plan_locked(entry: dict) -> bool:
@@ -232,12 +279,67 @@ def available_models_for_account(account: str | None = None, *, include_quota: b
     return models
 
 
+def acp_models_for_account(account: str | None = None, *, include_quota: bool = True) -> list[dict[str, str]]:
+    """Build dynamic Task/Chat ACP model choices preserving Gemini web UI scrape order."""
+    catalog = cached_modes_catalog(account)
+    if not catalog:
+        choices = [
+            {"id": mid, "label": MODEL_DESCRIPTIONS[mid], "model_name": "", "display_name": MODEL_DESCRIPTIONS[mid]}
+            for mid in ("auto", "deep", "code", "fast")
+        ]
+    else:
+        choices = [m for m in catalog if not m.get("locked") or (include_quota and mode_quota_message(m))]
+        if not choices:
+            choices = [{"id": "auto", "label": MODEL_DESCRIPTIONS["auto"], "model_name": "", "display_name": MODEL_DESCRIPTIONS["auto"]}]
+
+    by_id: dict[str, dict] = {}
+    for m in choices:
+        bid = str(m["id"]).strip().lower()
+        if bid and bid not in by_id:
+            by_id[bid] = m
+
+    def _short_name(entry: dict) -> str:
+        return str(entry.get("model_name") or entry.get("label") or entry.get("display_name") or entry["id"]).strip()
+
+    out = [{"modelId": f"chat:{bid}", "name": f"{_short_name(entry)} (Chat)"} for bid, entry in by_id.items()]
+    if cached_task_mode_enabled(account):
+        task_ids = cached_task_mode_ids(account)
+        if task_ids is not None:
+            seen_task: set[str] = set()
+            for bid in task_ids:
+                if bid in by_id and bid not in seen_task:
+                    seen_task.add(bid)
+                    out.append({"modelId": f"task:{bid}", "name": f"{_short_name(by_id[bid])} (Task)"})
+        else:
+            for bid, entry in by_id.items():
+                if bid != "auto":
+                    out.append({"modelId": f"task:{bid}", "name": f"{_short_name(entry)} (Task)"})
+    return out
+
+
+def model_supports_thought_level(model_id: str | None, *, task: bool | None = None) -> bool:
+    mode_kind, base_id = split_model_id(model_id)
+    if mode_kind == "task":
+        return False
+    if mode_kind == "chat":
+        return base_id != "auto"
+    return (task is False) and base_id != "auto"
+
+
 def _valid_model(raw: str) -> str:
     value = (raw or "").strip().lower()
     if value in VALID_MODELS or (value and cached_mode_entry(value)):
         return value
     unlocked = available_models_for_account(include_quota=False)
     return unlocked[0]["modelId"] if unlocked else FALLBACK_MODEL
+
+
+def valid_thought_level(raw: str | None, account: str | None = None) -> str:
+    value = (raw or "").strip().lower()
+    levels = [x["value"] for x in cached_thinking_levels(account)]
+    if value in levels:
+        return value
+    return DEFAULT_THOUGHT_LEVEL if DEFAULT_THOUGHT_LEVEL in levels else (levels[0] if levels else DEFAULT_THOUGHT_LEVEL)
 
 
 # ---------------------------------------------------------------- typed settings
@@ -581,6 +683,24 @@ def current_default_model() -> str:
     return _valid_model(child_env().get("AGY_GEMINI_MODEL", ""))
 
 
+def current_default_acp_model(account: str | None = None) -> str:
+    raw = (child_env().get("AGY_GEMINI_MODEL") or "").strip().lower()
+    acp_models = acp_models_for_account(account, include_quota=False) or acp_models_for_account(account)
+    acp_ids = {m["modelId"] for m in acp_models}
+    if raw:
+        if raw in acp_ids:
+            return raw
+        if raw in VALID_MODELS or cached_mode_entry(raw, account):
+            return raw
+    if "chat:auto" in acp_ids:
+        return "chat:auto"
+    return acp_models[0]["modelId"] if acp_models else f"chat:{FALLBACK_MODEL}"
+
+
+def current_default_thought_level() -> str:
+    return valid_thought_level(child_env().get("AGY_GEMINI_THOUGHT_LEVEL", ""))
+
+
 def documented_keys() -> tuple[tuple[str, str], ...]:
     return (
         ("AGY_GEMINI_PATH", ""),
@@ -596,6 +716,7 @@ def documented_keys() -> tuple[tuple[str, str], ...]:
         ("AGY_GEMINI_STRIP_PROXY", ""),
         ("AGY_GEMINI_SKIP_SERVER_CHECK", ""),
         ("AGY_GEMINI_MODEL", current_default_model()),
+        ("AGY_GEMINI_THOUGHT_LEVEL", current_default_thought_level()),
         ("AGY_GEMINI_TIMEOUT", "3600"),
         ("AGY_GEMINI_WINDOW", "0"),
         ("AGY_GEMINI_PAGE_WAIT", "60"),

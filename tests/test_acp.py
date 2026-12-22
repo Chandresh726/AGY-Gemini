@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
 import sys
 import tempfile
@@ -409,6 +410,146 @@ class TestACP(unittest.TestCase):
         self.assertTrue(any(p.endswith(".png") for p in found))
         self.assertTrue(any(p.endswith(".wav") for p in found))
         self.assertTrue(any(p.endswith(".mp4") for p in found))
+
+    def test_thought_level_acp_config_options_and_notice_filter(self) -> None:
+        cache_file = self.tmp / "accounts.json"
+        cache_file.write_text(json.dumps({
+            "user@example.com": {
+                "task_mode": True,
+                "task_mode_ids": ["fast", "deep"],
+                "thinking_levels": [
+                    {"value": "low", "name": "Low", "description": "Fast and efficient"},
+                    {"value": "medium", "name": "Medium", "description": "Balanced depth"},
+                    {"value": "high", "name": "High", "description": "Extra thorough"},
+                ],
+                "modes_catalog": [
+                    {"id": "auto", "label": "Auto", "model_name": "", "display_name": "Auto", "locked": False},
+                    {"id": "fast", "label": "Everyday help", "model_name": "Helium", "display_name": "Helium (Everyday help)", "locked": False},
+                    {"id": "deep", "label": "Deeper analysis", "model_name": "Neon", "display_name": "Neon (Deeper analysis)", "locked": False},
+                ],
+            }
+        }), encoding="utf-8")
+
+        sent: list[dict] = []
+
+        async def fake_send(msg: dict) -> None:
+            sent.append(msg)
+
+        async def flow() -> None:
+            await acp.handle({"id": 1, "method": "session/new", "params": {"cwd": str(self.ws)}})
+            sid = [m for m in sent if m.get("id") == 1][0]["result"]["sessionId"]
+            await acp.handle({"id": 2, "method": "session/set_config_option",
+                              "params": {"sessionId": sid, "configId": "model", "value": "chat:fast"}})
+            await acp.handle({"id": 3, "method": "session/set_config_option",
+                              "params": {"sessionId": sid, "configId": "thought_level", "value": "medium", "type": "select"}})
+            await acp.handle({"id": 4, "method": "session/set_config_option",
+                              "params": {"sessionId": sid, "configId": "thought_level", "value": "extreme"}})
+            await acp.handle({"id": 5, "method": "session/set_config_option",
+                              "params": {"sessionId": sid, "configId": "unknown_opt", "value": "low"}})
+            await acp.handle({"id": 6, "method": "session/set_config_option",
+                              "params": {"sessionId": "missing-sid", "configId": "thought_level", "value": "high"}})
+            await acp.handle({"id": 7, "method": "session/set_config_option",
+                              "params": {"sessionId": sid, "configId": "model", "value": "chat:auto"}})
+            await acp.handle({"id": 8, "method": "session/set_config_option",
+                              "params": {"sessionId": sid, "configId": "model", "value": "task:fast"}})
+            await acp.handle({"id": 9, "method": "session/set_model",
+                              "params": {"sessionId": sid, "modelId": "chat:deep"}})
+            acp.sessions.pop(sid, None)
+            await acp.handle({"id": 10, "method": "session/resume", "params": {"sessionId": sid, "cwd": str(self.ws)}})
+            await acp.handle({"id": 11, "method": "session/delete", "params": {"sessionId": sid}})
+
+        with mock.patch.object(config, "ACCOUNT_CACHE", cache_file), \
+             mock.patch.object(config, "effective_setting", return_value=("", "default")), \
+             mock.patch.object(config, "child_env", return_value={}), \
+             mock.patch.object(acp, "send", side_effect=fake_send):
+            asyncio.run(flow())
+
+        by_id = {m["id"]: m for m in sent if "id" in m}
+        opts_new = {o["id"]: o for o in by_id[1]["result"]["configOptions"]}
+        self.assertEqual(opts_new["model"]["currentValue"], "chat:auto")
+        self.assertEqual(opts_new["model"]["category"], "model")
+        self.assertEqual(
+            [o["value"] for o in opts_new["model"]["options"]],
+            ["chat:auto", "chat:fast", "chat:deep", "task:fast", "task:deep"],
+        )
+        self.assertNotIn("thought_level", opts_new)
+        opts_chat_fast = {o["id"]: o for o in by_id[2]["result"]["configOptions"]}
+        self.assertEqual(opts_chat_fast["model"]["currentValue"], "chat:fast")
+        self.assertEqual(opts_chat_fast["thought_level"]["currentValue"], "low")
+        self.assertEqual([o["value"] for o in opts_chat_fast["thought_level"]["options"]], ["low", "medium", "high"])
+        self.assertEqual({o["id"]: o for o in by_id[3]["result"]["configOptions"]}["thought_level"]["currentValue"], "medium")
+        self.assertEqual(by_id[4]["error"]["code"], -32602)
+        self.assertEqual(by_id[5]["error"]["code"], -32602)
+        self.assertEqual(by_id[6]["error"]["code"], -32602)
+        self.assertNotIn("thought_level", {o["id"] for o in by_id[7]["result"]["configOptions"]})
+        self.assertNotIn("thought_level", {o["id"] for o in by_id[8]["result"]["configOptions"]})
+        self.assertEqual(by_id[9]["result"], {})
+        updates = [m["params"]["update"] for m in sent if m.get("method") == "session/update"]
+        self.assertTrue(any(
+            u.get("sessionUpdate") == "config_option_update"
+            and {o["id"]: o["currentValue"] for o in u["configOptions"]} == {"model": "chat:deep", "thought_level": "medium"}
+            for u in updates
+        ))
+        opts_res = {o["id"]: o for o in by_id[10]["result"]["configOptions"]}
+        self.assertEqual(opts_res["model"]["currentValue"], "chat:deep")
+        self.assertEqual(opts_res["thought_level"]["currentValue"], "medium")
+
+        leg_sid = "legacy-fast-task"
+        (config.SESS_DIR / f"{leg_sid}.json").write_text(
+            json.dumps({"cwd": str(self.ws), "model": "fast", "started": True, "chat": "https://gemini.google.com/app/abc"}),
+            encoding="utf-8",
+        )
+        leg_sent: list[dict] = []
+
+        async def fake_leg_send(msg: dict) -> None:
+            leg_sent.append(msg)
+
+        async def leg_flow() -> None:
+            await acp.handle({"id": 1, "method": "session/resume", "params": {"sessionId": leg_sid, "cwd": str(self.ws)}})
+            await acp.handle({"id": 2, "method": "session/load", "params": {"sessionId": leg_sid, "cwd": str(self.ws)}})
+            await acp.handle({"id": 3, "method": "session/delete", "params": {"sessionId": leg_sid}})
+
+        with mock.patch.object(config, "ACCOUNT_CACHE", cache_file), \
+             mock.patch.object(config, "effective_setting", return_value=("", "default")), \
+             mock.patch.object(config, "child_env", return_value={}), \
+             mock.patch.object(acp, "send", side_effect=fake_leg_send):
+            asyncio.run(leg_flow())
+
+        leg_by_id = {m["id"]: m for m in leg_sent if "id" in m}
+        self.assertEqual(leg_by_id[1]["result"]["models"]["currentModelId"], "task:fast")
+        self.assertEqual({o["id"]: o for o in leg_by_id[1]["result"]["configOptions"]}["model"]["currentValue"], "task:fast")
+        self.assertNotIn("thought_level", {o["id"] for o in leg_by_id[1]["result"]["configOptions"]})
+        self.assertEqual(leg_by_id[2]["result"]["models"]["currentModelId"], "task:fast")
+
+        emitted: list[str] = []
+
+        async def capture_send(msg: dict) -> None:
+            emitted.append(msg["params"]["update"]["content"]["text"])
+
+        async def check_filter() -> None:
+            sink = acp.ACPSink("notice-test")
+            for ln in (
+                "[agy-gemini 23:45:00] Current Gemini conversation is in Chat mode and cannot switch to Task mode in place; continuing in the existing conversation (start a new thread to switch modes).",
+                '[agy-gemini 23:45:01] existing Task conversation does not offer "Auto"; continuing with Gemini Helium',
+                "[agy-gemini 23:45:02] thinking level: unavailable (missing) in this chat; continuing with current setting (medium applies to new chats)",
+                "[agy-gemini 23:45:03] thinking level: mode picker unavailable; keeping current setting (high applies to new chats)",
+                "[agy-gemini 23:45:04] thinking level: option 'high' unavailable (disabled); continuing with current setting",
+                "[agy-gemini 23:45:05] model: Gemini Helium",
+                "[agy-gemini 23:45:06] chat account: test@example.com",
+                "[agy-gemini 23:45:07] reusing open Gemini conversation tab",
+                "[agy-gemini 23:45:08] mode: Chat",
+                "[agy-gemini 23:45:09] thinking level: medium (Helium Medium)",
+            ):
+                await sink.progress(ln)
+
+        with mock.patch.object(acp, "send", side_effect=capture_send):
+            asyncio.run(check_filter())
+        self.assertEqual(len(emitted), 5)
+        self.assertIn("cannot switch to Task mode in place", emitted[0])
+        self.assertIn('does not offer "Auto"', emitted[1])
+        self.assertIn("thinking level: unavailable", emitted[2])
+        self.assertIn("thinking level: mode picker unavailable", emitted[3])
+        self.assertIn("thinking level: option 'high' unavailable", emitted[4])
 
 
 if __name__ == "__main__":
