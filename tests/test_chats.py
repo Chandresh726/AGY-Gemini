@@ -189,19 +189,28 @@ class TestChatsCleanup(unittest.TestCase):
             self.assertIn("10", argv)
             self.assertIsInstance(mock_popen.call_args.kwargs["stderr"], int)
 
-    def test_enqueue_stale_sessions_preserves_mtime_for_pruning(self) -> None:
+    def test_enqueue_stale_sessions_preserves_mtime_and_prunes_only_stale_empty(self) -> None:
         old_fp = self._write_session(
             "agyg-ancient",
             chat="https://gemini.google.com/app/1111222233334444",
             age_hours=200.0,
         )
+        fresh_empty = self._write_session("agyg-fresh-empty", chat=None, age_hours=0.0)
         orig_mtime = old_fp.stat().st_mtime
         res = chats.enqueue_stale_sessions(ttl_hours=24.0)
         self.assertEqual(res["queued"], 1)
         self.assertAlmostEqual(old_fp.stat().st_mtime, orig_mtime, delta=1.0)
-        # Because mtime was preserved (> 7 days), prune_empty_sessions can now remove it.
+        # Stale session that still owns a chat must be kept.
+        old_with_chat = self._write_session(
+            "agyg-old-chat",
+            chat="https://gemini.google.com/app/5555666677778888",
+            age_hours=200.0,
+        )
+        # Because mtime was preserved (> 7 days), prune_empty_sessions removes only the stale chatless file.
         self.assertEqual(chats.prune_empty_sessions(max_age_days=7.0), 1)
         self.assertFalse(old_fp.exists())
+        self.assertTrue(old_with_chat.exists())
+        self.assertTrue(fresh_empty.exists())
 
     def test_drain_dead_letters_after_max_attempts_and_cli_retry(self) -> None:
         url = "https://gemini.google.com/app/dddddddddddddddd"

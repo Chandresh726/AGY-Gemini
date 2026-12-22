@@ -1,4 +1,4 @@
-"""Tests for agy_gemini.runner and agy_gemini.acp using tests/fake_bridge.py."""
+"""Tests for agy_gemini.runtime.runner using tests/fake_bridge.py."""
 
 from __future__ import annotations
 
@@ -8,13 +8,16 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import tests  # noqa: F401
+from agy_gemini.browser import chrome
+from agy_gemini.cli.main import TerminalSink
 from agy_gemini.core import config
-from agy_gemini.runtime import acp, runner
+from agy_gemini.runtime import runner
 
 FAKE_BRIDGE = [sys.executable, str(Path(__file__).with_name("fake_bridge.py"))]
 
@@ -43,14 +46,7 @@ class RecordingSink(runner.Sink):
         self.failures.append((code, hint, stderr_tail, partial))
 
 
-class TestRunnerAndACP(unittest.TestCase):
-    def test_quota_error_preserves_gemini_message(self) -> None:
-        sink = acp.ACPSink("quota-test")
-        message = "Neon has reached its Gemini usage limit. Limit resets 20 Dec, 4:38 pm"
-        asyncio.run(sink.failed(runner.USAGE_LIMIT_EXIT, "Gemini usage limit reached.",
-                                [f"[agy-gemini 16:30:00] error: {message}"], ""))
-        self.assertEqual(sink.error_message, message)
-
+class TestRunner(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="agyg-run-"))
         self.ws = self.tmp / "ws"
@@ -266,135 +262,44 @@ class TestRunnerAndACP(unittest.TestCase):
         m_stop.assert_called_once()
         self.assertFalse(flag.exists())
 
-    def test_acp_helpers_and_protocol_handlers(self) -> None:
-        preserved = acp.prompt_text([
-            {"type": "text", "text": "<client_instructions>\nrules\n</client_instructions>\n<user_request>Real request</user_request>"},
-            {"type": "resource_link", "uri": "file:///a.py"},
-        ])
-        self.assertIn("<client_instructions>", preserved)
-        self.assertIn("<user_request>Real request</user_request>\n\n(see file:///a.py)", preserved)
+    def test_runner_cancel_marks_cancelled_and_stops_web_ui(self) -> None:
+        with mock.patch.object(config, "CANCEL_DIR", self.tmp / "cancelled"), \
+             mock.patch.object(config, "ACTIVE_TABS_DIR", self.tmp / "active-tabs"):
+            sess = runner.Session(id="agyg-runner-c1", cwd=str(self.ws))
+            sess.chat = "https://gemini.google.com/app/1234567890ab"
+            proc = mock.Mock(pid=999999, returncode=None)
+            sess.proc = proc
+            sess.run_key = "acp-run-c1"
+            config.register_active_tab(sess.run_key, "TGT-1")
 
-        title, locs = acp.tool_title({"tool": "read_file", "args": {"path": "/workspace/a.py"}})
-        self.assertEqual(title, "read_file /workspace/a.py")
-        self.assertEqual(locs, [{"path": "/workspace/a.py"}])
+            stopped = threading.Event()
 
-        _, win_locs = acp.tool_title({"tool": "read_file", "args": {"path": r"C:\Users\demo\a.py"}})
-        self.assertEqual(win_locs, [{"path": r"C:\Users\demo\a.py"}])
+            def _fake_stop(chat_url, target_id=""):
+                stopped.set()
+                return 1
 
-        diff = acp.tool_content({"tool": "edit_file", "args": {"path": "/workspace/a.py", "old_string": "a", "new_string": "b"}})
-        self.assertEqual(diff[0]["type"], "diff")
+            with mock.patch.object(chrome, "stop_chat_tabs", side_effect=_fake_stop) as m_stop, \
+                 mock.patch.object(runner.winplat, "kill_tree") as m_kill:
+                runner.cancel(sess)
+                stopped.wait(timeout=2.0)
 
-        sent: list[dict] = []
+            self.assertTrue(sess.cancelled)
+            self.assertTrue(config.is_session_cancelled(sess.id))
+            m_kill.assert_called_once_with(999999)
+            m_stop.assert_called_once_with(chat_url=sess.chat, target_id="TGT-1")
 
-        async def fake_send(msg: dict) -> None:
-            sent.append(msg)
+            # Subsequent close_tab() must not issue a duplicate Stop CDP call
+            with mock.patch.object(chrome, "stop_chat_tabs") as m_stop2, \
+                 mock.patch.object(chrome, "close_chat_tabs", return_value=1):
+                runner.close_tab(sess)
+            m_stop2.assert_not_called()
 
-        async def flow() -> None:
-            await acp.handle({"id": 1, "method": "initialize", "params": {}})
-            await acp.handle({"id": 2, "method": "session/new", "params": {"cwd": str(self.ws)}})
-            sid = [m for m in sent if m.get("id") == 2][0]["result"]["sessionId"]
-            await acp.ACPSink(sid).progress("[progress] Line one\\nLine two")
-            await acp.ACPSink(sid).progress("[agy-gemini 22:00:00] q1: opening a new chat for /ws")
-            await acp.ACPSink(sid).progress("[agy-gemini 22:00:01] rolling over to a fresh thread")
-            await acp.ACPSink(sid).update("Checking auth flow next...")
-            await acp.handle({"id": 3, "method": "session/set_model", "params": {"sessionId": sid, "modelId": "code"}})
-            await acp.handle({"id": 4, "method": "session/prompt", "params": {
-                "sessionId": sid, "prompt": [{"type": "text", "text": "Ping ACP"}]}})
-            await acp.handle({"id": 5, "method": "unknown/method", "params": {}})
-            await acp.handle({"id": 6, "method": "session/new", "params": {"sessionId": "../bad"}})
-
-        with mock.patch.object(acp, "send", side_effect=fake_send), \
-             mock.patch.object(acp, "_ensure_server_running", return_value=True), \
-             mock.patch.dict(os.environ, {"AGY_FAKE_MODE": "answer", "AGY_FAKE_ACTIVITY": "",
-                                          "AGY_GEMINI_ACTIVITY": str(self.activity)}), \
-             mock.patch.object(config, "BRIDGE_CMD", FAKE_BRIDGE), \
-             mock.patch.object(runner, "close_tab"):
-            asyncio.run(flow())
-
-        by_id = {m["id"]: m for m in sent if "id" in m}
-        self.assertEqual(by_id[1]["result"]["agentInfo"]["name"], "agy-gemini")
-        self.assertEqual(by_id[3]["result"], {})
-        self.assertEqual(by_id[4]["result"]["stopReason"], "end_turn")
-        self.assertEqual(by_id[5]["error"]["code"], -32601)
-        self.assertEqual(by_id[6]["error"]["code"], -32602)
-        updates = [m["params"]["update"] for m in sent if m.get("method") == "session/update"]
-        self.assertTrue(any(u["sessionUpdate"] == "agent_thought_chunk" and u["content"]["text"] == "Line one\nLine two\n\n"
-                            for u in updates))
-        self.assertFalse(any(u["sessionUpdate"] == "agent_thought_chunk" and "opening a new chat" in u["content"]["text"]
-                             for u in updates))
-        self.assertTrue(any(u["sessionUpdate"] == "agent_thought_chunk" and "rolling over" in u["content"]["text"]
-                            for u in updates))
-        self.assertTrue(any(u["sessionUpdate"] == "agent_message_chunk" and "Checking auth flow next..." in u["content"]["text"]
-                            for u in updates))
-        self.assertTrue(any(u["sessionUpdate"] == "agent_message_chunk" and "Ping ACP" in u["content"]["text"]
-                            for u in updates))
-
-        # Bridge failures must return a JSON-RPC error so T3 marks the run failed instead of completed.
-        fail_sent: list[dict] = []
-
-        async def fake_fail_send(msg: dict) -> None:
-            fail_sent.append(msg)
-
-        async def fail_flow() -> None:
-            await acp.handle({"id": 10, "method": "session/new", "params": {"cwd": str(self.ws)}})
-            fsid = [m for m in fail_sent if m.get("id") == 10][0]["result"]["sessionId"]
-            await acp.handle({"id": 11, "method": "session/prompt", "params": {
-                "sessionId": fsid, "prompt": [{"type": "text", "text": "Trigger failure"}]}})
-
-        with mock.patch.object(acp, "send", side_effect=fake_fail_send), \
-             mock.patch.object(acp, "_ensure_server_running", return_value=True), \
-             mock.patch.dict(os.environ, {"AGY_FAKE_MODE": "fail", "AGY_FAKE_EXIT": "1",
-                                          "AGY_GEMINI_ACTIVITY": str(self.activity)}), \
-             mock.patch.object(config, "BRIDGE_CMD", FAKE_BRIDGE), \
-             mock.patch.object(runner, "close_tab"):
-            asyncio.run(fail_flow())
-        fail_reply = {m["id"]: m for m in fail_sent if "id" in m}[11]
-        self.assertIn("error", fail_reply)
-        self.assertEqual(fail_reply["error"]["code"], -32000)
-        self.assertIn("Bridge failed (exit 1", fail_reply["error"]["message"])
-        # Error body must not be duplicated into agent_message_chunk (only partial text if any).
-        fail_chunks = [
-            m["params"]["update"]["content"]["text"]
-            for m in fail_sent
-            if m.get("method") == "session/update"
-            and m["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
-        ]
-        self.assertFalse(any("Bridge failed" in c for c in fail_chunks))
-
-        # Prompt text preserves T3 harness tags (<t3_code_instructions>, <pull_request_linking>, <runtime_info>).
-        raw_prompt = [
-            {"type": "text", "text": (
-                "<t3_code_instructions>T3 Code interaction mode: Default</t3_code_instructions>\n"
-                "<runtime_info>harness info</runtime_info>\n"
-                "<pull_request_linking>link_pull_request</pull_request_linking>\n"
-                "Fix the bug"
-            )}
-        ]
-        cleaned = acp.prompt_text(raw_prompt)
-        self.assertIn("Fix the bug", cleaned)
-        self.assertIn("link_pull_request", cleaned)
-        self.assertIn("harness info", cleaned)
-        self.assertIn("<t3_code_instructions>", cleaned)
-
-        # /new escape hatch strips leading /new cleanly
+    def test_extract_new_chat_command_and_terminal_sink_progress(self) -> None:
         self.assertEqual(runner.extract_new_chat_command("/new start fresh"), (True, "start fresh"))
         self.assertEqual(runner.extract_new_chat_command("  /new\npivot topic"), (True, "pivot topic"))
         self.assertEqual(runner.extract_new_chat_command("normal question"), (False, "normal question"))
-
-        # ACP image blocks and file:// image resource_links are converted to attachment markers
-        import base64 as _b64
-        png_b64 = _b64.b64encode(b"\x89PNG\r\n\x1a\n").decode("ascii")
-        img_file = self.tmp / "diagram.png"
-        img_file.write_bytes(b"\x89PNG\r\n\x1a\n")
-        img_prompt = acp.prompt_text([
-            {"type": "text", "text": "Look at this"},
-            {"type": "image", "data": png_b64, "mimeType": "image/png"},
-            {"type": "resource_link", "uri": img_file.as_uri(), "mimeType": "image/png"},
-        ])
-        self.assertIn("Look at this", img_prompt)
-        self.assertIn("[Attached image ", img_prompt)
-        self.assertIn('is saved at:', img_prompt)
-        self.assertIn("diagram.png", img_prompt)
+        # TerminalSink must handle phase="progress" records from tail_activity without raising.
+        asyncio.run(TerminalSink().tool_progress({"id": "t1", "tool": "run_command", "preview": "working..."}))
 
 
 if __name__ == "__main__":

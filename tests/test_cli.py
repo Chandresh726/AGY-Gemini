@@ -14,7 +14,7 @@ from agy_gemini.core import config
 
 
 class TestCLIDoctor(unittest.TestCase):
-    def test_help_and_version(self) -> None:
+    def test_cli_help_version_and_unknown_command(self) -> None:
         buf = io.StringIO()
         with redirect_stdout(buf):
             rc = cli.main(["--help"])
@@ -34,7 +34,6 @@ class TestCLIDoctor(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("config", buf.getvalue().lower())
 
-    def test_unknown_command_fails_cleanly(self) -> None:
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             rc = cli.main(["definitely-not-a-command"])

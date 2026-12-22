@@ -1,4 +1,4 @@
-"""Tests for browser.usage, runtime.commands, ACP /usage interception, HTTP /usage route, and CLI usage."""
+"""Tests for browser.usage parsing, cache fallback, HTTP /usage route, and CLI usage."""
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ import tests  # noqa: F401
 from agy_gemini.browser import usage
 from agy_gemini.cli import commands as cli_commands
 from agy_gemini.core import config
-from agy_gemini.runtime import acp, commands, runner
 
 SAMPLE_GEMINI_USAGE_TEXT = """\
 Usage limits
@@ -125,73 +124,6 @@ class TestUsageParsingAndFormatting(unittest.TestCase):
         self.assertIn("Gemini Usage Limits (PRO)", txt)
         self.assertIn("Current usage", txt)
         self.assertIn("Weekly limit", txt)
-
-
-class TestACPSlashCommands(unittest.TestCase):
-    def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="agyg-cmd-"))
-        self.ws = self.tmp / "ws"
-        self.ws.mkdir()
-
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
-    def test_registry_advertises_new_and_usage(self) -> None:
-        advertised = commands.available_commands_payload()
-        names = [c["name"] for c in advertised]
-        self.assertIn("new", names)
-        self.assertIn("usage", names)
-        usage_entry = next(c for c in advertised if c["name"] == "usage")
-        self.assertIn("input", usage_entry)
-
-    def test_match_local_command_distinguishes_forwarded_vs_local(self) -> None:
-        self.assertIsNone(commands.match_local_command("/new hello"))
-        self.assertIsNone(commands.match_local_command("hello /usage"))
-        self.assertIsNone(commands.match_local_command("/unknown"))
-
-        m1 = commands.match_local_command("/usage")
-        self.assertIsNotNone(m1)
-        assert m1 is not None
-        self.assertEqual(m1[0].name, "usage")
-        self.assertEqual(m1[1], "")
-
-        m2 = commands.match_local_command("  /USAGE refresh  ")
-        self.assertIsNotNone(m2)
-        assert m2 is not None
-        self.assertEqual(m2[0].name, "usage")
-        self.assertEqual(m2[1], "refresh")
-
-    def test_acp_session_prompt_intercepts_usage_without_ai_turn(self) -> None:
-        sent: list[dict] = []
-
-        async def fake_send(msg: dict) -> None:
-            sent.append(msg)
-
-        snap = usage.parse_usage_text(SAMPLE_GEMINI_USAGE_TEXT, account="user@example.com")
-        sid = "agyg-usage-test1"
-        sess = runner.Session(id=sid, cwd=str(self.ws), model="deep")
-        acp.sessions[sid] = sess
-        self.addCleanup(lambda: acp.sessions.pop(sid, None))
-
-        with mock.patch.object(acp, "send", side_effect=fake_send), \
-             mock.patch.object(usage, "fetch_usage", return_value=snap) as fetch_mock, \
-             mock.patch.object(runner, "run_turn") as run_turn_mock, \
-             mock.patch.object(acp, "_ensure_server_running") as srv_mock:
-            asyncio.run(acp.handle({
-                "id": 42,
-                "method": "session/prompt",
-                "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "/usage refresh"}]},
-            }))
-
-        fetch_mock.assert_called_once_with(force_refresh=True, ensure_running=True)
-        run_turn_mock.assert_not_called()
-        srv_mock.assert_not_called()
-
-        chunks = [m for m in sent if m.get("method") == "session/update" and m["params"]["update"]["sessionUpdate"] == "agent_message_chunk"]
-        self.assertEqual(len(chunks), 1)
-        self.assertIn("32%", chunks[0]["params"]["update"]["content"]["text"])
-        replies = [m for m in sent if m.get("id") == 42]
-        self.assertEqual(replies[0]["result"], {"stopReason": "end_turn"})
 
 
 class TestUsageHTTPAndCLI(unittest.TestCase):

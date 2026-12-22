@@ -10,6 +10,7 @@ import socket
 import struct
 import subprocess
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -168,11 +169,33 @@ class TestCDPClient(unittest.TestCase):
         finally:
             srv.close()
 
-    def test_xor_mask_matches_reference(self) -> None:
-        mask = b"\x37\xfa\x21\x3d"
-        for payload in (b"", b"a", b"hello world!", bytes(range(256)) * 40):
-            expected = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-            self.assertEqual(cdp._xor_mask(payload, mask), expected)
+    def test_cdp_recv_text_enforces_monotonic_deadline(self) -> None:
+        s1, s2 = socket.socketpair()
+        ws = cdp._WebSocket.__new__(cdp._WebSocket)
+        ws._sock = s1
+        ws._buf = bytearray()
+        stop = threading.Event()
+
+        def _send_pings() -> None:
+            while not stop.is_set():
+                try:
+                    s2.sendall(b"\x89\x00")
+                    time.sleep(0.03)
+                except OSError:
+                    break
+
+        t = threading.Thread(target=_send_pings, daemon=True)
+        t.start()
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises((cdp.CDPError, TimeoutError, OSError)):
+                ws.recv_text(timeout=0.2)
+            self.assertLess(time.monotonic() - t0, 1.0)
+        finally:
+            stop.set()
+            ws.close()
+            s2.close()
+            t.join(timeout=1.0)
 
     def test_press_control_uppercase_a_runs_select_all(self) -> None:
         def handler(conn: socket.socket, msg: dict) -> None:

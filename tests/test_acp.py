@@ -1,0 +1,382 @@
+"""Tests for agy_gemini.runtime.acp (ACP protocol, ACPSink, history replay, slash commands, and media attachments)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import tests  # noqa: F401
+from agy_gemini.browser import usage
+from agy_gemini.core import config
+from agy_gemini.runtime import acp, bridge, commands, runner
+
+FAKE_BRIDGE = [sys.executable, str(Path(__file__).with_name("fake_bridge.py"))]
+
+SAMPLE_USAGE_TEXT = (
+    "Usage limits\nPRO\nCurrent usage\n32% used\nResets at 9:38 pm\n"
+    "Weekly limit\nResets on 26 Dec at 2:38 pm\n15% used\n"
+)
+
+
+class TestACP(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+        self.ws = self.tmp / "ws"
+        self.ws.mkdir()
+        self.cache_dir = self.tmp / "cache"
+        self.sess_dir = self.cache_dir / "sessions"
+        self.sess_dir.mkdir(parents=True, exist_ok=True)
+        self.activity = self.tmp / "activity.jsonl"
+        self.activity.write_text("", encoding="utf-8")
+        acp.sessions.clear()
+        acp._client_info.clear()
+        acp._client_capabilities.clear()
+        self._patches = [
+            mock.patch.object(config, "CACHE_DIR", self.cache_dir),
+            mock.patch.object(config, "SESS_DIR", self.sess_dir),
+            mock.patch.object(config, "DELETE_QUEUE_FILE", self.cache_dir / "delete-queue.json"),
+            mock.patch.object(config, "DELETE_FAILED_FILE", self.cache_dir / "delete-failed.json"),
+            mock.patch("agy_gemini.browser.chrome.prewarm_tab", return_value=False),
+        ]
+        for p in self._patches:
+            p.start()
+
+    def tearDown(self) -> None:
+        acp.sessions.clear()
+        for p in reversed(self._patches):
+            p.stop()
+        self._td.cleanup()
+
+    def test_acp_protocol_prompt_and_failure_handling(self) -> None:
+        sent: list[dict] = []
+
+        async def fake_send(msg: dict) -> None:
+            sent.append(msg)
+
+        async def flow() -> None:
+            await acp.handle({"id": 1, "method": "initialize", "params": {}})
+            await acp.handle({"id": 2, "method": "session/new", "params": {"cwd": str(self.ws)}})
+            sid = [m for m in sent if m.get("id") == 2][0]["result"]["sessionId"]
+            await acp.ACPSink(sid).progress("[progress] Line one\\nLine two")
+            await acp.ACPSink(sid).progress("[agy-gemini 22:00:00] q1: opening a new chat for /ws")
+            await acp.ACPSink(sid).progress("[agy-gemini 22:00:01] rolling over to a fresh thread")
+            await acp.ACPSink(sid).update("Checking auth flow next...")
+            await acp.handle({"id": 3, "method": "session/set_model", "params": {"sessionId": sid, "modelId": "code"}})
+            await acp.handle({"id": 4, "method": "session/prompt", "params": {
+                "sessionId": sid, "prompt": [{"type": "text", "text": "Ping ACP"}]}})
+            await acp.handle({"id": 5, "method": "unknown/method", "params": {}})
+            await acp.handle({"id": 6, "method": "session/new", "params": {"sessionId": "../bad"}})
+
+        with mock.patch.object(acp, "send", side_effect=fake_send), \
+             mock.patch.object(acp, "_ensure_server_running", return_value=True), \
+             mock.patch.dict(os.environ, {"AGY_FAKE_MODE": "answer", "AGY_FAKE_ACTIVITY": "",
+                                          "AGY_GEMINI_ACTIVITY": str(self.activity)}), \
+             mock.patch.object(config, "BRIDGE_CMD", FAKE_BRIDGE), \
+             mock.patch.object(runner, "close_tab"):
+            asyncio.run(flow())
+
+        by_id = {m["id"]: m for m in sent if "id" in m}
+        self.assertEqual(by_id[1]["result"]["agentInfo"]["name"], "agy-gemini")
+        self.assertEqual(by_id[3]["result"], {})
+        self.assertEqual(by_id[4]["result"]["stopReason"], "end_turn")
+        self.assertEqual(by_id[5]["error"]["code"], -32601)
+        self.assertEqual(by_id[6]["error"]["code"], -32602)
+        updates = [m["params"]["update"] for m in sent if m.get("method") == "session/update"]
+        self.assertTrue(any(u["sessionUpdate"] == "agent_thought_chunk" and u["content"]["text"] == "Line one\nLine two\n\n" for u in updates))
+        self.assertFalse(any(u["sessionUpdate"] == "agent_thought_chunk" and "opening a new chat" in u["content"]["text"] for u in updates))
+        self.assertTrue(any(u["sessionUpdate"] == "agent_thought_chunk" and "rolling over" in u["content"]["text"] for u in updates))
+        self.assertTrue(any(u["sessionUpdate"] == "agent_message_chunk" and "Checking auth flow next..." in u["content"]["text"] for u in updates))
+        self.assertTrue(any(u["sessionUpdate"] == "agent_message_chunk" and "Ping ACP" in u["content"]["text"] for u in updates))
+
+        # Bridge failure returns JSON-RPC error -32000 without duplicating error into agent_message_chunk.
+        fail_sent: list[dict] = []
+
+        async def fake_fail_send(msg: dict) -> None:
+            fail_sent.append(msg)
+
+        async def fail_flow() -> None:
+            await acp.handle({"id": 10, "method": "session/new", "params": {"cwd": str(self.ws)}})
+            fsid = [m for m in fail_sent if m.get("id") == 10][0]["result"]["sessionId"]
+            await acp.handle({"id": 11, "method": "session/prompt", "params": {
+                "sessionId": fsid, "prompt": [{"type": "text", "text": "Trigger failure"}]}})
+
+        with mock.patch.object(acp, "send", side_effect=fake_fail_send), \
+             mock.patch.object(acp, "_ensure_server_running", return_value=True), \
+             mock.patch.dict(os.environ, {"AGY_FAKE_MODE": "fail", "AGY_FAKE_EXIT": "1",
+                                          "AGY_GEMINI_ACTIVITY": str(self.activity)}), \
+             mock.patch.object(config, "BRIDGE_CMD", FAKE_BRIDGE), \
+             mock.patch.object(runner, "close_tab"):
+            asyncio.run(fail_flow())
+        fail_reply = {m["id"]: m for m in fail_sent if "id" in m}[11]
+        self.assertEqual(fail_reply["error"]["code"], -32000)
+        self.assertIn("Bridge failed (exit 1", fail_reply["error"]["message"])
+        fail_chunks = [
+            m["params"]["update"]["content"]["text"]
+            for m in fail_sent
+            if m.get("method") == "session/update" and m["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+        ]
+        self.assertFalse(any("Bridge failed" in c for c in fail_chunks))
+
+        # Quota error preserves Gemini's exact reset message.
+        qsink = acp.ACPSink("quota-test")
+        msg = "Neon has reached its Gemini usage limit. Limit resets 20 Dec, 4:38 pm"
+        asyncio.run(qsink.failed(runner.USAGE_LIMIT_EXIT, "Gemini usage limit reached.", [f"[agy-gemini 16:30:00] error: {msg}"], ""))
+        self.assertEqual(qsink.error_message, msg)
+
+    def test_acp_session_lifecycle_title_list_plan_close_delete(self) -> None:
+        sent: list[dict] = []
+
+        async def fake_send(msg: dict) -> None:
+            sent.append(msg)
+
+        async def flow() -> None:
+            await acp.handle({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "zed-editor"}, "clientCapabilities": {}}})
+            await acp.handle({"id": 2, "method": "session/new", "params": {"cwd": str(self.ws)}})
+            sid_generic = [m for m in sent if m.get("id") == 2][0]["result"]["sessionId"]
+            self.assertEqual(acp.sessions[sid_generic].client_kind, "zed-editor")
+
+            await acp.handle({
+                "id": 3, "method": "initialize",
+                "params": {"clientInfo": {"name": "t3-code"}, "clientCapabilities": {"terminal": True, "fs": {"readTextFile": True}, "elicitation": {"form": {}}}},
+            })
+            await acp.handle({
+                "id": 4, "method": "session/new",
+                "params": {"cwd": str(self.ws), "mcpServers": [{"type": "http", "name": "t3-code", "url": "http://127.0.0.1:9/mcp"}]},
+            })
+            sid_t3 = [m for m in sent if m.get("id") == 4][0]["result"]["sessionId"]
+            self.assertEqual(acp.sessions[sid_t3].client_kind, "t3-code")
+            self.assertEqual(len(acp.sessions[sid_t3].mcp_servers), 1)
+
+            await acp.handle({"id": 5, "method": "session/set_title", "params": {"sessionId": sid_t3, "title": "My Plan"}})
+            await acp.handle({"id": 7, "method": "session/list", "params": {"cwd": str(self.ws)}})
+            await acp.ACPSink(sid_t3).tool_start({
+                "id": 99, "tool": "update_plan",
+                "args": {"entries": [{"content": "Step 1", "status": "in_progress", "priority": "high"}]},
+            })
+            await acp.handle({"id": 8, "method": "session/close", "params": {"sessionId": sid_t3}})
+            await acp.handle({"id": 9, "method": "session/delete", "params": {"sessionId": sid_t3}})
+
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3CODE_", "T3_ACP_MCP_"))}
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+             mock.patch.object(acp, "send", side_effect=fake_send), \
+             mock.patch.object(acp, "_sync_bridge"):
+            asyncio.run(flow())
+
+        by_id = {m["id"]: m for m in sent if "id" in m}
+        caps = by_id[1]["result"]["agentCapabilities"]
+        self.assertTrue(caps["mcpCapabilities"]["http"])
+        self.assertTrue(caps["promptCapabilities"]["audio"])
+        for cap_key in ("list", "close", "delete", "title"):
+            self.assertIn(cap_key, caps["sessionCapabilities"])
+
+        self.assertNotIn("modes", by_id[4]["result"])
+        updates = [m["params"]["update"] for m in sent if m.get("method") == "session/update"]
+        self.assertTrue(any(u.get("sessionUpdate") == "available_commands_update" for u in updates))
+        self.assertTrue(any(u.get("sessionUpdate") == "session_info_update" and u.get("title") == "My Plan" for u in updates))
+        self.assertTrue(any(u.get("sessionUpdate") == "plan" and u["entries"][0]["content"] == "Step 1" for u in updates))
+        self.assertFalse(any(u.get("sessionUpdate") == "agent_thought_chunk" and "[plan]" in u["content"]["text"] for u in updates))
+        self.assertTrue(any(item.get("title") == "My Plan" for item in by_id[7]["result"]["sessions"]))
+
+    def test_acp_tool_ui_locations_diffs_progress_and_terminal(self) -> None:
+        title, locs = acp.tool_title({"tool": "read_file", "args": {"path": "C:/repo/app.py", "offset": 42, "limit": 50}})
+        self.assertIn("read_file", title)
+        self.assertEqual(locs, [{"path": "C:/repo/app.py", "line": 42}])
+
+        # Boolean offset is ignored rather than coerced to line 1.
+        _, bool_locs = acp.tool_title({"tool": "read_file", "args": {"path": "C:/repo/app.py", "offset": True}})
+        self.assertEqual(bool_locs, [{"path": "C:/repo/app.py"}])
+
+        # edit_file and write_file diffs (overwrite vs create).
+        self.assertEqual(
+            acp.tool_content({"tool": "edit_file", "args": {"path": "/ws/a.py", "old_string": "a", "new_string": "b"}}),
+            [{"type": "diff", "path": "/ws/a.py", "oldText": "a", "newText": "b"}],
+        )
+        self.assertEqual(
+            acp.tool_content({"tool": "write_file", "args": {"path": "C:/repo/app.py", "content": "new\n"}, "old_text": "old\n"}),
+            [{"type": "diff", "path": "C:/repo/app.py", "oldText": "old\n", "newText": "new\n"}],
+        )
+        self.assertEqual(
+            acp.tool_content({"tool": "write_file", "args": {"path": "C:/repo/new.py", "content": "fresh\n"}}),
+            [{"type": "diff", "path": "C:/repo/new.py", "oldText": None, "newText": "fresh\n"}],
+        )
+
+        # ACPSink.tool_progress emits text/terminal updates and tool_end preserves terminal content.
+        sent: list[dict] = []
+
+        async def fake_send(msg: dict) -> None:
+            sent.append(msg)
+
+        async def _run() -> None:
+            sink = acp.ACPSink("agyg-prog1")
+            await sink.tool_progress({"id": "c1", "tool": "run_command", "preview": "compiling..."})
+            await sink.tool_progress({"id": "c1", "tool": "run_command", "terminal_id": "term-9"})
+            await sink.tool_end({"id": "c1", "tool": "run_command", "ok": True, "preview": "[exit code 0]\nhi"})
+            await sink.tool_end({"id": "c2", "tool": "run_command", "ok": True, "preview": "[exit code 0]\nok"})
+
+        with mock.patch.object(acp, "send", side_effect=fake_send):
+            asyncio.run(_run())
+        updates = [m["params"]["update"] for m in sent]
+        self.assertEqual(updates[0]["content"], [{"type": "content", "content": {"type": "text", "text": "compiling..."}}])
+        self.assertEqual(updates[1]["content"], [{"type": "terminal", "terminalId": "term-9"}])
+        self.assertNotIn("content", updates[2])
+        self.assertIn("content", updates[3])
+
+    def test_acp_session_load_history_replay_security_and_active_guard(self) -> None:
+        state_dir = self.ws / config.STATE_FOLDER
+        (state_dir / "questions").mkdir(parents=True, exist_ok=True)
+        (state_dir / "answers").mkdir(parents=True, exist_ok=True)
+        (self.ws / "secret.md").write_text("TOP SECRET", encoding="utf-8")
+        (state_dir / "questions" / "q1.md").write_text("What is 2+2?\n", encoding="utf-8")
+        (state_dir / "answers" / "q1.md").write_text("4\n", encoding="utf-8")
+        s = runner.Session(id="agyg-hist1", cwd=str(self.ws), started=True, qids=["../../secret", "q1"])
+        s.save()
+
+        sent_load: list[dict] = []
+        sent_resume: list[dict] = []
+
+        async def cap_load(msg: dict) -> None:
+            sent_load.append(msg)
+
+        async def cap_resume(msg: dict) -> None:
+            sent_resume.append(msg)
+
+        with mock.patch.object(acp, "send", side_effect=cap_load), mock.patch.object(acp, "_sync_bridge"):
+            asyncio.run(acp.handle({"id": 10, "method": "session/load", "params": {"sessionId": "agyg-hist1", "cwd": str(self.ws)}}))
+
+        texts = [
+            (m["params"]["update"].get("sessionUpdate"), (m["params"]["update"].get("content") or {}).get("text"))
+            for m in sent_load
+            if m.get("method") == "session/update" and m["params"]["update"].get("sessionUpdate") in ("user_message_chunk", "agent_message_chunk")
+        ]
+        self.assertEqual(texts, [("user_message_chunk", "What is 2+2?"), ("agent_message_chunk", "4")])
+        reply_idx = next(i for i, m in enumerate(sent_load) if m.get("id") == 10)
+        user_idx = next(i for i, m in enumerate(sent_load) if m.get("method") == "session/update" and m["params"]["update"].get("sessionUpdate") == "user_message_chunk")
+        self.assertLess(user_idx, reply_idx)
+
+        # session/resume does not replay history.
+        with mock.patch.object(acp, "send", side_effect=cap_resume), mock.patch.object(acp, "_sync_bridge"):
+            asyncio.run(acp.handle({"id": 11, "method": "session/resume", "params": {"sessionId": "agyg-hist1", "cwd": str(self.ws)}}))
+        self.assertNotIn("user_message_chunk", [m["params"]["update"].get("sessionUpdate") for m in sent_resume if m.get("method") == "session/update"])
+
+        # session/load skips replay when s.proc is active.
+        acp.sessions["agyg-hist1"].proc = mock.Mock()
+        sent_active: list[dict] = []
+
+        async def cap_active(msg: dict) -> None:
+            sent_active.append(msg)
+
+        with mock.patch.object(acp, "send", side_effect=cap_active), mock.patch.object(acp, "_sync_bridge"):
+            asyncio.run(acp.handle({"id": 12, "method": "session/load", "params": {"sessionId": "agyg-hist1", "cwd": str(self.ws)}}))
+        self.assertNotIn("user_message_chunk", [m["params"]["update"].get("sessionUpdate") for m in sent_active if m.get("method") == "session/update"])
+
+    def test_acp_session_cancel_aborts_pending_client_rpc(self) -> None:
+        async def _run() -> None:
+            with mock.patch.object(acp, "send", new=mock.AsyncMock()), \
+                 mock.patch.object(config, "mark_session_cancelled"):
+                task = asyncio.create_task(
+                    acp.call_client("session/request_permission", {"sessionId": "agyg-canc1"}, timeout=30.0)
+                )
+                await asyncio.sleep(0.05)
+                await acp.handle({"method": "session/cancel", "params": {"sessionId": "agyg-canc1"}})
+                with self.assertRaises(RuntimeError) as ctx:
+                    await task
+                self.assertIn("cancelled", str(ctx.exception).lower())
+
+        asyncio.run(_run())
+
+    def test_acp_slash_commands_registry_status_and_usage_interception(self) -> None:
+        advertised = commands.available_commands_payload()
+        names = [c["name"] for c in advertised]
+        for expected in ("new", "usage", "status"):
+            self.assertIn(expected, names)
+
+        self.assertIsNone(commands.match_local_command("/new hello"))
+        self.assertIsNone(commands.match_local_command("hello /usage"))
+        self.assertIsNone(commands.match_local_command("/unknown"))
+        m = commands.match_local_command("  /USAGE refresh  ")
+        self.assertIsNotNone(m)
+        assert m is not None
+        self.assertEqual((m[0].name, m[1]), ("usage", "refresh"))
+
+        # /status returns session + health summary without calling Gemini.
+        st_cmd, st_args = commands.match_local_command("/status") or (None, "")
+        assert st_cmd is not None and st_cmd.handler is not None
+        s = runner.Session(id="agyg-stat1", cwd=str(self.ws), model="deep", chat="https://gemini.google.com/app/1111222233334444", chat_turns=4)
+        with mock.patch.object(config, "http_health_ok", return_value=True):
+            status_out = asyncio.run(st_cmd.handler(s, st_args))
+        self.assertIn("agyg-stat1", status_out)
+        self.assertIn("4 / 30", status_out)
+        self.assertIn("healthy", status_out)
+
+        # /usage refresh is intercepted in session/prompt without starting an AI turn.
+        sent: list[dict] = []
+
+        async def fake_send(msg: dict) -> None:
+            sent.append(msg)
+
+        snap = usage.parse_usage_text(SAMPLE_USAGE_TEXT, account="user@example.com")
+        acp.sessions["agyg-usage1"] = runner.Session(id="agyg-usage1", cwd=str(self.ws), model="deep")
+        with mock.patch.object(acp, "send", side_effect=fake_send), \
+             mock.patch.object(usage, "fetch_usage", return_value=snap) as fetch_mock, \
+             mock.patch.object(runner, "run_turn") as run_turn_mock, \
+             mock.patch.object(acp, "_ensure_server_running") as srv_mock:
+            asyncio.run(acp.handle({
+                "id": 42, "method": "session/prompt",
+                "params": {"sessionId": "agyg-usage1", "prompt": [{"type": "text", "text": "/usage refresh"}]},
+            }))
+        fetch_mock.assert_called_once_with(force_refresh=True, ensure_running=True)
+        run_turn_mock.assert_not_called()
+        srv_mock.assert_not_called()
+        chunks = [m for m in sent if m.get("method") == "session/update" and m["params"]["update"]["sessionUpdate"] == "agent_message_chunk"]
+        self.assertEqual(len(chunks), 1)
+        self.assertIn("32%", chunks[0]["params"]["update"]["content"]["text"])
+
+    def test_acp_prompt_text_attachments_and_temp_cleanup(self) -> None:
+        # Preserves client harness XML tags verbatim.
+        preserved = acp.prompt_text([
+            {"type": "text", "text": "<t3_code_instructions>Default</t3_code_instructions>\n<pull_request_linking>link</pull_request_linking>\nFix bug"},
+            {"type": "resource_link", "uri": "file:///a.py"},
+        ])
+        self.assertIn("<t3_code_instructions>", preserved)
+        self.assertIn("Fix bug\n\n(see file:///a.py)", preserved)
+
+        # Cleans up stale image-*, audio-*, and img-* files while preserving unrelated files, and extracts image/audio/video attachments.
+        img_dir = self.tmp / "acp-images"
+        img_dir.mkdir(parents=True, exist_ok=True)
+        old_ts = time.time() - 7200
+        for name in ("image-old.png", "audio-old.wav", "img-old.jpg", "keep.txt"):
+            p = img_dir / name
+            p.write_bytes(b"x")
+            os.utime(p, (old_ts, old_ts))
+
+        png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode("ascii")
+        wav_b64 = base64.b64encode(b"RIFF\x00\x00\x00\x00WAVE").decode("ascii")
+        vid = self.tmp / "clip.mp4"
+        vid.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+        with mock.patch.object(config, "TMP_DIR", self.tmp):
+            txt = acp.prompt_text([
+                {"type": "text", "text": "Inspect media"},
+                {"type": "image", "data": png_b64, "mimeType": "image/png"},
+                {"type": "audio", "data": wav_b64, "mimeType": "audio/wav"},
+                {"type": "resource_link", "uri": vid.as_uri()},
+            ])
+        for gone in ("image-old.png", "audio-old.wav", "img-old.jpg"):
+            self.assertFalse((img_dir / gone).exists())
+        self.assertTrue((img_dir / "keep.txt").exists())
+        found = bridge._extract_attached_images(txt)
+        self.assertEqual(len(found), 3)
+        self.assertTrue(any(p.endswith(".png") for p in found))
+        self.assertTrue(any(p.endswith(".wav") for p in found))
+        self.assertTrue(any(p.endswith(".mp4") for p in found))
+
+
+if __name__ == "__main__":
+    unittest.main()

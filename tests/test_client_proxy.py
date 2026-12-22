@@ -1,4 +1,4 @@
-"""Tests for client-aware T3 MCP proxy, ACP lifecycle/modes/plans, and bidirectional RPC bridge."""
+"""Tests for client MCP proxy (HTTP/stdio), flattened tool routing, and bidirectional ACP RPC bridge."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from unittest import mock
 import tests  # noqa: F401
 from agy_gemini.core import config
 from agy_gemini.mcp import client_proxy as client_mcp
-from agy_gemini.runtime import acp, bridge
+from agy_gemini.runtime import acp
 
 
 class _FakeMcpHandler(http.server.BaseHTTPRequestHandler):
@@ -183,114 +183,50 @@ class TestClientIntegration(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
-    def test_stdio_mcp_proxy(self) -> None:
+    def test_stdio_mcp_proxy_pool_reuse_and_crash_recovery(self) -> None:
         fake_stdio = (
-            "import sys, json\n"
+            "import json, os, sys\n"
             "for line in sys.stdin:\n"
             "  m = json.loads(line)\n"
-            "  if m.get('method') == 'initialize':\n"
-            "    print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'protocolVersion':'2025-03-26'}}), flush=True)\n"
-            "  elif m.get('method') == 'tools/list':\n"
-            "    print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'tools':[{'name':'ping_stdio','description':'Ping'}]}}), flush=True)\n"
-            "  elif m.get('method') == 'tools/call':\n"
-            "    print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'content':[{'type':'text','text':'pong!'}]}}), flush=True)\n"
+            "  if 'id' not in m:\n"
+            "    continue\n"
+            "  meth = m.get('method')\n"
+            "  if meth == 'initialize':\n"
+            "    res = {'protocolVersion': '2025-03-26', 'capabilities': {}}\n"
+            "  elif meth == 'tools/list':\n"
+            "    res = {'tools': [{'name': 'ping_stdio', 'description': 'Ping'}]}\n"
+            "  elif meth == 'tools/call':\n"
+            "    res = {'content': [{'type': 'text', 'text': f'pong:{os.getpid()}'}]}\n"
+            "  elif meth == 'die':\n"
+            "    sys.exit(0)\n"
+            "  else:\n"
+            "    res = {'pid': os.getpid()}\n"
+            "  print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': res}), flush=True)\n"
         )
-        br = {
-            "mcp_servers": [
-                {"name": "stdio-demo", "command": sys.executable, "args": ["-c", fake_stdio]}
-            ]
-        }
-        tools = client_mcp.list_tools(br)
-        self.assertEqual([t["name"] for t in tools], ["ping_stdio"])
-        res = client_mcp.call_tool(br, "ping_stdio", {})
-        self.assertEqual(res["content"][0]["text"], "pong!")
+        srv = {"name": "stdio-demo", "command": sys.executable, "args": ["-u", "-c", fake_stdio]}
+        br = {"mcp_servers": [srv]}
+        try:
+            tools = client_mcp.list_tools(br)
+            self.assertEqual([t["name"] for t in tools], ["ping_stdio"])
+            r1 = client_mcp.call_tool(br, "ping_stdio", {})["content"][0]["text"]
+            r2 = client_mcp.call_tool(br, "ping_stdio", {})["content"][0]["text"]
+            self.assertEqual(r1, r2, "Stdio pool should reuse the same subprocess PID")
 
-    def test_acp_lifecycle_modes_commands_plan_and_client_gating(self) -> None:
-        sent: list[dict] = []
+            # Subprocess exit triggers clean auto-restart on the next request
+            with self.assertRaises(RuntimeError):
+                client_mcp._stdio_mcp_request(srv, "die", {}, timeout=5.0)
+            r3 = client_mcp.call_tool(br, "ping_stdio", {})["content"][0]["text"]
+            self.assertNotEqual(r3, r1)
 
-        async def fake_send(msg: dict) -> None:
-            sent.append(msg)
-
-        async def flow() -> None:
-            # 1. Generic non-T3 client initialize
-            await acp.handle({
-                "id": 1,
-                "method": "initialize",
-                "params": {"clientInfo": {"name": "zed-editor"}, "clientCapabilities": {}},
-            })
-            await acp.handle({"id": 2, "method": "session/new", "params": {"cwd": str(self.ws)}})
-            sid_generic = [m for m in sent if m.get("id") == 2][0]["result"]["sessionId"]
-            self.assertEqual(acp.sessions[sid_generic].client_kind, "zed-editor")
-
-            # 2. Second ACP client initialize + session/new with client MCP server
-            await acp.handle({
-                "id": 3,
-                "method": "initialize",
-                "params": {
-                    "clientInfo": {"name": "t3-code"},
-                    "clientCapabilities": {"terminal": True, "fs": {"readTextFile": True}, "elicitation": {"form": {}}},
-                },
-            })
-            await acp.handle({
-                "id": 4,
-                "method": "session/new",
-                "params": {
-                    "cwd": str(self.ws),
-                    "mcpServers": [{"type": "http", "name": "t3-code", "url": "http://127.0.0.1:9/mcp"}],
-                },
-            })
-            sid_t3 = [m for m in sent if m.get("id") == 4][0]["result"]["sessionId"]
-            self.assertEqual(acp.sessions[sid_t3].client_kind, "t3-code")
-            self.assertEqual(len(acp.sessions[sid_t3].mcp_servers), 1)
-
-            # 3. set_title, list, plan update notification, close, delete
-            await acp.handle({"id": 5, "method": "session/set_title", "params": {"sessionId": sid_t3, "title": "My Plan"}})
-            await acp.handle({"id": 7, "method": "session/list", "params": {"cwd": str(self.ws)}})
-            await acp.ACPSink(sid_t3).tool_start({
-                "id": 99,
-                "tool": "update_plan",
-                "args": {"entries": [{"content": "Step 1", "status": "in_progress", "priority": "high"}]},
-            })
-            await acp.handle({"id": 8, "method": "session/close", "params": {"sessionId": sid_t3}})
-            await acp.handle({"id": 9, "method": "session/delete", "params": {"sessionId": sid_t3}})
-
-        clean_env = {k: v for k, v in os.environ.items() if not k.startswith(("T3CODE_", "T3_ACP_MCP_"))}
-        with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(acp, "send", side_effect=fake_send):
-            asyncio.run(flow())
-
-        by_id = {m["id"]: m for m in sent if "id" in m}
-        caps = by_id[1]["result"]["agentCapabilities"]
-        self.assertTrue(caps["mcpCapabilities"]["http"])
-        self.assertTrue(caps["promptCapabilities"]["audio"])
-        self.assertIn("list", caps["sessionCapabilities"])
-        self.assertIn("close", caps["sessionCapabilities"])
-        self.assertIn("delete", caps["sessionCapabilities"])
-        self.assertIn("title", caps["sessionCapabilities"])
-
-        # session/new omits custom modes and emits available_commands_update
-        self.assertNotIn("modes", by_id[4]["result"])
-        updates = [m["params"]["update"] for m in sent if m.get("method") == "session/update"]
-        self.assertTrue(any(u.get("sessionUpdate") == "available_commands_update" for u in updates))
-        self.assertTrue(any(u.get("sessionUpdate") == "session_info_update" and u.get("title") == "My Plan" for u in updates))
-        self.assertTrue(any(u.get("sessionUpdate") == "plan" and u["entries"][0]["content"] == "Step 1" for u in updates))
-        self.assertFalse(any(u.get("sessionUpdate") == "agent_thought_chunk" and "[plan]" in u["content"]["text"] for u in updates))
-
-        listed = by_id[7]["result"]["sessions"]
-        self.assertTrue(any(item.get("title") == "My Plan" for item in listed))
-
-    def test_audio_and_video_attachments(self) -> None:
-        wav_b64 = base64.b64encode(b"RIFF\x00\x00\x00\x00WAVE").decode("ascii")
-        vid = self.tmp / "clip.mp4"
-        vid.write_bytes(b"\x00\x00\x00\x18ftypmp42")
-        txt = acp.prompt_text([
-            {"type": "text", "text": "Inspect media"},
-            {"type": "audio", "data": wav_b64, "mimeType": "audio/wav"},
-            {"type": "resource_link", "uri": vid.as_uri()},
-        ])
-        found = bridge._extract_attached_images(txt)
-        self.assertEqual(len(found), 2)
-        self.assertTrue(any(p.endswith(".wav") for p in found))
-        self.assertTrue(any(p.endswith(".mp4") for p in found))
+            # Startup EOF is wrapped as RuntimeError
+            bad_sess = client_mcp._StdioSession({"name": "exits-fast", "command": sys.executable, "args": ["-c", "import sys; sys.exit(1)"]})
+            try:
+                with self.assertRaises(RuntimeError):
+                    bad_sess.request("tools/list", {}, timeout=5.0)
+            finally:
+                bad_sess.close()
+        finally:
+            client_mcp._cleanup_stdio_pool(force=True)
 
     def test_bidirectional_rpc_bridge_elicitation_fs_and_terminal(self) -> None:
         async def scenario() -> tuple[dict, dict, dict]:

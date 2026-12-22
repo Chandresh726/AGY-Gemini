@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -487,6 +488,12 @@ class TestServerMCP(unittest.TestCase):
                 self.assertIn(":2: const needleToken = 1;", rg_ctx)
                 self.assertIn("-3-const after = 1;", rg_ctx)
 
+                rg_cap = server.search("needleToken", path=str(self.ws), max_results=2)
+                self.assertIn("max_results 2 reached", rg_cap)
+                g_py = server.glob("*.py", path=str(self.ws))
+                self.assertIn("c.py", g_py)
+                self.assertNotIn("a.ts", g_py)
+
     def test_run_command_forwards_allow_network_to_win_sandbox(self) -> None:
         from agy_gemini.mcp import sandbox as win_sandbox, server
 
@@ -542,8 +549,8 @@ class TestServerMCP(unittest.TestCase):
         self.assertEqual(m_acp.call_args.args[2]["requestedSchema"]["properties"]["answer"]["enum"], ["A", "B"])
         self.assertIn("Published plan (1 step)", server.update_plan([{"content": "Do X", "status": "pending"}], str(self.ws)))
 
-    def test_full_mode_allows_arbitrary_host_paths(self) -> None:
-        from agy_gemini.mcp import server
+    def test_full_mode_allows_arbitrary_host_paths_and_session_cwd(self) -> None:
+        from agy_gemini.mcp import client_proxy, server
 
         outside = self.tmp / "outside_full.txt"
         outside.write_text("full-access-ok\n", encoding="utf-8")
@@ -551,6 +558,168 @@ class TestServerMCP(unittest.TestCase):
             self.assertTrue(server.allowed(str(outside)))
             txt = server.read_file(str(outside))
         self.assertIn("1|full-access-ok", txt)
+
+        tok = server._current_turn_sid.set("agyg-sid-cwd")
+        try:
+            with mock.patch.object(server, "FULL", True), \
+                 mock.patch.object(client_proxy, "resolve_bridge", return_value={"cwd": str(self.tmp)}):
+                resolved = server.resolve("outside_full.txt")
+            self.assertEqual(os.path.realpath(resolved), os.path.realpath(str(outside)))
+        finally:
+            server._current_turn_sid.reset(tok)
+
+    def test_server_call_tool_rejects_cancelled_session(self) -> None:
+        from agy_gemini.core import config
+        from agy_gemini.mcp import server
+
+        sid = "agyg-cancel-tool1"
+        with mock.patch.object(config, "CANCEL_DIR", self.tmp / "cancelled"):
+            config.mark_session_cancelled(sid)
+            with self.assertRaises(server.ToolError) as ctx:
+                asyncio.run(server.mcp.call_tool("read_file", {"path": "README.md", "session_id": sid}))
+            self.assertIn("cancelled", str(ctx.exception).lower())
+
+            server.mcp._proxied_routes["fake_proxied"] = ("srv", "fake_proxied", "session_id")
+            try:
+                with self.assertRaises(server.ToolError) as ctx2:
+                    asyncio.run(server.mcp.call_tool("fake_proxied", {"session_id": sid}))
+                self.assertIn("cancelled", str(ctx2.exception).lower())
+            finally:
+                server.mcp._proxied_routes.pop("fake_proxied", None)
+
+    def test_delete_mcp_reuses_session_auth_without_header(self) -> None:
+        from agy_gemini.mcp import server
+
+        seen_scopes: list[dict] = []
+
+        async def _fake_inner(scope, receive, send):
+            seen_scopes.append(scope)
+            headers = [(b"mcp-session-id", b"sess-1234567890")] if scope["method"] == "POST" else []
+            await send({"type": "http.response.start", "status": 200, "headers": headers})
+            await send({"type": "http.response.body", "body": b""})
+
+        with mock.patch.object(server.mcp, "streamable_http_app", return_value=_fake_inner) as m_app:
+            app = server.create_app()
+            self.assertEqual(m_app.call_args.kwargs["session_idle_timeout"], 4 * 3600)
+
+        async def _run():
+            async def _recv():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def _send(msg):
+                pass
+
+            await app({"type": "http", "method": "POST", "path": "/mcp", "headers": [(b"authorization", b"Bearer secret-tok")]}, _recv, _send)
+            await app({"type": "http", "method": "DELETE", "path": "/mcp", "headers": [(b"mcp-session-id", b"sess-1234567890")]}, _recv, _send)
+            await app({"type": "http", "method": "DELETE", "path": "/mcp", "headers": [(b"mcp-session-id", b"sess-1234567890")]}, _recv, _send)
+
+        asyncio.run(_run())
+        del1_headers = {k.lower(): v for k, v in seen_scopes[1]["headers"]}
+        del2_headers = {k.lower(): v for k, v in seen_scopes[2]["headers"]}
+        self.assertEqual(del1_headers.get(b"authorization"), b"Bearer secret-tok")
+        self.assertNotIn(b"authorization", del2_headers)
+
+    def test_request_acp_permission_allow_reject_and_fail_closed(self) -> None:
+        from agy_gemini.core import config
+        from agy_gemini.mcp import client_proxy, server
+
+        fake_bridge = {"sid": "agyg-perm1", "rpc_url": "http://127.0.0.1:9999", "rpc_token": "tok"}
+        with mock.patch.object(server, "_SESSION_ALLOW_ALWAYS", {}), \
+             mock.patch.object(config, "require_permission_enabled", return_value=True):
+            with mock.patch.object(client_proxy, "resolve_bridge", return_value=fake_bridge):
+                with mock.patch.object(
+                    client_proxy, "call_acp_client",
+                    return_value={"outcome": {"outcome": "selected", "optionId": "allow_once"}},
+                ) as mock_rpc:
+                    server._request_acp_permission("edit_file", "edit_file foo.py", path=str(self.ws / "foo.py"))
+                    self.assertEqual(mock_rpc.call_count, 1)
+                    self.assertEqual(mock_rpc.call_args.args[1], "session/request_permission")
+
+                with mock.patch.object(
+                    client_proxy, "call_acp_client",
+                    return_value={"outcome": {"outcome": "selected", "optionId": "allow_always"}},
+                ) as mock_rpc:
+                    server._request_acp_permission("run_command", "$ echo hi", cwd=str(self.ws))
+                    server._request_acp_permission("run_command", "$ echo hi2", cwd=str(self.ws))
+                    self.assertEqual(mock_rpc.call_count, 1)
+
+                for bad_outcome in (
+                    {"outcome": {"outcome": "selected", "optionId": "reject_once"}},
+                    {"outcome": {"outcome": "cancelled"}},
+                ):
+                    with mock.patch.object(client_proxy, "call_acp_client", return_value=bad_outcome):
+                        with self.assertRaises(PermissionError):
+                            server._request_acp_permission("write_file", "write_file bar.py", path=str(self.ws / "bar.py"))
+
+            # Fail closed when no RPC bridge is available, leaving file untouched on disk.
+            target = self.ws / "protected.txt"
+            target.write_text("original", encoding="utf-8")
+            with mock.patch.object(client_proxy, "resolve_bridge", return_value=None), \
+                 mock.patch.object(server, "resolve", return_value=str(target)):
+                with self.assertRaises(server.ToolError) as ctx:
+                    server.write_file(str(target), "tampered", cwd=str(self.ws))
+                self.assertIn("PermissionError", str(ctx.exception))
+            self.assertEqual(target.read_text(encoding="utf-8"), "original")
+
+    def test_run_popen_streaming_progress_timeout_cap_and_utf8(self) -> None:
+        from agy_gemini.mcp import server
+
+        act_file = self.tmp / "stream-activity.jsonl"
+        with mock.patch.object(server, "ACTIVITY_LOG", act_file):
+            # 1. Live progress emitted while command is still running.
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; print('step1', flush=True); time.sleep(0.4); print('step2', flush=True)"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            )
+            with mock.patch.object(server, "_RUN_PROGRESS_INTERVAL_S", 0.05):
+                out, status = server._run_popen_streaming(proc, timeout=10, call_id="live1")
+            self.assertEqual(status, "exit code 0")
+            self.assertIn(b"step1", out)
+            self.assertIn(b"step2", out)
+
+            # 2. Timeout kills process tree cleanly.
+            proc_to = subprocess.Popen(
+                [sys.executable, "-c", "import time; print('start', flush=True); time.sleep(10)"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            )
+            with mock.patch.object(server, "_RUN_PROGRESS_INTERVAL_S", 0.05):
+                out_to, status_to = server._run_popen_streaming(proc_to, timeout=1, call_id="to1")
+            self.assertEqual(status_to, "killed after 1s timeout")
+            self.assertIn(b"start", out_to)
+
+            # 3. Buffer cap bounds memory while still draining stdout cleanly.
+            proc_cap = subprocess.Popen(
+                [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'x' * 50000); sys.stdout.buffer.flush()"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            )
+            with mock.patch.object(server, "_MAX_STREAM_BYTES", 1024):
+                out_cap, status_cap = server._run_popen_streaming(proc_cap, timeout=10, call_id="cap1")
+            self.assertEqual(status_cap, "exit code 0")
+            self.assertEqual(len(out_cap), 1024)
+
+            # 4. Multi-byte UTF-8 boundary across tail slice does not emit leading replacement char.
+            script_utf8 = "import sys, time; sys.stdout.buffer.write(b'a' + ('\u2603' * 3000).encode('utf-8')); sys.stdout.buffer.flush(); time.sleep(0.3)"
+            proc_u = subprocess.Popen(
+                [sys.executable, "-c", script_utf8],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            )
+            with mock.patch.object(server, "_RUN_PROGRESS_INTERVAL_S", 0.05):
+                _, status_u = server._run_popen_streaming(proc_u, timeout=10, call_id="utf8_1")
+            self.assertEqual(status_u, "exit code 0")
+
+        lines = [json.loads(ln) for ln in act_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        prog_live = [r for r in lines if r.get("phase") == "progress" and r.get("id") == "live1"]
+        prog_utf8 = [r for r in lines if r.get("phase") == "progress" and r.get("id") == "utf8_1"]
+        self.assertTrue(prog_live and "step1" in prog_live[0]["preview"])
+        self.assertTrue(prog_utf8 and not prog_utf8[-1]["preview"].startswith("\ufffd"))
+
+    def test_capture_write_old_text_preserves_crlf(self) -> None:
+        from agy_gemini.mcp import server
+
+        f = self.ws / "crlf_old.txt"
+        f.write_bytes(b"line1\r\nline2\r\n")
+        with mock.patch.object(server, "resolve", return_value=str(f)):
+            self.assertEqual(server._capture_write_old_text({"path": str(f), "cwd": str(self.ws)}), "line1\r\nline2\r\n")
 
 
 if __name__ == "__main__":

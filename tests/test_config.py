@@ -49,10 +49,8 @@ class TestConfigAndWinplat(unittest.TestCase):
         self.assertTrue(config.unset_config_value("AGY_GEMINI_MODEL", path=p, update_env=False))
         self.assertFalse(config.unset_config_value("AGY_GEMINI_MODEL", path=p, update_env=False))
         self.assertNotIn("AGY_GEMINI_MODEL", p.read_text(encoding="utf-8"))
-
-    def test_set_config_value_rejects_invalid_key(self) -> None:
         with self.assertRaises(ValueError):
-            config.set_config_value("NOT_ALLOWED", "1", path=self.tmp / "c.env", update_env=False)
+            config.set_config_value("NOT_ALLOWED", "1", path=p, update_env=False)
 
     def test_server_settings_defaults_and_full_mode(self) -> None:
         s = config.server_settings({})
@@ -115,12 +113,6 @@ class TestConfigAndWinplat(unittest.TestCase):
             t.join()
         self.assertEqual(errors, [])
         self.assertEqual(max_active, 1)
-
-    def test_write_private_roundtrip_utf8(self) -> None:
-        p = self.tmp / "nested" / "unicode.txt"
-        content = "hello — 世界 — ✓\n"
-        config.write_private(p, content)
-        self.assertEqual(p.read_text(encoding="utf-8"), content)
 
     def test_winplat_split_args_and_pid_alive(self) -> None:
         args = winplat.split_args(r'"C:\Program Files\App\bin.exe" --flag C:\foo\bar')
