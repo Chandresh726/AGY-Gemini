@@ -25,6 +25,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("-C", "--project", default=".")
     ap.add_argument("--model", default="")
+    ap.add_argument("--mode", default="")
+    ap.add_argument("--thought-level", dest="thought_level", default="")
     ap.add_argument("--task", action="store_true")
     ap.add_argument("--new", action="store_true")
     ap.add_argument("--persistent-chat", action="store_true")

@@ -66,15 +66,30 @@ class TestRunner(unittest.TestCase):
         self.assertFalse(runner.valid_sid("../evil"))
         self.assertFalse(runner.valid_sid(""))
 
-        s = runner.Session(id="test-persist-1", cwd=str(self.ws), model="deep", started=True,
-                           chat="https://gemini.google.com/app/1234", qids=["q1"])
+        s = runner.Session(id="test-persist-1", cwd=str(self.ws), model="deep", mode="chat", thought_level="high",
+                           started=True, chat="https://gemini.google.com/app/1234", qids=["q1"])
         s.save()
         self.assertTrue(runner.Session.exists("test-persist-1"))
         loaded = runner.Session.load("test-persist-1")
-        self.assertEqual(loaded.model, "deep")
+        self.assertEqual(loaded.model, "neon")
+        self.assertEqual(loaded.mode, "chat")
+        self.assertEqual(loaded.thought_level, "high")
+        self.assertFalse(loaded.task)
         self.assertTrue(loaded.started)
         self.assertEqual(loaded.chat, "https://gemini.google.com/app/1234")
         self.assertEqual(loaded.qids, ["q1"])
+
+        chat_argv = runner._build_bridge_argv(loaded, "0", "300", persistent_chat=True, resume=None)
+        self.assertIn("--mode", chat_argv)
+        self.assertEqual(chat_argv[chat_argv.index("--mode") + 1], "chat")
+        self.assertEqual(chat_argv[chat_argv.index("--thought-level") + 1], "high")
+        self.assertNotIn("--task", chat_argv)
+
+        task_sess = runner.Session(id="test-persist-2", cwd=str(self.ws), model="helium", mode="task", thought_level="high")
+        task_argv = runner._build_bridge_argv(task_sess, "0", "300", persistent_chat=True, resume=None)
+        self.assertEqual(task_argv[task_argv.index("--mode") + 1], "task")
+        self.assertIn("--task", task_argv)
+        self.assertNotIn("--thought-level", task_argv)
 
     def test_run_turn_streams_activity_filters_plumbing_and_saves_history(self) -> None:
         sink = RecordingSink()

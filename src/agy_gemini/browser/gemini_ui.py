@@ -24,30 +24,49 @@ REPLY_LIMIT = re.compile(
     re.I,
 )
 
-_READ_PICKER_MODES_JS = r'''(() => [...document.querySelectorAll('[role="menuitemradio"]')].map(el => {
+_READ_PICKER_MODES_JS = r'''(() => {
+    const scoped = [...document.querySelectorAll('[role="menuitemradio"][data-mode-id]')];
+    const els = scoped.length ? scoped : [...document.querySelectorAll('[role="menuitemradio"]')];
+    return els.map(el => {
+        const labelEl = el.querySelector('.label-container .label, .label');
+        const subEl = el.querySelector('.label-container .sublabel, .sublabel');
+        const textLines = (el.innerText || '').split(/\n+/).map(s => s.trim()).filter(Boolean);
+        const disabled = el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('disabled');
+        const hasLock = [...el.querySelectorAll('mat-icon')].some(ic =>
+            ['lock', 'lock_outline', 'upgrade'].includes((ic.getAttribute('fonticon') || ic.getAttribute('data-mat-icon-name') || '').toLowerCase())
+        );
+        return {
+            label: (labelEl?.innerText || '').trim(),
+            sublabel: (subEl?.innerText || '').trim(),
+            text_lines: textLines,
+            disabled,
+            has_lock: hasLock,
+            locked: disabled || hasLock,
+            checked: el.getAttribute('aria-checked') === 'true',
+        };
+    });
+})()'''
+
+_READ_THINKING_LEVELS_JS = r'''(() => [...document.querySelectorAll('[role="menuitemradio"]:not([data-mode-id])')].map(el => {
     const labelEl = el.querySelector('.label-container .label, .label');
     const subEl = el.querySelector('.label-container .sublabel, .sublabel');
     const textLines = (el.innerText || '').split(/\n+/).map(s => s.trim()).filter(Boolean);
-    const disabled = el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('disabled');
-    const hasLock = [...el.querySelectorAll('mat-icon')].some(ic =>
-        ['lock', 'lock_outline', 'upgrade'].includes((ic.getAttribute('fonticon') || ic.getAttribute('data-mat-icon-name') || '').toLowerCase())
-    );
     return {
         label: (labelEl?.innerText || '').trim(),
         sublabel: (subEl?.innerText || '').trim(),
         text_lines: textLines,
-        disabled,
-        has_lock: hasLock,
-        locked: disabled || hasLock,
+        disabled: el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('disabled'),
         checked: el.getAttribute('aria-checked') === 'true',
     };
 }))()'''
 
+_THINKING_LEVEL_MENU_RE = r'menuitem "[^"]*Thinking level[^"]*"'
+
 _MODE_ID_RULES = (
     ("auto", lambda n: n == "auto"),
-    ("deep", lambda n: "deeper analysis" in n),
-    ("fast", lambda n: "everyday help" in n),
-    ("code", lambda n: "code and complex" in n),
+    ("neon", lambda n: "deeper analysis" in n),
+    ("helium", lambda n: "everyday help" in n),
+    ("carbon", lambda n: "code and complex" in n),
 )
 
 
@@ -66,10 +85,16 @@ def _read_picker_mode(snap: str) -> str:
 
 def _canonical_mode_id(label: str, model_name: str) -> str:
     norm = _norm_label(label)
+    if norm == "auto":
+        return "auto"
+    if model_name:
+        slug = re.sub(r"[^a-z0-9]+", "-", model_name.strip().lower()).strip("-")[:32]
+        if slug:
+            return slug
     for mid, pred in _MODE_ID_RULES:
         if pred(norm):
             return mid
-    return re.sub(r"[^a-z0-9]+", "-", (model_name or label).strip().lower()).strip("-")[:32] or "mode"
+    return re.sub(r"[^a-z0-9]+", "-", norm).strip("-")[:32] or "mode"
 
 
 def parse_picker_modes(raw_items: list[dict]) -> list[dict]:
@@ -101,7 +126,7 @@ def parse_picker_modes(raw_items: list[dict]) -> list[dict]:
             "label": label,
             "sublabel": sublabel,
             "model_name": model_name,
-            "display_name": label if (is_auto or not model_name) else f"{model_name} ({label})",
+            "display_name": label if (is_auto or not model_name) else model_name,
             "locked": locked,
             **({"disabled": True} if disabled else {}),
             **({"has_lock": True} if has_lock else {}),
@@ -110,8 +135,33 @@ def parse_picker_modes(raw_items: list[dict]) -> list[dict]:
     return catalog
 
 
+def parse_thinking_levels(raw_items: list[dict]) -> list[dict[str, str]]:
+    """Normalize raw Gemini Thinking level radio entries into ACP-ready dicts."""
+    levels: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for raw in raw_items or []:
+        if not isinstance(raw, dict) or raw.get("disabled"):
+            continue
+        label, sublabel = _clean(raw.get("label")), _clean(raw.get("sublabel"))
+        if not label:
+            lines = [_clean(x) for x in (raw.get("text_lines") or []) if _clean(x)]
+            if not lines:
+                continue
+            label = lines[0]
+            sublabel = lines[1] if len(lines) > 1 and not sublabel else sublabel
+        value = re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_")[:32]
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        entry: dict[str, str] = {"value": value, "name": label}
+        if sublabel:
+            entry["description"] = sublabel
+        levels.append(entry)
+    return levels
+
+
 def read_picker_modes(br, *, close_after: bool = True) -> list[dict]:
-    """Open the Gemini mode picker and parse every ``menuitemradio`` entry (read-only)."""
+    """Open the Gemini mode picker and parse every model ``menuitemradio`` entry (read-only)."""
     btn = br.try_ref(_PICKER_BTN_RE, tries=10, delay=1.0)
     if not btn:
         return []
@@ -123,6 +173,33 @@ def read_picker_modes(br, *, close_after: bool = True) -> list[dict]:
     try:
         raw = br.eval(_READ_PICKER_MODES_JS)
         return parse_picker_modes(raw if isinstance(raw, list) else [])
+    finally:
+        if close_after:
+            br.run("press", "Escape", check=False)
+
+
+def read_picker_thinking_levels(br, *, close_after: bool = True) -> list[dict[str, str]]:
+    """Open the Gemini mode picker, expand Thinking level if present, and parse its options."""
+    btn = br.try_ref(_PICKER_BTN_RE, tries=10, delay=1.0)
+    if not btn:
+        return []
+    br.run("click", btn)
+    try:
+        br.wait_fn("!!document.querySelector('[role=\"menuitemradio\"]')", 2500)
+    except Exception:
+        time.sleep(0.25)
+    try:
+        snap = br.run("snapshot", "-i")
+        m_tl = re.search(_THINKING_LEVEL_MENU_RE + r'[^\n]*?\bref=(e\d+)', snap, re.I)
+        if not m_tl:
+            return []
+        br.run("click", "@" + m_tl.group(1))
+        try:
+            br.wait_fn("!!document.querySelector('[role=\"menuitemradio\"]:not([data-mode-id])')", 2000)
+        except Exception:
+            time.sleep(0.3)
+        raw = br.eval(_READ_THINKING_LEVELS_JS)
+        return parse_thinking_levels(raw if isinstance(raw, list) else [])
     finally:
         if close_after:
             br.run("press", "Escape", check=False)

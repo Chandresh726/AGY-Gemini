@@ -31,7 +31,7 @@ EXIT_HINTS = {
     8: "MCP server or tunnel is down",
     GOOGLE_VERIFICATION_EXIT: GOOGLE_VERIFICATION_HINT,
 }
-SAVED = ("cwd", "model", "started", "chat", "chat_account", "qids", "chat_turns", "prior_chats", "title")
+SAVED = ("cwd", "mode", "model", "thought_level", "started", "chat", "chat_account", "qids", "chat_turns", "prior_chats", "title")
 HISTORY_KEEP = 6
 ABS_PATH = re.compile(r"(?<![\w.~-])(/[\w.@+-]+(?:/[\w.@+-]+)*)")
 INBOX_TOOLS = ("submit_answer", "report_progress")
@@ -58,10 +58,12 @@ class Session:
     id: str
     cwd: str
     model: str = ""
+    mode: str = ""
+    thought_level: str = ""
     started: bool = False
     chat: str | None = None
     qids: list[str] = field(default_factory=list)
-    task: bool = True
+    task: bool | None = None
     window: str | None = None
     timeout: str | None = None
     account: str | None = None
@@ -80,7 +82,24 @@ class Session:
         if not valid_sid(self.id):
             raise ValueError(f"invalid session id: {self.id!r}")
         self.cwd = self.cwd or os.getcwd()
-        self.model = self.model or config.current_default_model()
+        if self.mode:
+            self.mode = config.valid_mode(self.mode, self.account)
+            self.task = self.mode == "task"
+        elif self.task is not None:
+            self.task = bool(self.task)
+            self.mode = "task" if self.task else "chat"
+        else:
+            self.mode = config.current_default_mode(self.account)
+            self.task = self.mode == "task"
+        if self.model:
+            self.model = config.normalize_model_id(self.model, self.account)
+        else:
+            self.model = config.current_default_model(mode=self.mode, account=self.account)
+        self.thought_level = (
+            config.valid_thought_level(self.thought_level, self.account)
+            if self.thought_level
+            else config.current_default_thought_level(self.account)
+        )
         self.qids = list(self.qids or [])
         self.chat_turns = int(self.chat_turns or 0)
         self.prior_chats = list(self.prior_chats or [])
@@ -101,10 +120,14 @@ class Session:
             raise ValueError(f"invalid session id: {sid!r}")
         data = config.read_json(config.SESS_DIR / f"{sid}.json", None)
         if not isinstance(data, dict):
-            data = {"cwd": cwd, "model": config.current_default_model(), "started": True}
+            mode = config.current_default_mode()
+            data = {"cwd": cwd, "mode": mode, "model": config.current_default_model(mode=mode), "started": True}
+        mode = str(data.get("mode") or "").strip().lower()
         return cls(
             id=sid, cwd=cwd or data.get("cwd") or os.getcwd(),
-            model=data.get("model") or config.current_default_model(),
+            mode=mode,
+            model=data.get("model") or "",
+            thought_level=str(data.get("thought_level") or ""),
             started=bool(data.get("started", False)), chat=data.get("chat"),
             chat_account=data.get("chat_account"), qids=data.get("qids") or [],
             chat_turns=int(data.get("chat_turns") or 0), prior_chats=list(data.get("prior_chats") or []),
@@ -363,13 +386,16 @@ def _archive_chat(session: Session, url: str | None) -> None:
 
 
 def _build_bridge_argv(session: Session, window: str, timeout: str, *, persistent_chat: bool, resume: str | None) -> list[str]:
-    argv = [*config.BRIDGE_CMD, "-C", session.cwd, "--model", session.model]
+    mode = "task" if (session.mode == "task" or session.task is True) else "chat"
+    argv = [*config.BRIDGE_CMD, "-C", session.cwd, "--model", session.model, "--mode", mode]
     if session.id:
         argv.extend(["--session-id", session.id])
     if persistent_chat:
         argv.append("--persistent-chat")
-    if session.task:
+    if mode == "task":
         argv.append("--task")
+    elif session.thought_level and config.model_supports_thought_level(mode, session.model, session.account):
+        argv.extend(["--thought-level", session.thought_level])
     argv.extend(["--window", window, "--timeout", timeout])
     if resume:
         argv.extend(["--resume-chat", resume, "--account", session.chat_account])

@@ -108,15 +108,32 @@ SERVER_LOG = LOGS_DIR / "server.log"
 SERVER_PID = LOGS_DIR / "server.pid"
 HOUSEKEEPING_LOG = LOGS_DIR / "housekeeping.log"
 
-VALID_MODELS = ("deep", "fast", "auto", "code")
-MODEL_PICKER_LABELS = {
-    "deep": "Deeper analysis",
-    "fast": "Everyday help",
-    "code": "Code and complex work",
-    "auto": "Auto",
+VALID_MODELS = ("auto", "helium", "neon", "carbon")
+LEGACY_MODEL_ALIASES = {
+    "fast": "helium",
+    "deep": "neon",
+    "code": "carbon",
 }
-MODEL_DESCRIPTIONS = dict(MODEL_PICKER_LABELS)
+MODEL_PICKER_LABELS = {
+    "auto": "Auto",
+    "helium": "Everyday help",
+    "neon": "Deeper analysis",
+    "carbon": "Code and complex work",
+}
+MODEL_DESCRIPTIONS = {
+    "auto": "Auto",
+    "helium": "Helium",
+    "neon": "Neon",
+    "carbon": "Carbon",
+}
 FALLBACK_MODEL = "auto"
+VALID_MODES = ("chat", "task")
+DEFAULT_MODE = "chat"
+DEFAULT_THINKING_LEVELS: tuple[dict[str, str], ...] = (
+    {"value": "low", "name": "Low", "description": "Fast and efficient"},
+    {"value": "medium", "name": "Medium", "description": "Balanced depth"},
+    {"value": "high", "name": "High", "description": "Extra thorough"},
+)
 _MODE_QUOTA_STRONG = re.compile(
     r"\b(?:quota|limit) resets?\b|\breached\b.{0,50}\b(?:quota|limit)\b|"
     r"\b(?:quota|limit)\s+(?:reached|exceeded|exhausted)\b|"
@@ -169,29 +186,78 @@ def _pick_account_entry(account: str | None = None) -> dict:
     return default_entry if isinstance(default_entry, dict) else {}
 
 
+def _slug_model_id(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", str(text or "").strip().lower()).strip("-")[:32]
+
+
+def _normalize_catalog_entry(raw: dict) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    raw_id = str(raw.get("id") or "").strip().lower()
+    label = str(raw.get("label") or "").strip()
+    model_name = str(raw.get("model_name") or "").strip()
+    is_auto = raw_id == "auto" or _norm_mode_key(label) == "auto"
+    if is_auto:
+        mid = "auto"
+        display_name = label or "Auto"
+    else:
+        if model_name:
+            mid = _slug_model_id(model_name) or LEGACY_MODEL_ALIASES.get(raw_id, raw_id)
+            display_name = model_name
+        else:
+            mid = LEGACY_MODEL_ALIASES.get(raw_id, raw_id)
+            display_name = MODEL_DESCRIPTIONS.get(mid) or str(raw.get("display_name") or label or mid)
+    if not mid or not display_name:
+        return None
+    entry = dict(raw)
+    entry["id"] = mid
+    entry["display_name"] = display_name
+    return entry
+
+
 def cached_modes_catalog(account: str | None = None) -> list[dict]:
     """Return cached live Gemini mode picker entries for ``account``."""
     raw = _pick_account_entry(account).get("modes_catalog")
     if not isinstance(raw, list):
         return []
-    return [m for m in raw if isinstance(m, dict) and m.get("id") and m.get("display_name")]
+    out: list[dict] = []
+    seen: set[str] = set()
+    for item in raw:
+        norm = _normalize_catalog_entry(item)
+        if norm and norm["id"] not in seen:
+            seen.add(norm["id"])
+            out.append(norm)
+    return out
 
 
 def _norm_mode_key(text: str) -> str:
     return re.sub(r"\s+", " ", str(text or "").replace("&", " and ").strip()).lower()
 
 
+def normalize_model_id(raw: str | None, account: str | None = None) -> str:
+    """Normalize a model identifier (including legacy fast/deep/code aliases) to its canonical ID."""
+    key = (raw or "").strip().lower()
+    if not key:
+        return ""
+    if key in LEGACY_MODEL_ALIASES:
+        key = LEGACY_MODEL_ALIASES[key]
+    if (entry := cached_mode_entry(key, account)):
+        return str(entry["id"])
+    return key
+
+
 def cached_mode_entry(model_id: str, account: str | None = None) -> dict | None:
-    """Look up a discovered mode entry by id, model_name, or label (case-insensitive)."""
+    """Look up a discovered mode entry by id, legacy alias, model_name, or label (case-insensitive)."""
     key = _norm_mode_key(model_id)
     if not key:
         return None
+    canonical_key = LEGACY_MODEL_ALIASES.get(key, key)
     for entry in cached_modes_catalog(account):
         if key in (
             _norm_mode_key(entry.get("id") or ""),
             _norm_mode_key(entry.get("model_name") or ""),
             _norm_mode_key(entry.get("label") or ""),
-        ):
+        ) or canonical_key == _norm_mode_key(entry.get("id") or ""):
             return entry
     return None
 
@@ -219,18 +285,89 @@ def mode_quota_message(entry: dict) -> str:
     return message if _MODE_QUOTA_SOFT.search(message) and not _MODE_PLAN_LOCK.search(message) else ""
 
 
-def available_models_for_account(account: str | None = None, *, include_quota: bool = True) -> list[dict[str, str]]:
-    """Return ACP model choices, including plan-entitled models at their usage limit."""
+def task_mode_enabled(account: str | None = None) -> bool:
+    """Return True unless the cached account explicitly recorded ``task_mode: false``."""
+    entry = _pick_account_entry(account)
+    if isinstance(entry.get("task_mode"), bool):
+        return entry["task_mode"]
+    return True
+
+
+def cached_task_mode_ids(account: str | None = None) -> list[str]:
+    """Return canonical model IDs available in Task mode (if probed), else empty list."""
+    raw = _pick_account_entry(account).get("task_mode_ids")
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        mid = normalize_model_id(str(item or ""), account)
+        if mid and mid != "auto" and mid not in seen:
+            seen.add(mid)
+            out.append(mid)
+    return out
+
+
+def cached_thinking_levels(account: str | None = None) -> list[dict[str, str]]:
+    """Return cached Thinking level choices for Chat mode, falling back to defaults."""
+    raw = _pick_account_entry(account).get("thinking_levels")
+    if isinstance(raw, list):
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            val = re.sub(r"[^a-z0-9]+", "_", str(item.get("value") or "").strip().lower()).strip("_")
+            name = str(item.get("name") or "").strip()
+            if not val or not name or val in seen:
+                continue
+            seen.add(val)
+            entry: dict[str, str] = {"value": val, "name": name}
+            if (desc := str(item.get("description") or "").strip()):
+                entry["description"] = desc
+            out.append(entry)
+        if out:
+            return out
+    return [dict(x) for x in DEFAULT_THINKING_LEVELS]
+
+
+def available_modes_for_account(account: str | None = None) -> list[dict[str, str]]:
+    """Return ACP mode choices (Chat, plus Task when supported by the account)."""
+    modes = [{"value": "chat", "name": "Chat", "description": "Standard Gemini chat with optional thinking level"}]
+    if task_mode_enabled(account):
+        modes.append({"value": "task", "name": "Task", "description": "Gemini Task mode for multi-step work"})
+    return modes
+
+
+def valid_mode(raw: str | None, account: str | None = None) -> str:
+    value = (raw or "").strip().lower()
+    if value == "task" and task_mode_enabled(account):
+        return "task"
+    return "chat"
+
+
+def available_models_for_mode(mode: str, account: str | None = None, *, include_quota: bool = True) -> list[dict[str, str]]:
+    """Return unlocked model choices for ``mode`` ('chat' or 'task') in Gemini Web order."""
+    norm_mode = "task" if str(mode or "").strip().lower() == "task" else "chat"
     catalog = cached_modes_catalog(account)
     if not catalog:
-        return [{"modelId": mid, "name": MODEL_DESCRIPTIONS[mid]} for mid in ("deep", "code", "fast", "auto")]
+        ids = ("helium", "neon", "carbon") if norm_mode == "task" else ("auto", "helium", "neon", "carbon")
+        return [{"modelId": mid, "name": MODEL_DESCRIPTIONS[mid]} for mid in ids]
     choices = [m for m in catalog if not m.get("locked") or (include_quota and mode_quota_message(m))]
+    if norm_mode == "task":
+        task_ids = cached_task_mode_ids(account)
+        if task_ids:
+            by_id = {str(m["id"]): m for m in choices}
+            ordered = [by_id[mid] for mid in task_ids if mid in by_id]
+            choices = ordered or [m for m in choices if str(m["id"]) != "auto"]
+        else:
+            choices = [m for m in choices if str(m["id"]) != "auto"]
     if not choices:
-        return [{"modelId": "auto", "name": MODEL_DESCRIPTIONS["auto"]}]
-    order = {"deep": 1, "code": 2, "fast": 3, "auto": 4}
+        fallback = "helium" if norm_mode == "task" else "auto"
+        return [{"modelId": fallback, "name": MODEL_DESCRIPTIONS[fallback]}]
     seen: set[str] = set()
     models: list[dict[str, str]] = []
-    for m in sorted(choices, key=lambda x: (order.get(str(x["id"]), 5), str(x.get("display_name", "")))):
+    for m in choices:
         mid = str(m["id"])
         if mid not in seen:
             seen.add(mid)
@@ -238,12 +375,42 @@ def available_models_for_account(account: str | None = None, *, include_quota: b
     return models
 
 
-def _valid_model(raw: str) -> str:
-    value = (raw or "").strip().lower()
-    if value in VALID_MODELS or (value and cached_mode_entry(value)):
+def available_models_for_account(account: str | None = None, *, include_quota: bool = True) -> list[dict[str, str]]:
+    """Return available Chat-mode model choices, including plan-entitled models at their usage limit."""
+    return available_models_for_mode("chat", account, include_quota=include_quota)
+
+
+def model_supports_thought_level(mode: str, model_id: str, account: str | None = None) -> bool:
+    """Gemini Web exposes Thinking level only in Chat mode for non-Auto models."""
+    if str(mode or "").strip().lower() != "chat":
+        return False
+    return normalize_model_id(model_id, account) != "auto"
+
+
+def valid_thought_level(raw: str | None, account: str | None = None) -> str:
+    levels = cached_thinking_levels(account)
+    allowed = {lvl["value"] for lvl in levels}
+    value = re.sub(r"[^a-z0-9]+", "_", str(raw or "").strip().lower()).strip("_")
+    if value in allowed:
         return value
-    unlocked = available_models_for_account(include_quota=False)
-    return unlocked[0]["modelId"] if unlocked else FALLBACK_MODEL
+    return levels[0]["value"] if levels else "low"
+
+
+def _valid_model(raw: str, *, mode: str = "chat", account: str | None = None) -> str:
+    value = normalize_model_id(raw, account)
+    mode_models = available_models_for_mode(mode, account, include_quota=True)
+    mode_ids = {m["modelId"] for m in mode_models}
+    if value:
+        if value in mode_ids:
+            return value
+        if mode != "task" and (value in VALID_MODELS or cached_mode_entry(value, account)):
+            return value
+        if mode == "task" and value != "auto" and (value in VALID_MODELS or cached_mode_entry(value, account)):
+            return value
+    if mode != "task" and "auto" in mode_ids:
+        return "auto"
+    unlocked = available_models_for_mode(mode, account, include_quota=False)
+    return unlocked[0]["modelId"] if unlocked else (mode_models[0]["modelId"] if mode_models else FALLBACK_MODEL)
 
 
 # ---------------------------------------------------------------- typed settings
@@ -583,8 +750,17 @@ def child_env() -> dict[str, str]:
     return env
 
 
-def current_default_model() -> str:
-    return _valid_model(child_env().get("AGY_GEMINI_MODEL", ""))
+def current_default_mode(account: str | None = None) -> str:
+    return valid_mode(child_env().get("AGY_GEMINI_MODE", DEFAULT_MODE), account)
+
+
+def current_default_model(*, mode: str | None = None, account: str | None = None) -> str:
+    active_mode = valid_mode(mode, account) if mode is not None else current_default_mode(account)
+    return _valid_model(child_env().get("AGY_GEMINI_MODEL", ""), mode=active_mode, account=account)
+
+
+def current_default_thought_level(account: str | None = None) -> str:
+    return valid_thought_level(child_env().get("AGY_GEMINI_THOUGHT_LEVEL", ""), account)
 
 
 def documented_keys() -> tuple[tuple[str, str], ...]:
@@ -602,7 +778,9 @@ def documented_keys() -> tuple[tuple[str, str], ...]:
         ("AGY_GEMINI_HEADLESS", "1"),
         ("AGY_GEMINI_STRIP_PROXY", ""),
         ("AGY_GEMINI_SKIP_SERVER_CHECK", ""),
+        ("AGY_GEMINI_MODE", current_default_mode()),
         ("AGY_GEMINI_MODEL", current_default_model()),
+        ("AGY_GEMINI_THOUGHT_LEVEL", current_default_thought_level()),
         ("AGY_GEMINI_TIMEOUT", "3600"),
         ("AGY_GEMINI_WINDOW", "0"),
         ("AGY_GEMINI_PAGE_WAIT", "60"),
