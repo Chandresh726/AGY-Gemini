@@ -536,10 +536,10 @@ async def tail_activity(session: Session, start: int, stop: asyncio.Event, sink:
 
 
 def cancel(session: Session) -> None:
+    session.cancelled = True
     if session.id:
         config.mark_session_cancelled(session.id)
     if session.proc and session.proc.returncode is None:
-        session.cancelled = True
         tid = config.active_tab_for_run(session.run_key or "")
         chat_url = session.chat
         if (tid or chat_url) and not session._stop_sent:
@@ -625,7 +625,7 @@ def _build_bridge_argv(
         argv.extend(["--resume-chat", resume, "--account", session.chat_account])
     elif session.account:
         argv.extend(["--account", session.account])
-    if not resume and (not session.started or window == "0"):
+    if not resume and (not session.started or window == "0" or (not session.chat and bool(session.compacted_at))):
         argv.append("--new")
     return argv
 
@@ -707,6 +707,8 @@ async def run_turn(
     mode_mismatch = bool(persistent_chat and resume and session.chat_mode and session.chat_mode != session.mode)
 
     session.run_key = f"{os.getpid()}-{session.id}"
+    session.cancelled = False
+    session._stop_sent = False
     if session.id:
         config.clear_session_cancelled(session.id)
     marker = config.ACTIVE_DIR / session.run_key
@@ -770,6 +772,8 @@ async def run_turn(
             if outcome == "cancelled":
                 return "cancelled"
 
+        if session.cancelled:
+            return "cancelled"
         argv = _build_bridge_argv(session, window, timeout, persistent_chat=persistent_chat, resume=resume)
         start = _activity_offset()
         status, code, err_tail, answer = await _run(
@@ -803,6 +807,8 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
                persistent_chat: bool, resume: str | None, skip_history: bool = False,
                defer_failure: bool = False, defer_housekeeping: bool = False, skip_local_health: bool = False,
                internal: bool = False) -> tuple[str, int, list[str], str]:
+    if session.cancelled:
+        return "cancelled", 0, [], ""
     t0 = time.monotonic()
     flags = (winplat.CREATE_NO_WINDOW | winplat.CREATE_NEW_PROCESS_GROUP) if winplat.IS_WINDOWS else 0
     child_env = {**config.child_env(), "AGY_GEMINI_RUN_KEY": session.run_key,
@@ -812,13 +818,14 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     proc = await asyncio.create_subprocess_exec(
         *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         limit=1024 * 1024, cwd=session.cwd, env=child_env, creationflags=flags)
-    session.proc, session.cancelled, session._stop_sent = proc, False, False
+    session.proc, session._stop_sent = proc, False
     stop = asyncio.Event()
     tailer = asyncio.create_task(tail_activity(session, start, stop, sink))
     saved_chat = session.chat
     prior_cid = chrome.conversation_id(saved_chat or "")
     session.chat = None if (window == "0" or internal) else session.chat
-    lead = "" if internal else (history_note(session) if (session.started and window == "0" and not resume and not skip_history) else "")
+    need_lead = session.started and not resume and not skip_history and (window == "0" or (not saved_chat and bool(session.compacted_at)))
+    lead = "" if internal else (history_note(session) if need_lead else "")
     assert proc.stdin is not None
     proc.stdin.write((lead + text).encode("utf-8"))
     await proc.stdin.drain()

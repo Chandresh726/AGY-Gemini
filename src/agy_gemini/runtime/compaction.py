@@ -160,19 +160,21 @@ def build_transcript_prompt(
     if plan_block:
         parts.append(plan_block)
 
-    # Assemble uncompacted turns newest-first within budget, preserving user prompts generously.
+    # Assemble uncompacted turns newest-first within budget, preserving pinned user prompts generously.
     remaining = max(2000, budget)
     turn_blocks: list[str] = []
     included_qids: set[str] = set()
     uncompacted_set = set(qids)
+    pinned_set = set(session.pinned_qids or ())
     omitted_count = 0
     rev_qids = list(reversed(qids))
     for idx, qid in enumerate(rev_qids):
         q_text, a_text = read_turn_texts(d, qid)
         if not q_text and not a_text:
             continue
-        if len(q_text) > 2000:
-            q_text = q_text[:2000].rstrip() + "... [truncated]"
+        q_limit = 6000 if qid in pinned_set else 2000
+        if len(q_text) > q_limit:
+            q_text = q_text[:q_limit].rstrip() + "... [truncated]"
         if len(a_text) > 2500:
             a_text = a_text[:2500].rstrip() + "... [truncated]"
         block = f"### Turn {qid}\nUser: {q_text}\nAssistant: {a_text}"
@@ -194,8 +196,8 @@ def build_transcript_prompt(
             q_text, _ = read_turn_texts(d, qid)
             if not q_text:
                 continue
-            if len(q_text) > 1000:
-                q_text = q_text[:1000].rstrip() + "... [truncated]"
+            if len(q_text) > 3000:
+                q_text = q_text[:3000].rstrip() + "... [truncated]"
             pin_lines.append(f"- [{qid}] {q_text}")
         if pin_lines:
             parts.append("[Pinned User Goals (from omitted earlier turns)]\n" + "\n".join(pin_lines))

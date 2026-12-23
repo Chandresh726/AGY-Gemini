@@ -435,6 +435,32 @@ class TestCompaction(unittest.TestCase):
         ):
             self.assertIn(expected, doc_keys)
 
+    def test_git_exclude_compactions_cancel_without_proc_and_long_pinned_prompt(self) -> None:
+        from agy_gemini.runtime import bridge
+
+        # 1. _ensure_git_exclude adds compactions/ to both fresh and legacy exclude files.
+        excl = self.tmp / "exclude"
+        excl.write_text(f"\n# agy-gemini bridge\n/{config.STATE_FOLDER}/questions/\n", encoding="utf-8")
+        with mock.patch.object(bridge, "_git_exclude_path", return_value=excl):
+            bridge._ensure_git_exclude(self.ws)
+        self.assertIn(f"/{config.STATE_FOLDER}/compactions/", excl.read_text(encoding="utf-8"))
+
+        # 2. cancel() marks session.cancelled even when no subprocess is currently attached.
+        s = runner.Session(id="comp-cancel-gap", cwd=str(self.ws))
+        runner.cancel(s)
+        self.assertTrue(s.cancelled)
+
+        # 3. Long pinned prompt (>2000 chars) is preserved up to 6000 chars in transcript prompt.
+        state_dir = self.ws / config.STATE_FOLDER
+        (state_dir / "questions").mkdir(parents=True, exist_ok=True)
+        (state_dir / "answers").mkdir(parents=True, exist_ok=True)
+        long_req = ("A" * 2500) + " FINAL_REQUIREMENT_MARKER"
+        (state_dir / "questions" / "q1.md").write_text(long_req, encoding="utf-8")
+        (state_dir / "answers" / "q1.md").write_text("Understood.", encoding="utf-8")
+        s_pin = runner.Session(id="comp-long-pin", cwd=str(self.ws), qids=["q1"], pinned_qids=["q1"])
+        transcript = compaction.build_transcript_prompt(s_pin, prior_summary="", plan_block="", qids=["q1"])
+        self.assertIn("FINAL_REQUIREMENT_MARKER", transcript)
+
 
 if __name__ == "__main__":
     unittest.main()

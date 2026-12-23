@@ -156,10 +156,17 @@ def _ensure_git_exclude(project: Path) -> None:
         if excl is None:
             return
         existing = excl.read_text(encoding="utf-8", errors="replace") if excl.exists() else ""
+        compactions_entry = f"/{config.STATE_FOLDER}/compactions/"
         if f"/{config.STATE_FOLDER}/questions/" not in existing:
             with open(excl, "a", encoding="utf-8", newline="\n") as f:
-                f.write(f"\n# agy-gemini bridge\n/{config.STATE_FOLDER}/questions/\n/{config.STATE_FOLDER}/answers/\n"
-                        f"/{config.STATE_FOLDER}/bridge.json*\n/{config.STATE_FOLDER}/.lock\n")
+                f.write(
+                    f"\n# agy-gemini bridge\n/{config.STATE_FOLDER}/questions/\n/{config.STATE_FOLDER}/answers/\n"
+                    f"{compactions_entry}\n/{config.STATE_FOLDER}/bridge.json*\n/{config.STATE_FOLDER}/.lock\n"
+                )
+        elif compactions_entry not in existing:
+            with open(excl, "a", encoding="utf-8", newline="\n") as f:
+                prefix = "" if not existing or existing.endswith("\n") else "\n"
+                f.write(f"{prefix}{compactions_entry}\n")
     except (OSError, RuntimeError):
         pass
 
