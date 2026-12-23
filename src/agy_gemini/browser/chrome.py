@@ -382,7 +382,7 @@ class Browser:
             'const reply=(replyEls[replyEls.length-1]?.innerText||"");'
             'const uqEls=[...document.querySelectorAll("user-query")];'
             'const mrEls=[...document.querySelectorAll("model-response")];'
-            'const domChars=uqEls.reduce((s,e)=>s+(e.innerText||"").length,0)+mrEls.reduce((s,e)=>s+(e.innerText||"").length,0);'
+            'const domChars=uqEls.reduce((s,e)=>s+(e.textContent||"").length,0)+mrEls.reduce((s,e)=>s+(e.textContent||"").length,0);'
             'const status=(mrEls[mrEls.length-1]?.innerText||"").trim().split(/\\n+/)[0].slice(0,120);'
             + BANNERS_JS +
             'return {url:location.href,allowed,generating,thought,reply,status,'

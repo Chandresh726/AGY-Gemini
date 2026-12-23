@@ -551,7 +551,11 @@ async def tail_activity(
                             if stats is not None:
                                 stats["tool_calls"] = stats.get("tool_calls", 0) + 1
                                 raw_ac = rec.get("args_chars")
-                                ac = int(raw_ac) if isinstance(raw_ac, int) and raw_ac >= 0 else len(json.dumps(rec.get("args") or {}, ensure_ascii=False))
+                                ac = (
+                                    int(raw_ac)
+                                    if isinstance(raw_ac, int) and not isinstance(raw_ac, bool) and raw_ac >= 0
+                                    else len(json.dumps(rec.get("args") or {}, ensure_ascii=False))
+                                )
                                 stats["tool_chars"] = stats.get("tool_chars", 0) + ac
                             await sink.tool_start(rec)
                     elif phase == "progress" and rid in shown:
@@ -559,7 +563,11 @@ async def tail_activity(
                     elif phase == "end" and rid in shown:
                         if stats is not None:
                             raw_rc = rec.get("result_chars")
-                            rc = int(raw_rc) if isinstance(raw_rc, int) and raw_rc >= 0 else len(str(rec.get("preview") or ""))
+                            rc = (
+                                int(raw_rc)
+                                if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) and raw_rc >= 0
+                                else len(str(rec.get("preview") or ""))
+                            )
                             stats["tool_chars"] = stats.get("tool_chars", 0) + rc
                         await sink.tool_end(rec)
         except (FileNotFoundError, OSError):
@@ -811,9 +819,10 @@ async def run_turn(
                 outcome, _ = await _compact(trigger_reason)
                 if outcome == "cancelled":
                     return "cancelled"
-                _rollover_chat(session, resume)
-                await sink.usage_update(compaction.compute_pressure(session))
-                resume = None
+                if outcome == "compacted" or trigger_reason.startswith("hard_"):
+                    _rollover_chat(session, resume)
+                    await sink.usage_update(compaction.compute_pressure(session))
+                    resume = None
             elif should_trigger and trigger_reason.startswith("hard_"):
                 await sink.progress(
                     f"[agy-gemini] rolling over to a fresh Gemini thread ({trigger_reason}, pressure {pressure.percent}%)"
@@ -836,6 +845,7 @@ async def run_turn(
             defer_housekeeping=defer_housekeeping, skip_local_health=skip_local_health)
         if status != "cancelled" and code in (1, 3) and persistent_chat and resume:
             _rollover_chat(session, resume)
+            await sink.usage_update(compaction.compute_pressure(session))
             await sink.progress("[agy-gemini] saved Gemini chat could not be resumed; rolling over to a fresh thread")
             outcome, _ = await _compact("resume_failed", allow_in_place=False)
             if outcome == "cancelled":
@@ -999,7 +1009,7 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
             session.chat_est_tokens = compaction.baseline_tokens(session.chat_mode or session.mode)
             session.chat_tool_calls = 0
             session.chat_dom_chars = 0
-        attachments = len(re.findall(r'\[Attached (?:image|file) "', text))
+        attachments = len(re.findall(r'\[Attached (?:image|audio|media|file) "', text))
         turn_tokens = compaction.estimate_turn_tokens(
             prompt_chars=len(lead) + len(text),
             answer_chars=len(answer),

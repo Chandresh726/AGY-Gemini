@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -571,6 +573,185 @@ class TestCompaction(unittest.TestCase):
         self.assertTrue(calls[0]["internal"])
         self.assertIsNone(calls[1]["resume"])
         self.assertTrue(any(u.est_tokens == 0 and u.tool_calls == 0 for u in usage_events))
+
+    def test_terminal_sink_usage_update_and_soft_trigger_failure_preserves_chat(self) -> None:
+        from agy_gemini.cli.main import TerminalSink
+
+        # 1. TerminalSink handles usage_update during runner.run_turn without AttributeError.
+        s_cli = runner.Session(
+            id="comp-cli-sink", cwd=str(self.ws), mode="task", started=True,
+            chat="https://gemini.google.com/app/1111aaaa2222bbbb", chat_account="u@example.com",
+            chat_mode="task", chat_turns=4, chat_est_tokens=460_000, qids=["q1"],
+        )
+        self._write_turn("q1", "Initial CLI prompt", "Initial CLI answer")
+        cli_sink = TerminalSink(quiet=True)
+
+        async def fake_cli_run(session, argv, start, text, window, sink_arg, **kwargs):
+            if kwargs.get("internal"):
+                return "end_turn", 0, [], "<summary>\n## Completed Work\nDone.\n</summary>"
+            await sink_arg.usage_update(compaction.compute_pressure(session))
+            return "end_turn", 0, [], "CLI OK"
+
+        with mock.patch.object(runner, "_run", side_effect=fake_cli_run), \
+             mock.patch.object(config, "auto_compact_enabled", return_value=True):
+            res = asyncio.run(runner.run_turn(s_cli, "Follow up", cli_sink, persistent_chat=True))
+        self.assertEqual(res, "end_turn")
+
+        # 2. Soft trigger whose compaction is skipped/failed preserves session.chat and does NOT roll over.
+        orig_chat = "https://gemini.google.com/app/3333cccc4444dddd"
+        s_soft = runner.Session(
+            id="comp-soft-skip", cwd=str(self.ws), mode="task", started=True,
+            chat=orig_chat, chat_account="u@example.com", chat_mode="task",
+            chat_turns=4, chat_est_tokens=390_000, compact_failures=compaction.MAX_CONSECUTIVE_FAILURES,
+            last_turn_ts=time.time() - 3600.0, qids=["q1"],
+        )
+        seen_resumes: list[str | None] = []
+
+        async def fake_soft_run(session, argv, start, text, window, sink_arg, **kwargs):
+            seen_resumes.append(kwargs.get("resume"))
+            return "end_turn", 0, [], "Kept chat"
+
+        with mock.patch.object(runner, "_run", side_effect=fake_soft_run), \
+             mock.patch.object(config, "auto_compact_enabled", return_value=True):
+            res = asyncio.run(runner.run_turn(s_soft, "Continue", RecordingSink(), persistent_chat=True))
+        self.assertEqual(res, "end_turn")
+        self.assertEqual(seen_resumes, [orig_chat])
+        self.assertEqual(s_soft.chat, orig_chat)
+
+        # 3. auto_compact_enabled=False: soft_* does NOT roll over, hard_* rolls over without compacting.
+        s_off_soft = runner.Session(
+            id="comp-off-soft", cwd=str(self.ws), mode="task", started=True,
+            chat=orig_chat, chat_account="u@example.com", chat_mode="task",
+            chat_turns=4, chat_est_tokens=390_000, last_turn_ts=time.time() - 3600.0, qids=["q1"],
+        )
+        seen_off_soft: list[str | None] = []
+
+        async def fake_off_soft(session, argv, start, text, window, sink_arg, **kwargs):
+            seen_off_soft.append(kwargs.get("resume"))
+            return "end_turn", 0, [], "OK"
+
+        with mock.patch.object(runner, "_run", side_effect=fake_off_soft), \
+             mock.patch.object(config, "auto_compact_enabled", return_value=False):
+            asyncio.run(runner.run_turn(s_off_soft, "Continue", RecordingSink(), persistent_chat=True))
+        self.assertEqual(seen_off_soft, [orig_chat])
+
+        s_off_hard = runner.Session(
+            id="comp-off-hard", cwd=str(self.ws), mode="task", started=True,
+            chat=orig_chat, chat_account="u@example.com", chat_mode="task",
+            chat_turns=4, chat_est_tokens=470_000, qids=["q1"],
+        )
+        seen_off_hard: list[tuple[bool, str | None]] = []
+
+        async def fake_off_hard(session, argv, start, text, window, sink_arg, **kwargs):
+            seen_off_hard.append((bool(kwargs.get("internal")), kwargs.get("resume")))
+            return "end_turn", 0, [], "OK"
+
+        with mock.patch.object(runner, "_run", side_effect=fake_off_hard), \
+             mock.patch.object(config, "auto_compact_enabled", return_value=False):
+            asyncio.run(runner.run_turn(s_off_hard, "Continue", RecordingSink(), persistent_chat=True))
+        self.assertEqual(seen_off_hard, [(False, None)])
+
+    def test_telemetry_plumbing_config_edge_cases_and_stale_session_reset(self) -> None:
+        from agy_gemini.runtime import chats
+
+        # 1. _float_setting rejects nan/inf, clamps negative, and soft_ratio clamps >1.0.
+        with mock.patch.object(config, "child_env", return_value={
+            "AGY_GEMINI_COMPACT_SOFT_RATIO": "nan",
+            "AGY_GEMINI_COMPACT_IDLE_MINUTES": "inf",
+        }):
+            self.assertAlmostEqual(config.compact_soft_ratio(), 0.80)
+            self.assertAlmostEqual(config.compact_idle_minutes(), 15.0)
+        with mock.patch.object(config, "child_env", return_value={
+            "AGY_GEMINI_COMPACT_SOFT_RATIO": "1.5",
+            "AGY_GEMINI_COMPACT_IDLE_MINUTES": "-5",
+        }):
+            self.assertAlmostEqual(config.compact_soft_ratio(), 1.0)
+            self.assertAlmostEqual(config.compact_idle_minutes(), 0.0)
+
+        # 2. Disabling all 4 signals yields ratio=0 and never triggers compaction.
+        s_dis = runner.Session(
+            id="comp-disabled", cwd=str(self.ws), chat="https://gemini.google.com/app/5555eeee6666ffff",
+            chat_turns=99, chat_est_tokens=999_999, chat_tool_calls=999, chat_dom_chars=999_999,
+        )
+        with mock.patch.object(config, "compact_max_tokens", return_value=0), \
+             mock.patch.object(config, "compact_max_tool_calls", return_value=0), \
+             mock.patch.object(config, "compact_max_dom_chars", return_value=0), \
+             mock.patch.object(config, "max_turns_per_chat", return_value=0):
+            trig, reason, pressure = compaction.should_auto_compact(s_dis)
+        self.assertFalse(trig)
+        self.assertEqual(reason, "")
+        self.assertEqual(pressure.percent, 0)
+        self.assertEqual(pressure.ratios, {})
+
+        # 3. Legacy session JSON without new pressure fields loads with zero defaults.
+        config.SESS_DIR.mkdir(parents=True, exist_ok=True)
+        legacy_id = "comp-legacy-json"
+        legacy_path = config.SESS_DIR / f"{legacy_id}.json"
+        legacy_path.write_text(json.dumps({
+            "id": legacy_id, "cwd": str(self.ws), "mode": "task", "started": True,
+            "chat": "https://gemini.google.com/app/7777aaaa8888bbbb", "chat_turns": 5,
+        }), encoding="utf-8")
+        loaded = runner.Session.load(legacy_id, str(self.ws))
+        self.assertEqual(loaded.chat_est_tokens, 0)
+        self.assertEqual(loaded.chat_tool_calls, 0)
+        self.assertEqual(loaded.chat_dom_chars, 0)
+        self.assertEqual(loaded.last_turn_ts, 0.0)
+
+        # 4. enqueue_stale_sessions resets pressure counters when clearing an expired chat.
+        stale_id = "comp-stale-reset"
+        stale_path = config.SESS_DIR / f"{stale_id}.json"
+        stale_path.write_text(json.dumps({
+            "id": stale_id, "cwd": str(self.ws), "mode": "task", "chat_mode": "task",
+            "chat": "https://gemini.google.com/app/9999cccc0000dddd",
+            "chat_turns": 12, "chat_est_tokens": 320_000, "chat_tool_calls": 65, "chat_dom_chars": 140_000,
+        }), encoding="utf-8")
+        old_ts = time.time() - (40 * 86400)
+        os.utime(stale_path, (old_ts, old_ts))
+        chats.enqueue_stale_sessions(ttl_hours=24)
+        updated = json.loads(stale_path.read_text(encoding="utf-8"))
+        self.assertIsNone(updated["chat"])
+        self.assertEqual(updated["chat_turns"], 0)
+        self.assertEqual(updated["chat_est_tokens"], 0)
+        self.assertEqual(updated["chat_tool_calls"], 0)
+        self.assertEqual(updated["chat_dom_chars"], 0)
+        self.assertEqual(updated["chat_mode"], "")
+
+        # 5. tail_activity prefers args_chars/result_chars over truncated previews, falls back, and ignores bools.
+        sid = "comp-tail-stats"
+        records = [
+            {"id": "c1", "tool": "read_file", "phase": "start", "args": {"session_id": sid, "path": "a.py"}, "args_chars": 5000},
+            {"id": "c1", "tool": "read_file", "phase": "end", "ok": True, "preview": "short", "result_chars": 12000},
+            {"id": "c2", "tool": "edit_file", "phase": "start", "args": {"session_id": sid, "x": "abc"}, "args_chars": True},
+            {"id": "c2", "tool": "edit_file", "phase": "end", "ok": True, "preview": "1234567890", "result_chars": False},
+        ]
+        self.activity.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+        s_tail = runner.Session(id=sid, cwd=str(self.ws))
+        stats = {"tool_calls": 0, "tool_chars": 0}
+        stop = asyncio.Event()
+        stop.set()
+        with mock.patch.object(config, "activity_path", return_value=self.activity):
+            asyncio.run(runner.tail_activity(s_tail, 0, stop, RecordingSink(), stats=stats))
+        self.assertEqual(stats["tool_calls"], 2)
+        expected_c2_args = len(json.dumps({"session_id": sid, "x": "abc"}, ensure_ascii=False))
+        self.assertEqual(stats["tool_chars"], 5000 + 12000 + expected_c2_args + 10)
+
+        # 6. MCP server _tool_begin and safe() log full args_chars/result_chars beyond 4k/2k truncation.
+        from agy_gemini.mcp import server as mcp_server
+
+        logged: list[dict] = []
+
+        @mcp_server.safe
+        def _big_tool(payload: str = "") -> str:
+            return "R" * 5000
+
+        with mock.patch.object(mcp_server, "activity", side_effect=lambda **kw: logged.append(kw)):
+            _big_tool(payload="A" * 6000)
+        start_ev = next(e for e in logged if e.get("phase") == "start")
+        end_ev = next(e for e in logged if e.get("phase") == "end")
+        self.assertEqual(len(start_ev["args"]["payload"]), 4000)
+        self.assertGreater(start_ev["args_chars"], 6000)
+        self.assertEqual(len(end_ev["preview"]), 2000)
+        self.assertEqual(end_ev["result_chars"], 5000)
 
 
 if __name__ == "__main__":

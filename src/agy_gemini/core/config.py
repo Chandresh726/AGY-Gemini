@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -502,9 +503,12 @@ def _int_setting(key: str, default: int, *, minimum: int = 0) -> int:
 
 def _float_setting(key: str, default: float, *, minimum: float = 0.0) -> float:
     try:
-        return max(minimum, float((child_env().get(key) or str(default)).strip()))
+        val = float((child_env().get(key) or str(default)).strip())
     except ValueError:
         return default
+    if not math.isfinite(val):
+        return default
+    return max(minimum, val)
 
 
 def cdp_port() -> int:
