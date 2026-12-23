@@ -466,6 +466,7 @@ def _restore_headless_if_safe(
         verify_flag.unlink(missing_ok=True)
         return False
     try:
+        restarted = False
         with config.file_lock(config.CACHE_DIR / "browser-tabs.lock", timeout=30):
             others = {k: v for k, v in runner.active_runs().items() if k != run_owner}
             if others:
@@ -475,9 +476,11 @@ def _restore_headless_if_safe(
             verify_flag.unlink(missing_ok=True)
             if open_target:
                 chrome.ensure_browser()
-                br.run("tab", "new", target_url)
-                _wait_for_gemini_editor(br, target_url=target_url, allow_recovery=False)
-            return True
+            restarted = True
+        if restarted and open_target:
+            br.run("tab", "new", target_url)
+            _wait_for_gemini_editor(br, target_url=target_url, allow_recovery=False)
+        return restarted
     except (OSError, TimeoutError, RuntimeError, subprocess.SubprocessError):
         if open_target:
             raise
@@ -496,11 +499,12 @@ def _recover_google_verification(
         return False
     wait_s = config.verify_wait_seconds()
     modal_timeout = max(wait_s, 300)
+    lock_timeout = 2 * modal_timeout + wait_s + 60
     project_str = str(project) if project else ""
     active_bridge = client_proxy.resolve_bridge(project_str, sid=session_id, allow_ambiguous=False)
     interactive = bool(active_bridge and active_bridge.get("rpc_url"))
     try:
-        with config.file_lock(config.CACHE_DIR / "verification.lock", timeout=modal_timeout + 30):
+        with config.file_lock(config.CACHE_DIR / "verification.lock", timeout=lock_timeout):
             live_url = br.run("get", "url", check=False)
             if live_url and not _is_google_verification_url(live_url) and br.eval(_EDITOR_READY_JS) is True:
                 return True
