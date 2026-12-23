@@ -180,8 +180,7 @@ class TestACP(unittest.TestCase):
             self.assertIn(cap_key, caps["sessionCapabilities"])
 
         self.assertIn("configOptions", by_id[4]["result"])
-        self.assertEqual(by_id[4]["result"]["modes"]["currentModeId"], "chat")
-        self.assertEqual(by_id[4]["result"]["models"]["currentModelId"], "auto")
+        self.assertEqual(by_id[4]["result"]["models"]["currentModelId"], "chat/auto")
         updates = [m["params"]["update"] for m in sent if m.get("method") == "session/update"]
         self.assertTrue(any(u.get("sessionUpdate") == "available_commands_update" for u in updates))
         self.assertTrue(any(u.get("sessionUpdate") == "session_info_update" and u.get("title") == "My Plan" for u in updates))
@@ -444,19 +443,28 @@ class TestACP(unittest.TestCase):
             sid = next(m["result"]["sessionId"] for m in sent if m.get("id") == 1)
             live_obj = acp.sessions[sid]
 
-            # 1. Default is chat + auto -> no thought_level option yet.
+            # 1. Default is chat/auto -> no separate mode option and no thought_level option yet.
             opts1 = {o["id"]: o for o in next(m["result"]["configOptions"] for m in sent if m.get("id") == 1)}
-            self.assertEqual(opts1["mode"]["currentValue"], "chat")
-            self.assertEqual(opts1["model"]["currentValue"], "auto")
-            self.assertEqual([o["value"] for o in opts1["model"]["options"]], ["auto", "helium", "neon"])
+            self.assertNotIn("mode", opts1)
+            self.assertEqual(opts1["model"]["currentValue"], "chat/auto")
+            self.assertEqual(
+                [(o["value"], o["name"]) for o in opts1["model"]["options"]],
+                [
+                    ("chat/auto", "Auto (Chat)"),
+                    ("chat/helium", "Helium (Chat)"),
+                    ("chat/neon", "Neon (Chat)"),
+                    ("task/helium", "Helium (Task)"),
+                    ("task/neon", "Neon (Task)"),
+                ],
+            )
             self.assertNotIn("thought_level", opts1)
 
-            # 2. Switch model to helium in chat -> thought_level appears dynamically; Session object kept in place.
+            # 2. Switch model to chat/helium -> thought_level appears dynamically; Session object kept in place.
             await acp.handle({"id": 2, "method": "session/set_config_option",
-                              "params": {"sessionId": sid, "configId": "model", "value": "helium"}})
+                              "params": {"sessionId": sid, "configId": "model", "value": "chat/helium"}})
             self.assertIs(acp.sessions[sid], live_obj)
             opts2 = {o["id"]: o for o in next(m["result"]["configOptions"] for m in sent if m.get("id") == 2)}
-            self.assertEqual(opts2["model"]["currentValue"], "helium")
+            self.assertEqual(opts2["model"]["currentValue"], "chat/helium")
             self.assertIn("thought_level", opts2)
             self.assertEqual(opts2["thought_level"]["currentValue"], "medium")
 
@@ -466,15 +474,15 @@ class TestACP(unittest.TestCase):
             opts3 = {o["id"]: o for o in next(m["result"]["configOptions"] for m in sent if m.get("id") == 3)}
             self.assertEqual(opts3["thought_level"]["currentValue"], "high")
 
-            # 4. Switch back to auto then switch mode to task -> auto dropped, falls back to helium, thought_level hidden.
+            # 4. Switch to chat/auto, then to task/helium -> mode becomes task, thought_level hidden.
             await acp.handle({"id": 4, "method": "session/set_config_option",
-                              "params": {"sessionId": sid, "configId": "model", "value": "auto"}})
+                              "params": {"sessionId": sid, "configId": "model", "value": "chat/auto"}})
             await acp.handle({"id": 5, "method": "session/set_config_option",
-                              "params": {"sessionId": sid, "configId": "mode", "value": "task"}})
+                              "params": {"sessionId": sid, "configId": "model", "value": "task/helium"}})
             opts5 = {o["id"]: o for o in next(m["result"]["configOptions"] for m in sent if m.get("id") == 5)}
-            self.assertEqual(opts5["mode"]["currentValue"], "task")
-            self.assertEqual(opts5["model"]["currentValue"], "helium")
-            self.assertEqual([o["value"] for o in opts5["model"]["options"]], ["helium", "neon"])
+            self.assertEqual(opts5["model"]["currentValue"], "task/helium")
+            self.assertEqual(acp.sessions[sid].mode, "task")
+            self.assertTrue(acp.sessions[sid].task)
             self.assertNotIn("thought_level", opts5)
 
             # 5. Reject thought_level while in task mode and reject unavailable/locked model.
@@ -483,7 +491,7 @@ class TestACP(unittest.TestCase):
             err6 = next(m for m in sent if m.get("id") == 6)
             self.assertIn("error", err6)
             await acp.handle({"id": 61, "method": "session/set_model",
-                              "params": {"sessionId": sid, "modelId": "carbon"}})
+                              "params": {"sessionId": sid, "modelId": "task/carbon"}})
             err61 = next(m for m in sent if m.get("id") == 61)
             self.assertIn("error", err61)
 
@@ -514,8 +522,8 @@ class TestACP(unittest.TestCase):
             self.assertEqual(acp.sessions[sid].mode, "chat")
             acp.sessions[sid].proc = None
             with config.file_lock(config.SESS_DIR / f"{sid}.turn.lock", blocking=False):
-                await acp.handle({"id": 72, "method": "session/set_mode",
-                                  "params": {"sessionId": sid, "modeId": "task"}})
+                await acp.handle({"id": 72, "method": "session/set_config_option",
+                                  "params": {"sessionId": sid, "configId": "model", "value": "task/helium"}})
             err72 = next(m for m in sent if m.get("id") == 72)
             self.assertEqual(err72["error"]["code"], -32000)
             self.assertEqual(acp.sessions[sid].mode, "chat")
@@ -526,7 +534,7 @@ class TestACP(unittest.TestCase):
             await acp.handle({"id": 8, "method": "session/load",
                               "params": {"sessionId": "agyg-locked1", "cwd": str(self.tmp)}})
             res8 = next(m["result"] for m in sent if m.get("id") == 8)
-            self.assertEqual(res8["models"]["currentModelId"], "auto")
+            self.assertEqual(res8["models"]["currentModelId"], "chat/auto")
             disk_locked = json.loads((self.sess_dir / "agyg-locked1.json").read_text(encoding="utf-8"))
             self.assertEqual(disk_locked["model"], "auto")
             self.assertEqual(disk_locked["cwd"], str(self.ws))

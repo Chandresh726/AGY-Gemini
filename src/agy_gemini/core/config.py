@@ -237,12 +237,12 @@ def _norm_mode_key(text: str) -> str:
     return re.sub(r"\s+", " ", str(text or "").replace("&", " and ").strip()).lower()
 
 
-def normalize_model_id(raw: str | None, account: str | None = None) -> str:
+def normalize_model_id(raw: str | None, account: str | None = None, *, mode: str | None = None) -> str:
     """Normalize a model identifier (including legacy fast/deep/code aliases) to its canonical ID."""
     key = (raw or "").strip().lower()
     if not key:
         return ""
-    if (entry := cached_mode_entry(key, account)):
+    if (entry := cached_mode_entry(key, account, mode=mode)):
         return str(entry["id"])
     if key in LEGACY_MODEL_ALIASES:
         return LEGACY_MODEL_ALIASES[key]
@@ -412,6 +412,39 @@ def available_models_for_mode(mode: str, account: str | None = None, *, include_
             seen.add(mid)
             models.append({"modelId": mid, "name": str(m["display_name"])})
     return models
+
+
+def split_mode_model_id(raw: str | None) -> tuple[str | None, str]:
+    """Split a combined ``chat/<model>`` or ``task/<model>`` identifier into ``(mode, model_id)``."""
+    text = str(raw or "").strip()
+    if "/" in text:
+        prefix, rest = text.split("/", 1)
+        norm_prefix = prefix.strip().lower()
+        if norm_prefix in VALID_MODES:
+            return norm_prefix, rest.strip()
+    return None, text
+
+
+def format_mode_model_id(mode: str, model_id: str) -> str:
+    """Format a mode and canonical model ID as ``chat/<model>`` or ``task/<model>``."""
+    norm_mode = "task" if str(mode or "").strip().lower() == "task" else "chat"
+    return f"{norm_mode}/{str(model_id or '').strip().lower()}"
+
+
+def combined_models_for_account(account: str | None = None, *, include_quota: bool = True) -> list[dict[str, str]]:
+    """Return distinct mode-qualified model choices (``chat/<id>`` and ``task/<id>``)."""
+    out: list[dict[str, str]] = []
+    for mode, label in (("chat", "Chat"), ("task", "Task")):
+        if mode == "task" and not task_mode_enabled(account):
+            continue
+        for m in available_models_for_mode(mode, account, include_quota=include_quota):
+            mid = str(m["modelId"])
+            name = str(m["name"])
+            out.append({
+                "modelId": format_mode_model_id(mode, mid),
+                "name": f"{name} ({label})",
+            })
+    return out
 
 
 def available_models_for_account(account: str | None = None, *, include_quota: bool = True) -> list[dict[str, str]]:

@@ -42,7 +42,9 @@ _rpc_url = ""
 _rpc_token = ""
 
 
-def available_models(mode: str = "chat") -> list[dict[str, str]]:
+def available_models(mode: str | None = None) -> list[dict[str, str]]:
+    if mode is None:
+        return config.combined_models_for_account()
     return config.available_models_for_mode(mode)
 
 
@@ -66,24 +68,17 @@ def _build_config_options(s: Session) -> list[dict]:
     if active_model != s.model:
         s.model = active_model
 
+    combined = config.combined_models_for_account()
+    active_qualified = config.format_mode_model_id(active_mode, active_model)
     opts: list[dict] = [
-        {
-            "id": "mode",
-            "name": "Mode",
-            "description": "Gemini conversation mode (Chat or Task)",
-            "category": "mode",
-            "type": "select",
-            "currentValue": active_mode,
-            "options": modes,
-        },
         {
             "id": "model",
             "name": "Model",
-            "description": "Gemini model for the active mode",
+            "description": "Gemini model and mode (Chat or Task)",
             "category": "model",
             "type": "select",
-            "currentValue": active_model,
-            "options": [{"value": m["modelId"], "name": m["name"]} for m in mode_models],
+            "currentValue": active_qualified,
+            "options": [{"value": m["modelId"], "name": m["name"]} for m in combined],
         },
     ]
     if config.model_supports_thought_level(active_mode, active_model):
@@ -106,16 +101,12 @@ def _build_config_options(s: Session) -> list[dict]:
 
 def _session_config_payload(s: Session) -> dict:
     config_options = _build_config_options(s)
-    modes = config.available_modes_for_account()
+    model_opt = config_options[0]
     return {
         "configOptions": config_options,
-        "models": {"currentModelId": s.model, "availableModels": available_models(s.mode)},
-        "modes": {
-            "currentModeId": s.mode,
-            "availableModes": [
-                {"id": m["value"], "name": m["name"], **({"description": m["description"]} if m.get("description") else {})}
-                for m in modes
-            ],
+        "models": {
+            "currentModelId": model_opt["currentValue"],
+            "availableModels": [{"modelId": o["value"], "name": o["name"]} for o in model_opt["options"]],
         },
     }
 
@@ -138,38 +129,54 @@ def _persist_session_config(s: Session, *, reset_chat: bool = False) -> None:
             s.save()
 
 
+def _switch_mode_and_persist(s: Session, target_mode: str, target_model: str | None = None) -> list[dict]:
+    """Archive/clear the active conversation under ``turn.lock`` when switching mode, then persist."""
+    if s.proc is not None:
+        raise BlockingIOError("cannot change mode while a task is running in this session")
+    with config.file_lock(config.SESS_DIR / f"{s.id}.turn.lock", blocking=False):
+        runner._archive_chat(s, s.chat)
+        s.chat = s.chat_account = None
+        s.chat_turns = 0
+        s.mode = target_mode
+        s.task = target_mode == "task"
+        if target_model is not None:
+            s.model = target_model
+        else:
+            mode_models = available_models(s.mode)
+            model_ids = {m["modelId"] for m in mode_models}
+            if s.model not in model_ids and mode_models:
+                s.model = mode_models[0]["modelId"]
+        opts = _build_config_options(s)
+        _persist_session_config(s, reset_chat=True)
+        return opts
+
+
 def _apply_config_option(s: Session, config_id: str, raw_value: object) -> list[dict]:
     cid = str(config_id or "").strip()
     val = str(raw_value or "").strip()
-    reset_chat = False
     if cid == "mode":
         allowed_modes = {m["value"] for m in config.available_modes_for_account()}
         norm = val.lower()
         if norm not in allowed_modes:
             raise ValueError(f"unknown mode {raw_value!r}")
         if norm != s.mode:
-            if s.proc is not None:
-                raise BlockingIOError("cannot change mode while a task is running in this session")
-            with config.file_lock(config.SESS_DIR / f"{s.id}.turn.lock", blocking=False):
-                runner._archive_chat(s, s.chat)
-                s.chat = s.chat_account = None
-                s.chat_turns = 0
-                reset_chat = True
-                s.mode = norm
-                s.task = norm == "task"
-                mode_models = available_models(s.mode)
-                model_ids = {m["modelId"] for m in mode_models}
-                if s.model not in model_ids and mode_models:
-                    s.model = mode_models[0]["modelId"]
-                opts = _build_config_options(s)
-                _persist_session_config(s, reset_chat=reset_chat)
-                return opts
+            return _switch_mode_and_persist(s, norm)
     elif cid == "model":
-        norm = config.normalize_model_id(val)
-        mode_models = available_models(s.mode)
+        parsed_mode, parsed_model = config.split_mode_model_id(val)
+        if parsed_mode is not None:
+            allowed_modes = {m["value"] for m in config.available_modes_for_account()}
+            if parsed_mode not in allowed_modes:
+                raise ValueError(f"unknown model {raw_value!r}")
+            target_mode = parsed_mode
+        else:
+            target_mode = s.mode
+        norm = config.normalize_model_id(parsed_model, mode=target_mode)
+        mode_models = available_models(target_mode)
         allowed_models = {m["modelId"] for m in mode_models}
         if not norm or norm not in allowed_models:
             raise ValueError(f"unknown model {raw_value!r}")
+        if target_mode != s.mode:
+            return _switch_mode_and_persist(s, target_mode, norm)
         s.model = norm
     elif cid == "thought_level":
         if not config.model_supports_thought_level(s.mode, s.model):
@@ -183,7 +190,7 @@ def _apply_config_option(s: Session, config_id: str, raw_value: object) -> list[
     else:
         raise ValueError(f"unknown configId {config_id!r}")
     opts = _build_config_options(s)
-    _persist_session_config(s, reset_chat=reset_chat)
+    _persist_session_config(s)
     return opts
 
 
