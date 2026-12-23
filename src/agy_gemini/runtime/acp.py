@@ -42,8 +42,156 @@ _rpc_url = ""
 _rpc_token = ""
 
 
-def available_models() -> list[dict[str, str]]:
-    return config.available_models_for_account()
+def available_models(mode: str | None = None) -> list[dict[str, str]]:
+    if mode is None:
+        return config.combined_models_for_account()
+    return config.available_models_for_mode(mode)
+
+
+def _build_config_options(s: Session) -> list[dict]:
+    modes = config.available_modes_for_account()
+    mode_ids = {m["value"] for m in modes}
+    active_mode = s.mode if s.mode in mode_ids else "chat"
+    if active_mode != s.mode:
+        s.mode = active_mode
+        s.task = active_mode == "task"
+
+    mode_models = available_models(active_mode)
+    model_ids = {m["modelId"] for m in mode_models}
+    norm_model = config.normalize_model_id(s.model)
+    if norm_model in model_ids:
+        active_model = norm_model
+    elif mode_models:
+        active_model = mode_models[0]["modelId"]
+    else:
+        active_model = config.current_default_model(mode=active_mode)
+    if active_model != s.model:
+        s.model = active_model
+
+    combined = config.combined_models_for_account()
+    active_qualified = config.format_mode_model_id(active_mode, active_model)
+    opts: list[dict] = [
+        {
+            "id": "model",
+            "name": "Model",
+            "description": "Gemini model and mode (Chat or Task)",
+            "category": "model",
+            "type": "select",
+            "currentValue": active_qualified,
+            "options": [{"value": m["modelId"], "name": m["name"]} for m in combined],
+        },
+    ]
+    if config.model_supports_thought_level(active_mode, active_model):
+        levels = config.cached_thinking_levels()
+        level_ids = {lvl["value"] for lvl in levels}
+        active_level = s.thought_level if s.thought_level in level_ids else config.valid_thought_level(None)
+        if active_level != s.thought_level:
+            s.thought_level = active_level
+        opts.append({
+            "id": "thought_level",
+            "name": "Thinking level",
+            "description": "Reasoning depth for Chat mode",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": active_level,
+            "options": levels,
+        })
+    return opts
+
+
+def _session_config_payload(s: Session) -> dict:
+    config_options = _build_config_options(s)
+    model_opt = config_options[0]
+    return {
+        "configOptions": config_options,
+        "models": {
+            "currentModelId": model_opt["currentValue"],
+            "availableModels": [{"modelId": o["value"], "name": o["name"]} for o in model_opt["options"]],
+        },
+    }
+
+
+def _persist_session_config(s: Session, *, reset_chat: bool = False) -> None:
+    """Persist mode/model/thought_level on disk without replacing the live Session or clobbering saved cwd."""
+    with config.file_lock(config.SESS_DIR / f"{s.id}.meta.lock", timeout=5):
+        disk = config.read_json(config.SESS_DIR / f"{s.id}.json", None)
+        if isinstance(disk, dict):
+            disk["mode"] = s.mode
+            disk["model"] = s.model
+            disk["thought_level"] = s.thought_level
+            if reset_chat:
+                disk["chat"] = s.chat
+                disk["chat_account"] = s.chat_account
+                disk["chat_turns"] = s.chat_turns
+                disk["prior_chats"] = list(s.prior_chats)
+            config.write_private(config.SESS_DIR / f"{s.id}.json", json.dumps(disk), fsync=False)
+        else:
+            s.save()
+
+
+def _switch_mode_and_persist(s: Session, target_mode: str, target_model: str | None = None) -> list[dict]:
+    """Archive/clear the active conversation under ``turn.lock`` when switching mode, then persist."""
+    if s.proc is not None:
+        raise BlockingIOError("cannot change mode while a task is running in this session")
+    with config.file_lock(config.SESS_DIR / f"{s.id}.turn.lock", blocking=False):
+        runner._archive_chat(s, s.chat)
+        s.chat = s.chat_account = None
+        s.chat_turns = 0
+        s.mode = target_mode
+        s.task = target_mode == "task"
+        if target_model is not None:
+            s.model = target_model
+        else:
+            mode_models = available_models(s.mode)
+            model_ids = {m["modelId"] for m in mode_models}
+            if s.model not in model_ids and mode_models:
+                s.model = mode_models[0]["modelId"]
+        opts = _build_config_options(s)
+        _persist_session_config(s, reset_chat=True)
+        return opts
+
+
+def _apply_config_option(s: Session, config_id: str, raw_value: object) -> list[dict]:
+    cid = str(config_id or "").strip()
+    val = str(raw_value or "").strip()
+    if cid == "mode":
+        allowed_modes = {m["value"] for m in config.available_modes_for_account()}
+        norm = val.lower()
+        if norm not in allowed_modes:
+            raise ValueError(f"unknown mode {raw_value!r}")
+        if norm != s.mode:
+            return _switch_mode_and_persist(s, norm)
+    elif cid == "model":
+        parsed_mode, parsed_model = config.split_mode_model_id(val)
+        if parsed_mode is not None:
+            allowed_modes = {m["value"] for m in config.available_modes_for_account()}
+            if parsed_mode not in allowed_modes:
+                raise ValueError(f"unknown model {raw_value!r}")
+            target_mode = parsed_mode
+        else:
+            target_mode = s.mode
+        norm = config.normalize_model_id(parsed_model, mode=target_mode)
+        mode_models = available_models(target_mode)
+        allowed_models = {m["modelId"] for m in mode_models}
+        if not norm or norm not in allowed_models:
+            raise ValueError(f"unknown model {raw_value!r}")
+        if target_mode != s.mode:
+            return _switch_mode_and_persist(s, target_mode, norm)
+        s.model = norm
+    elif cid == "thought_level":
+        if not config.model_supports_thought_level(s.mode, s.model):
+            raise ValueError("thought_level is not available for the current mode/model")
+        levels = config.cached_thinking_levels()
+        allowed_levels = {lvl["value"] for lvl in levels}
+        norm = re.sub(r"[^a-z0-9]+", "_", val.lower()).strip("_")
+        if norm not in allowed_levels:
+            raise ValueError(f"unknown thought_level {raw_value!r}")
+        s.thought_level = norm
+    else:
+        raise ValueError(f"unknown configId {config_id!r}")
+    opts = _build_config_options(s)
+    _persist_session_config(s)
+    return opts
 
 
 def _detect_client_kind(mcp_servers: list | None = None) -> str:
@@ -416,14 +564,19 @@ async def handle(msg: dict) -> None:
         elif method == "authenticate":
             await reply({})
         elif method == "session/new":
-            sid, model = "agyg-" + uuid.uuid4().hex[:12], config.current_default_model()
+            mode = config.current_default_mode()
+            sid = "agyg-" + uuid.uuid4().hex[:12]
+            model = config.current_default_model(mode=mode)
+            thought_level = config.current_default_thought_level()
             mcp_servers = [m for m in (p.get("mcpServers") or ()) if isinstance(m, dict)]
-            s = Session(id=sid, cwd=p.get("cwd") or os.getcwd(), model=model, started=False,
+            s = Session(id=sid, cwd=p.get("cwd") or os.getcwd(), mode=mode, model=model,
+                        thought_level=thought_level, started=False,
                         client_kind=_detect_client_kind(mcp_servers), mcp_servers=mcp_servers)
             sessions[sid] = s
+            payload = _session_config_payload(s)
             s.save()
             _sync_bridge(s)
-            await reply({"sessionId": sid, "models": {"currentModelId": model, "availableModels": available_models()}})
+            await reply({"sessionId": sid, **payload})
             await _emit_available_commands(sid)
         elif method in ("session/load", "session/resume", "unstable_resumeSession"):
             sid = p.get("sessionId")
@@ -442,7 +595,11 @@ async def handle(msg: dict) -> None:
             _sync_bridge(s)
             if method == "session/load" and not s.proc:
                 await _replay_session_history(s, cwd=saved_cwd if saved_cwd is not None else s.cwd)
-            await reply({"models": {"currentModelId": s.model, "availableModels": available_models()}})
+            before_cfg = (s.mode, s.model, s.thought_level)
+            payload = _session_config_payload(s)
+            if (s.mode, s.model, s.thought_level) != before_cfg and Session.exists(s.id):
+                _persist_session_config(s)
+            await reply(payload)
             await _emit_available_commands(s.id)
         elif method == "session/list":
             want_cwd = os.path.normcase(os.path.normpath(str(p.get("cwd") or ""))) if p.get("cwd") else ""
@@ -499,18 +656,36 @@ async def handle(msg: dict) -> None:
                 s.save()
             await reply({})
             await notify(s.id, {"sessionUpdate": "session_info_update", "title": title})
+        elif method == "session/set_config_option":
+            s = sessions.get(p.get("sessionId"))
+            if not s:
+                return await reply(error={"code": -32602, "message": "unknown session"})
+            try:
+                opts = _apply_config_option(s, str(p.get("configId") or ""), p.get("value"))
+            except ValueError as e:
+                return await reply(error={"code": -32602, "message": str(e)})
+            await reply({"configOptions": opts})
+        elif method == "session/set_mode":
+            s = sessions.get(p.get("sessionId"))
+            if not s:
+                return await reply(error={"code": -32602, "message": "unknown session"})
+            try:
+                opts = _apply_config_option(s, "mode", p.get("modeId"))
+            except ValueError as e:
+                return await reply(error={"code": -32602, "message": str(e)})
+            await reply({})
+            await notify(s.id, {"sessionUpdate": "current_mode_update", "currentModeId": s.mode})
+            await notify(s.id, {"sessionUpdate": "config_option_update", "configOptions": opts})
         elif method == "session/set_model":
             s = sessions.get(p.get("sessionId"))
             if not s:
                 return await reply(error={"code": -32602, "message": "unknown session"})
-            if p.get("modelId") not in ({m["modelId"] for m in available_models()} | set(config.VALID_MODELS)):
-                return await reply(error={"code": -32602, "message": f"unknown model {p.get('modelId')}"})
-            with config.file_lock(config.SESS_DIR / f"{s.id}.meta.lock", timeout=5):
-                prev_mcp, prev_kind, prev_proc = s.mcp_servers, s.client_kind, s.proc
-                s = sessions[s.id] = Session.load(s.id, s.cwd)
-                s.mcp_servers, s.client_kind, s.proc, s.model = prev_mcp, prev_kind, prev_proc, p["modelId"]
-                s.save()
+            try:
+                opts = _apply_config_option(s, "model", p.get("modelId"))
+            except ValueError as e:
+                return await reply(error={"code": -32602, "message": str(e)})
             await reply({})
+            await notify(s.id, {"sessionUpdate": "config_option_update", "configOptions": opts})
         elif method == "session/prompt":
             sid = p.get("sessionId")
             s = sessions.get(sid) or (Session.load(sid, None) if Session.exists(sid) else None)

@@ -172,7 +172,8 @@ def _probe(state: dict[str, Any]) -> dict[str, Any]:
     state["probe"] = res
     acct = str(res.get("account") or "")
     if acct:
-        bridge.remember_plan(acct, bool((res.get("modes") or {}).get("deep")))
+        modes = res.get("modes") or {}
+        bridge.remember_plan(acct, bool(modes.get("neon") or modes.get("deep")))
     return res
 
 

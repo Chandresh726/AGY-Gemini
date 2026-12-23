@@ -520,7 +520,8 @@ def cmd_model(argv: list[str]) -> int:
             return 1
         acct = str(res.get("account") or "")
         if acct:
-            bridge.remember_plan(acct, bool((res.get("modes") or {}).get("deep")))
+            modes_map = res.get("modes") or {}
+            bridge.remember_plan(acct, bool(modes_map.get("neon") or modes_map.get("deep")))
         models = config.available_models_for_account(acct or None)
         print(f"Refreshed Gemini models for {acct or 'default account'}:")
         for m in models:
@@ -549,9 +550,9 @@ def cmd_model(argv: list[str]) -> int:
     if len(argv) != 1:
         print(f"usage: agy-gemini model [refresh | {'|'.join(allowed)}]", file=sys.stderr)
         return 2
-    choice = argv[0].strip().lower()
+    choice = config.normalize_model_id(argv[0])
     if choice not in allowed:
-        print(f"agy-gemini model: unknown model {choice!r}; choose one of: {', '.join(allowed)}", file=sys.stderr)
+        print(f"agy-gemini model: unknown model {argv[0]!r}; choose one of: {', '.join(allowed)}", file=sys.stderr)
         return 2
     config.set_config_value("AGY_GEMINI_MODEL", choice)
     cached = config.cached_mode_entry(choice)

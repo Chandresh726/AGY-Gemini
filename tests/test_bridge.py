@@ -35,7 +35,7 @@ class TestBridge(unittest.TestCase):
             bridge._remember_picker_catalog(account, bridge.parse_picker_modes([ready, plan_locked]))
             # A quota entry can also be discovered by an account probe while Neon is already selected.
             bridge._remember_picker_catalog(account, bridge.parse_picker_modes([limited, plan_locked]))
-            expected = [{"modelId": "deep", "name": "Neon (Deeper analysis)"}]
+            expected = [{"modelId": "neon", "name": "Neon"}]
             self.assertEqual(config.available_models_for_account(account), expected)
             self.assertEqual(config.available_models_for_account(account, include_quota=False), [{"modelId": "auto", "name": "Auto"}])
 
@@ -72,9 +72,9 @@ class TestBridge(unittest.TestCase):
             ]
             bridge._remember_picker_catalog(account, bridge.parse_picker_modes(updated))
             ids = [m["modelId"] for m in config.available_models_for_account(account)]
-            self.assertEqual(ids, ["deep", "fast"])
-            self.assertIn("Limit resets", config.mode_quota_message(config.cached_mode_entry("deep", account) or {}))
-            self.assertEqual(config.mode_quota_message(config.cached_mode_entry("fast", account) or {}), "Limite atteinte")
+            self.assertEqual(ids, ["neon", "helium"])
+            self.assertIn("Limit resets", config.mode_quota_message(config.cached_mode_entry("neon", account) or {}))
+            self.assertEqual(config.mode_quota_message(config.cached_mode_entry("helium", account) or {}), "Limite atteinte")
 
             # "Try again after ..." also classifies as quota even without prior unlock.
             try_again = bridge.parse_picker_modes([
@@ -100,7 +100,7 @@ class TestBridge(unittest.TestCase):
                              (True, "Deeper analysis", False))
             self.assertEqual(br.eval.call_count, 1)
             self.assertEqual(config.available_models_for_account(account, include_quota=False),
-                             [{"modelId": "deep", "name": "Neon (Deeper analysis)"}])
+                             [{"modelId": "neon", "name": "Neon"}])
 
     def test_reused_open_tab_does_not_retry_usage_limit_error(self) -> None:
         args = mock.Mock(
@@ -344,11 +344,11 @@ class TestBridge(unittest.TestCase):
         catalog = bridge.parse_picker_modes(raw)
         by_id = {m["id"]: m for m in catalog}
         self.assertEqual(by_id["auto"]["display_name"], "Auto")
-        self.assertEqual(by_id["fast"]["display_name"], "Flash (Everyday help)")
-        self.assertEqual(by_id["deep"]["display_name"], "Pro (Deeper analysis)")
-        self.assertEqual(by_id["code"]["display_name"], "Coder (Code and complex work)")
-        self.assertTrue(by_id["code"]["locked"])
-        self.assertEqual(by_id["research"]["display_name"], "Research (Ultra research)")
+        self.assertEqual(by_id["flash"]["display_name"], "Flash")
+        self.assertEqual(by_id["pro"]["display_name"], "Pro")
+        self.assertEqual(by_id["coder"]["display_name"], "Coder")
+        self.assertTrue(by_id["coder"]["locked"])
+        self.assertEqual(by_id["research"]["display_name"], "Research")
 
         tmp = Path(tempfile.mkdtemp(prefix="agyg-models-"))
         acct_file = tmp / "accounts.json"
@@ -360,15 +360,39 @@ class TestBridge(unittest.TestCase):
                 models = config.available_models_for_account("me@example.com")
                 ids = [m["modelId"] for m in models]
                 names = {m["modelId"]: m["name"] for m in models}
-                self.assertEqual(ids, ["deep", "fast", "auto", "research"])
+                self.assertEqual(ids, ["auto", "flash", "pro", "research"])
                 self.assertNotIn("best", ids)  # synthetic best removed
-                self.assertNotIn("code", ids)  # locked entry excluded
-                self.assertEqual(names["deep"], "Pro (Deeper analysis)")
-                self.assertEqual(names["fast"], "Flash (Everyday help)")
+                self.assertNotIn("coder", ids)  # locked entry excluded
+                self.assertEqual(names["pro"], "Pro")
+                self.assertEqual(names["flash"], "Flash")
                 self.assertEqual(names["auto"], "Auto")
-                self.assertEqual(names["research"], "Research (Ultra research)")
+                self.assertEqual(names["research"], "Research")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_parse_thinking_levels_and_select_thought_level(self) -> None:
+        raw_levels = [
+            {"label": "Low", "sublabel": "Fast and efficient", "checked": True, "disabled": False},
+            {"label": "Medium", "sublabel": "Balanced depth", "checked": False, "disabled": False},
+            {"label": "High", "sublabel": "Extra thorough", "checked": False, "disabled": False},
+        ]
+        parsed = bridge.parse_thinking_levels(raw_levels)
+        self.assertEqual([x["value"] for x in parsed], ["low", "medium", "high"])
+        self.assertEqual(parsed[1]["description"], "Balanced depth")
+
+        br = mock.Mock()
+        br.try_ref.return_value = "@e1"
+        snaps = iter([
+            'menuitem "Thinking level" [ref=e5]',
+            'menuitemradio "Low Fast and efficient" [ref=e6]\nmenuitemradio "Medium Balanced depth" [ref=e7]',
+        ])
+        br.run.side_effect = lambda cmd, *_args, **_kwargs: next(snaps) if cmd == "snapshot" else ""
+        br.eval.return_value = raw_levels
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "ACCOUNT_CACHE", Path(tmp) / "accounts.json"):
+            ok, picked = bridge._select_thought_level(br, "medium", account="me@example.com")
+        self.assertTrue(ok)
+        self.assertEqual(picked, "Medium")
+        br.run.assert_any_call("click", "@e7")
 
     def test_submit_prompt_verifies_retries_send_and_reports_state(self) -> None:
         # 1. Accepted immediately on Enter -> does NOT click Send button.
@@ -988,6 +1012,56 @@ class TestBridge(unittest.TestCase):
         with mock.patch.object(bridge.time, "sleep", return_value=None):
             url = bridge._submit_prompt(br_ok, qid="q2", resume_chat=True, timeout_s=10)
         self.assertEqual(url, chat_url)
+
+    def test_mark_mode_quota_limited_matches_legacy_id_and_retries_preserve_settings(self) -> None:
+        import argparse
+
+        tmp = Path(tempfile.mkdtemp(prefix="agyg-quota-"))
+        try:
+            cache = tmp / "accounts.json"
+            cache.write_text(json.dumps({
+                "me@example.com": {
+                    "modes_catalog": [
+                        {"id": "deep", "label": "Deeper analysis", "model_name": "", "locked": False},
+                    ]
+                }
+            }), encoding="utf-8")
+            with mock.patch.object(config, "ACCOUNT_CACHE", cache):
+                bridge._mark_mode_quota_limited("me@example.com", "neon", "Limit resets tomorrow")
+            saved = json.loads(cache.read_text(encoding="utf-8"))
+            entry = saved["me@example.com"]["modes_catalog"][0]
+            self.assertTrue(entry["locked"])
+            self.assertEqual(entry["quota_message"], "Limit resets tomorrow")
+
+            # Retry on warm-tab failure preserves resolved use_task and thought_level.
+            args = argparse.Namespace(
+                resume_chat=None, account="me@example.com", session_id="agyg-1",
+                mode="chat", task=False, model="helium", thought_level="high",
+                window=0.0, persistent_chat=True,
+            )
+            calls: list[tuple[tuple, dict]] = []
+
+            def fake_start_chat(*c_args, **c_kwargs):
+                calls.append((c_args, c_kwargs))
+                if len(calls) == 1:
+                    raise RuntimeError("warm tab hiccup")
+                return "https://gemini.google.com/app/1111222233334444", {}
+
+            fake_br = mock.Mock(target_id="t1")
+            fake_br.attach_target.return_value = True
+            with mock.patch.object(bridge, "claim_warm_tab", return_value=True), \
+                 mock.patch.object(bridge.chrome, "claimed_warm_target_id", return_value="w1"), \
+                 mock.patch.object(bridge, "release_warm_tab"), \
+                 mock.patch.object(bridge, "Browser", return_value=fake_br), \
+                 mock.patch.object(bridge, "start_chat", side_effect=fake_start_chat), \
+                 mock.patch.object(bridge, "_record_chat_url"), \
+                 mock.patch.object(bridge.chrome, "record_session_tab"):
+                bridge._open_or_reuse_chat(tmp, "q1", "hi", args, "owner1", "agyg-1")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1][1].get("thought_level"), "high")
+            self.assertFalse(calls[1][0][6])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

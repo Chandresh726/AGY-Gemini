@@ -146,6 +146,7 @@ def _cmd_ask(argv: list[str]) -> int:
         return 2
     last_file = config.CLI_LAST_DIR / hashlib.sha1(cwd.encode("utf-8")).hexdigest()[:16]
 
+    req_mode = config.valid_mode("chat" if args.chat else "task", args.account)
     session: runner.Session | None = None
     if args.cont and last_file.exists():
         try:
@@ -155,12 +156,23 @@ def _cmd_ask(argv: list[str]) -> int:
         if runner.valid_sid(prev_sid) and runner.Session.exists(prev_sid):
             session = runner.Session.load(prev_sid, cwd)
     if session is None:
-        session = runner.Session(id="agyg-" + uuid.uuid4().hex[:12], cwd=cwd,
-                                 model=args.model or config.current_default_model(), started=False)
-    elif args.model is not None:
-        session.model = args.model
+        session = runner.Session(
+            id="agyg-" + uuid.uuid4().hex[:12], cwd=cwd, mode=req_mode,
+            model=args.model or config.current_default_model(mode=req_mode, account=args.account),
+            started=False, account=args.account,
+        )
+    else:
+        if session.mode != req_mode:
+            runner._archive_chat(session, session.chat)
+            session.chat = session.chat_account = None
+            session.chat_turns = 0
+        session.mode = req_mode
+        session.task = req_mode == "task"
+        if args.model is not None:
+            session.model = config.normalize_model_id(args.model, args.account)
+        elif session.mode == "task" and config.normalize_model_id(session.model, args.account) == "auto":
+            session.model = config.current_default_model(mode="task", account=args.account)
 
-    session.task = not args.chat
     session.window, session.timeout, session.account = args.window, args.timeout, args.account
     sink = TerminalSink(quiet=args.quiet)
 

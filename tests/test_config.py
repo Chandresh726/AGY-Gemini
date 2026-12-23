@@ -197,7 +197,7 @@ class TestConfigAndWinplat(unittest.TestCase):
              mock.patch.object(config, "effective_setting", return_value=("", "default")):
             self.assertEqual(config.cached_modes_catalog(), real_catalog)
 
-        default_catalog = [{"id": "fast", "label": "Everyday help", "display_name": "Everyday help", "locked": False}]
+        default_catalog = [{"id": "helium", "label": "Everyday help", "display_name": "Helium", "locked": False}]
         cache_file.write_text(json.dumps({
             "default": {"modes_catalog": default_catalog},
             "user@example.com": {"modes_catalog": real_catalog},
@@ -214,6 +214,85 @@ class TestConfigAndWinplat(unittest.TestCase):
         with mock.patch.object(config, "ACCOUNT_CACHE", cache_file), \
              mock.patch.object(config, "effective_setting", return_value=("", "default")):
             self.assertEqual(config.cached_modes_catalog(), [])
+
+    def test_model_name_ids_legacy_aliases_per_mode_and_thinking_levels(self) -> None:
+        cache_file = self.tmp / "accounts.json"
+        data = {
+            "user@example.com": {
+                "task_mode": True,
+                "task_mode_ids": ["helium", "neon"],
+                "thinking_levels": [
+                    {"value": "low", "name": "Low", "description": "Fast and efficient"},
+                    {"value": "medium", "name": "Medium", "description": "Balanced depth"},
+                    {"value": "high", "name": "High", "description": "Extra thorough"},
+                    {"value": "extra_high", "name": "Extra High", "description": "Max"},
+                ],
+                "modes_catalog": [
+                    {"id": "auto", "label": "Auto", "model_name": "", "display_name": "Auto", "locked": False},
+                    {"id": "fast", "label": "Everyday help", "model_name": "Helium", "display_name": "Helium (Everyday help)", "locked": False},
+                    {"id": "deep", "label": "Deeper analysis", "model_name": "Neon", "display_name": "Neon (Deeper analysis)", "locked": False},
+                    {"id": "code", "label": "Code and complex work", "model_name": "Carbon", "display_name": "Carbon (Code and complex work)", "locked": True, "has_lock": True},
+                ],
+            }
+        }
+        cache_file.write_text(json.dumps(data), encoding="utf-8")
+        with mock.patch.object(config, "ACCOUNT_CACHE", cache_file), \
+             mock.patch.object(config, "effective_setting", return_value=("", "default")), \
+             mock.patch.object(config, "child_env", return_value={}):
+            # Legacy cached IDs normalize transparently to model names.
+            self.assertEqual(
+                config.available_models_for_mode("chat"),
+                [
+                    {"modelId": "auto", "name": "Auto"},
+                    {"modelId": "helium", "name": "Helium"},
+                    {"modelId": "neon", "name": "Neon"},
+                ],
+            )
+            self.assertEqual(
+                config.available_models_for_mode("task"),
+                [
+                    {"modelId": "helium", "name": "Helium"},
+                    {"modelId": "neon", "name": "Neon"},
+                ],
+            )
+            self.assertEqual(config.current_default_mode(), "chat")
+            self.assertEqual(config.current_default_model(), "auto")
+            self.assertEqual(config.normalize_model_id("fast"), "helium")
+            self.assertEqual(config.normalize_model_id("deep"), "neon")
+            self.assertEqual(config.normalize_model_id("code"), "carbon")
+            self.assertFalse(config.model_supports_thought_level("chat", "auto"))
+            self.assertTrue(config.model_supports_thought_level("chat", "helium"))
+            self.assertFalse(config.model_supports_thought_level("task", "helium"))
+            self.assertEqual(config.valid_thought_level("extra_high"), "extra_high")
+            self.assertEqual(config.valid_thought_level("bogus"), "medium")
+            self.assertEqual(config.current_default_thought_level(), "medium")
+            self.assertEqual([m["value"] for m in config.available_modes_for_account()], ["chat", "task"])
+
+            # When task_mode is False, only chat mode is advertised.
+            data["user@example.com"]["task_mode"] = False
+            cache_file.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual([m["value"] for m in config.available_modes_for_account()], ["chat"])
+            self.assertEqual(config.valid_mode("task"), "chat")
+
+            # Legacy cached ID with custom model_name resolves via cache before fixed aliases.
+            data["user@example.com"]["task_mode"] = True
+            data["user@example.com"]["modes_catalog"] = [
+                {"id": "auto", "label": "Auto", "model_name": "", "display_name": "Auto", "locked": False},
+                {"id": "deep", "label": "Thinking", "model_name": "Pro", "display_name": "Pro", "locked": False},
+            ]
+            # Task-specific catalog preserves Task lock status and Task-only models.
+            data["user@example.com"]["task_modes_catalog"] = [
+                {"id": "pro", "label": "Thinking", "model_name": "Pro", "display_name": "Pro", "locked": True, "has_lock": True},
+                {"id": "task-only", "label": "Task Only", "model_name": "TaskOnly", "display_name": "TaskOnly", "locked": False},
+            ]
+            cache_file.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual(config.normalize_model_id("deep"), "pro")
+            self.assertEqual(
+                config.available_models_for_mode("task"),
+                [{"modelId": "taskonly", "name": "TaskOnly"}],
+            )
+            self.assertIsNotNone(config.cached_mode_entry("taskonly", mode="task"))
+            self.assertIsNone(config.cached_mode_entry("taskonly", mode="chat"))
 
 
 if __name__ == "__main__":

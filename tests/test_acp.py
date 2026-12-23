@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
 import sys
 import tempfile
@@ -42,6 +43,7 @@ class TestACP(unittest.TestCase):
         self._patches = [
             mock.patch.object(config, "CACHE_DIR", self.cache_dir),
             mock.patch.object(config, "SESS_DIR", self.sess_dir),
+            mock.patch.object(config, "ACCOUNT_CACHE", self.cache_dir / "accounts.json"),
             mock.patch.object(config, "DELETE_QUEUE_FILE", self.cache_dir / "delete-queue.json"),
             mock.patch.object(config, "DELETE_FAILED_FILE", self.cache_dir / "delete-failed.json"),
             mock.patch("agy_gemini.browser.chrome.prewarm_tab", return_value=False),
@@ -177,7 +179,8 @@ class TestACP(unittest.TestCase):
         for cap_key in ("list", "close", "delete", "title"):
             self.assertIn(cap_key, caps["sessionCapabilities"])
 
-        self.assertNotIn("modes", by_id[4]["result"])
+        self.assertIn("configOptions", by_id[4]["result"])
+        self.assertEqual(by_id[4]["result"]["models"]["currentModelId"], "chat/auto")
         updates = [m["params"]["update"] for m in sent if m.get("method") == "session/update"]
         self.assertTrue(any(u.get("sessionUpdate") == "available_commands_update" for u in updates))
         self.assertTrue(any(u.get("sessionUpdate") == "session_info_update" and u.get("title") == "My Plan" for u in updates))
@@ -409,6 +412,139 @@ class TestACP(unittest.TestCase):
         self.assertTrue(any(p.endswith(".png") for p in found))
         self.assertTrue(any(p.endswith(".wav") for p in found))
         self.assertTrue(any(p.endswith(".mp4") for p in found))
+
+    def test_acp_config_options_cascading_and_in_place_updates(self) -> None:
+        cache_file = self.tmp / "accounts.json"
+        cache_file.write_text(json.dumps({
+            "user@example.com": {
+                "task_mode": True,
+                "task_mode_ids": ["helium", "neon"],
+                "thinking_levels": [
+                    {"value": "low", "name": "Low", "description": "Fast and efficient"},
+                    {"value": "medium", "name": "Medium", "description": "Balanced depth"},
+                    {"value": "high", "name": "High", "description": "Extra thorough"},
+                ],
+                "modes_catalog": [
+                    {"id": "auto", "label": "Auto", "model_name": "", "display_name": "Auto", "locked": False},
+                    {"id": "helium", "label": "Everyday help", "model_name": "Helium", "display_name": "Helium", "locked": False},
+                    {"id": "neon", "label": "Deeper analysis", "model_name": "Neon", "display_name": "Neon", "locked": False},
+                    {"id": "carbon", "label": "Code and complex work", "model_name": "Carbon", "display_name": "Carbon", "locked": True, "has_lock": True},
+                ],
+            }
+        }), encoding="utf-8")
+
+        sent: list[dict] = []
+
+        async def fake_send(msg: dict) -> None:
+            sent.append(msg)
+
+        async def flow() -> None:
+            await acp.handle({"id": 1, "method": "session/new", "params": {"cwd": str(self.ws)}})
+            sid = next(m["result"]["sessionId"] for m in sent if m.get("id") == 1)
+            live_obj = acp.sessions[sid]
+
+            # 1. Default is chat/auto -> no separate mode option and no thought_level option yet.
+            opts1 = {o["id"]: o for o in next(m["result"]["configOptions"] for m in sent if m.get("id") == 1)}
+            self.assertNotIn("mode", opts1)
+            self.assertEqual(opts1["model"]["currentValue"], "chat/auto")
+            self.assertEqual(
+                [(o["value"], o["name"]) for o in opts1["model"]["options"]],
+                [
+                    ("chat/auto", "Auto (Chat)"),
+                    ("chat/helium", "Helium (Chat)"),
+                    ("chat/neon", "Neon (Chat)"),
+                    ("task/helium", "Helium (Task)"),
+                    ("task/neon", "Neon (Task)"),
+                ],
+            )
+            self.assertNotIn("thought_level", opts1)
+
+            # 2. Switch model to chat/helium -> thought_level appears dynamically; Session object kept in place.
+            await acp.handle({"id": 2, "method": "session/set_config_option",
+                              "params": {"sessionId": sid, "configId": "model", "value": "chat/helium"}})
+            self.assertIs(acp.sessions[sid], live_obj)
+            opts2 = {o["id"]: o for o in next(m["result"]["configOptions"] for m in sent if m.get("id") == 2)}
+            self.assertEqual(opts2["model"]["currentValue"], "chat/helium")
+            self.assertIn("thought_level", opts2)
+            self.assertEqual(opts2["thought_level"]["currentValue"], "medium")
+
+            # 3. Set thought_level to high.
+            await acp.handle({"id": 3, "method": "session/set_config_option",
+                              "params": {"sessionId": sid, "configId": "thought_level", "value": "high"}})
+            opts3 = {o["id"]: o for o in next(m["result"]["configOptions"] for m in sent if m.get("id") == 3)}
+            self.assertEqual(opts3["thought_level"]["currentValue"], "high")
+
+            # 4. Switch to chat/auto, then to task/helium -> mode becomes task, thought_level hidden.
+            await acp.handle({"id": 4, "method": "session/set_config_option",
+                              "params": {"sessionId": sid, "configId": "model", "value": "chat/auto"}})
+            await acp.handle({"id": 5, "method": "session/set_config_option",
+                              "params": {"sessionId": sid, "configId": "model", "value": "task/helium"}})
+            opts5 = {o["id"]: o for o in next(m["result"]["configOptions"] for m in sent if m.get("id") == 5)}
+            self.assertEqual(opts5["model"]["currentValue"], "task/helium")
+            self.assertEqual(acp.sessions[sid].mode, "task")
+            self.assertTrue(acp.sessions[sid].task)
+            self.assertNotIn("thought_level", opts5)
+
+            # 5. Reject thought_level while in task mode and reject unavailable/locked model.
+            await acp.handle({"id": 6, "method": "session/set_config_option",
+                              "params": {"sessionId": sid, "configId": "thought_level", "value": "medium"}})
+            err6 = next(m for m in sent if m.get("id") == 6)
+            self.assertIn("error", err6)
+            await acp.handle({"id": 61, "method": "session/set_model",
+                              "params": {"sessionId": sid, "modelId": "task/carbon"}})
+            err61 = next(m for m in sent if m.get("id") == 61)
+            self.assertIn("error", err61)
+
+            # 6. Switching mode clears & archives an active saved chat and persists the reset.
+            acp.sessions[sid].chat = "https://gemini.google.com/app/aaaabbbbccccdddd"
+            acp.sessions[sid].chat_account = "user@example.com"
+            acp.sessions[sid].chat_turns = 3
+            acp.sessions[sid].save()
+            await acp.handle({"id": 7, "method": "session/set_mode",
+                              "params": {"sessionId": sid, "modeId": "chat"}})
+            updates = [m["params"]["update"] for m in sent if m.get("method") == "session/update"]
+            self.assertTrue(any(u.get("sessionUpdate") == "current_mode_update" and u.get("currentModeId") == "chat" for u in updates))
+            self.assertTrue(any(u.get("sessionUpdate") == "config_option_update" for u in updates))
+            # Persisted state retains mode=chat, model=helium, thought_level=high and cleared chat.
+            reloaded = runner.Session.load(sid)
+            self.assertEqual((reloaded.mode, reloaded.model, reloaded.thought_level), ("chat", "helium", "high"))
+            self.assertIsNone(reloaded.chat)
+            self.assertIsNone(reloaded.chat_account)
+            self.assertEqual(reloaded.chat_turns, 0)
+            self.assertIn("https://gemini.google.com/app/aaaabbbbccccdddd", reloaded.prior_chats)
+
+            # 7. Reject mode change while a turn is running (s.proc set OR turn.lock held during startup).
+            acp.sessions[sid].proc = mock.Mock()
+            await acp.handle({"id": 71, "method": "session/set_mode",
+                              "params": {"sessionId": sid, "modeId": "task"}})
+            err71 = next(m for m in sent if m.get("id") == 71)
+            self.assertEqual(err71["error"]["code"], -32000)
+            self.assertEqual(acp.sessions[sid].mode, "chat")
+            acp.sessions[sid].proc = None
+            with config.file_lock(config.SESS_DIR / f"{sid}.turn.lock", blocking=False):
+                await acp.handle({"id": 72, "method": "session/set_config_option",
+                                  "params": {"sessionId": sid, "configId": "model", "value": "task/helium"}})
+            err72 = next(m for m in sent if m.get("id") == 72)
+            self.assertEqual(err72["error"]["code"], -32000)
+            self.assertEqual(acp.sessions[sid].mode, "chat")
+
+            # 8. session/load persists normalized model when saved model is now plan-locked.
+            locked_s = runner.Session(id="agyg-locked1", cwd=str(self.ws), mode="chat", model="carbon")
+            locked_s.save()
+            await acp.handle({"id": 8, "method": "session/load",
+                              "params": {"sessionId": "agyg-locked1", "cwd": str(self.tmp)}})
+            res8 = next(m["result"] for m in sent if m.get("id") == 8)
+            self.assertEqual(res8["models"]["currentModelId"], "chat/auto")
+            disk_locked = json.loads((self.sess_dir / "agyg-locked1.json").read_text(encoding="utf-8"))
+            self.assertEqual(disk_locked["model"], "auto")
+            self.assertEqual(disk_locked["cwd"], str(self.ws))
+
+        with mock.patch.object(config, "ACCOUNT_CACHE", cache_file), \
+             mock.patch.object(config, "effective_setting", return_value=("", "default")), \
+             mock.patch.object(config, "child_env", return_value={}), \
+             mock.patch.object(acp, "send", side_effect=fake_send), \
+             mock.patch.object(acp, "_sync_bridge"):
+            asyncio.run(flow())
 
 
 if __name__ == "__main__":
