@@ -953,6 +953,21 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     new_cid = chrome.conversation_id(session.chat or "")
     leaked_chat = session.chat if (not resume and new_cid and new_cid != prior_cid) else None
 
+    def _record_usage(*, include_elapsed: bool = True) -> None:
+        attachments = len(re.findall(r'\[Attached (?:image|audio|media|file) "', text))
+        turn_tokens = compaction.estimate_turn_tokens(
+            prompt_chars=len(lead) + len(text),
+            answer_chars=len(answer),
+            tool_calls=turn_stats["tool_calls"],
+            tool_chars=turn_stats["tool_chars"],
+            elapsed_s=elapsed_s if include_elapsed else 0.0,
+            attachments=attachments,
+        )
+        session.chat_est_tokens += turn_tokens
+        session.chat_tool_calls += turn_stats["tool_calls"]
+        if run_dom_chars > 0:
+            session.chat_dom_chars = max(session.chat_dom_chars, run_dom_chars)
+
     if internal:
         if leaked_chat and config.auto_delete_chats_enabled():
             try:
@@ -970,6 +985,9 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
                 await asyncio.to_thread(chrome.close_cdp_target, tid)
             await asyncio.to_thread(close_tab, session)
         session.chat = saved_chat
+        if resume and saved_chat == resume and (text or answer):
+            _record_usage(include_elapsed=False)
+            session.save()
         return ("cancelled" if session.cancelled else "end_turn"), code, err_tail, answer
 
     if leaked_chat and (session.cancelled or code != 0) and config.auto_delete_chats_enabled():
@@ -992,9 +1010,15 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
             _spawn_bg(coro) if defer_housekeeping else await coro
 
     if session.cancelled:
+        retained_work = bool(resume and (turn_stats["tool_calls"] > 0 or run_qids or answer))
+        if retained_work:
+            _record_usage()
         if session.started and run_qids:
             _record_turn_qid(session, run_qids, text)
+        if retained_work or (session.started and run_qids):
             session.save()
+        if retained_work:
+            await sink.usage_update(compaction.compute_pressure(session))
         await _close_if_needed()
         return "cancelled", code, err_tail, answer
     if code == 0:
@@ -1010,28 +1034,30 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
             session.chat_est_tokens = compaction.baseline_tokens(session.chat_mode or session.mode)
             session.chat_tool_calls = 0
             session.chat_dom_chars = 0
-        attachments = len(re.findall(r'\[Attached (?:image|audio|media|file) "', text))
-        turn_tokens = compaction.estimate_turn_tokens(
-            prompt_chars=len(lead) + len(text),
-            answer_chars=len(answer),
-            tool_calls=turn_stats["tool_calls"],
-            tool_chars=turn_stats["tool_chars"],
-            elapsed_s=elapsed_s,
-            attachments=attachments,
-        )
-        session.chat_est_tokens += turn_tokens
-        session.chat_tool_calls += turn_stats["tool_calls"]
-        if run_dom_chars > 0:
-            session.chat_dom_chars = max(session.chat_dom_chars, run_dom_chars)
+        _record_usage()
         session.last_turn_ts = time.time()
         _record_turn_qid(session, run_qids, text)
         session.save()
         await sink.answer(answer, session.chat)
         await sink.usage_update(compaction.compute_pressure(session))
-    elif not defer_failure:
-        if session.started and run_qids:
-            _record_turn_qid(session, run_qids, text)
+    else:
+        retained_work = bool(
+            resume
+            and (not defer_failure or code not in (1, 3))
+            and (turn_stats["tool_calls"] > 0 or run_qids or answer)
+        )
+        if retained_work:
+            _record_usage()
+        if not defer_failure:
+            if session.started and run_qids:
+                _record_turn_qid(session, run_qids, text)
+            if retained_work or (session.started and run_qids):
+                session.save()
+            await sink.failed(code, EXIT_HINTS.get(code, "error"), err_tail, answer)
+            if retained_work:
+                await sink.usage_update(compaction.compute_pressure(session))
+        elif retained_work:
             session.save()
-        await sink.failed(code, EXIT_HINTS.get(code, "error"), err_tail, answer)
+            await sink.usage_update(compaction.compute_pressure(session))
     await _close_if_needed()
     return "end_turn", code, err_tail, answer
