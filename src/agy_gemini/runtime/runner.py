@@ -34,7 +34,7 @@ EXIT_HINTS = {
 SAVED = (
     "cwd", "mode", "model", "thought_level", "started", "chat", "chat_account", "chat_mode",
     "qids", "pinned_qids", "plan", "chat_turns", "prior_chats", "title",
-    "compacted_through_qid", "compacted_at", "compact_failures",
+    "reset_through_qid", "compacted_through_qid", "compacted_at", "compact_failures",
 )
 HISTORY_KEEP = 6
 COMPACTED_RECENT_KEEP = 3
@@ -99,9 +99,21 @@ def read_compaction_summary(session: "Session") -> str:
         return ""
 
 
-def uncompacted_qids(session: "Session") -> list[str]:
-    """Return session qids recorded after ``session.compacted_through_qid``."""
+def active_qids(session: "Session") -> list[str]:
+    """Return session qids recorded after the latest /new cutoff (if any)."""
     qids = list(session.qids or [])
+    cutoff = (session.reset_through_qid or "").strip()
+    if cutoff and cutoff in qids:
+        idx = len(qids) - 1 - qids[::-1].index(cutoff)
+        return qids[idx + 1:]
+    return qids
+
+
+def uncompacted_qids(session: "Session", *, has_summary: bool | None = None) -> list[str]:
+    """Return active session qids recorded after ``session.compacted_through_qid``."""
+    qids = active_qids(session)
+    if has_summary is False:
+        return qids
     marker = (session.compacted_through_qid or "").strip()
     if marker and marker in qids:
         idx = len(qids) - 1 - qids[::-1].index(marker)
@@ -125,13 +137,15 @@ def record_pinned_qid(session: "Session", qid: str, prompt_text: str) -> None:
     session.pinned_qids = [first] + tail[-(MAX_PINNED_QIDS - 1):]
 
 
-def reset_session_context(session: "Session") -> None:
+def reset_session_context(session: "Session", *, persist: bool = False) -> None:
     """Clear conversation, plan, and compaction state for a clean-slate /new reset."""
     session.chat = session.chat_account = None
     session.chat_mode = ""
     session.chat_turns = 0
     session.plan = []
     session.pinned_qids = []
+    if session.qids:
+        session.reset_through_qid = session.qids[-1]
     session.compacted_through_qid = ""
     session.compacted_at = ""
     session.compact_failures = 0
@@ -139,6 +153,8 @@ def reset_session_context(session: "Session") -> None:
         compaction_path(session).unlink(missing_ok=True)
     except OSError:
         pass
+    if persist:
+        session.save()
 
 
 @dataclass
@@ -164,6 +180,7 @@ class Session:
     chat_turns: int = 0
     prior_chats: list[str] = field(default_factory=list)
     title: str = ""
+    reset_through_qid: str = ""
     compacted_through_qid: str = ""
     compacted_at: str = ""
     compact_failures: int = 0
@@ -205,6 +222,7 @@ class Session:
         self.chat_turns = int(self.chat_turns or 0)
         self.prior_chats = list(self.prior_chats or [])
         self.title = str(self.title or "")
+        self.reset_through_qid = str(self.reset_through_qid or "")
         self.compacted_through_qid = str(self.compacted_through_qid or "")
         self.compacted_at = str(self.compacted_at or "")
         self.compact_failures = max(0, int(self.compact_failures or 0))
@@ -240,6 +258,7 @@ class Session:
             plan=data.get("plan") or [],
             chat_turns=int(data.get("chat_turns") or 0), prior_chats=list(data.get("prior_chats") or []),
             title=str(data.get("title") or ""),
+            reset_through_qid=str(data.get("reset_through_qid") or ""),
             compacted_through_qid=str(data.get("compacted_through_qid") or ""),
             compacted_at=str(data.get("compacted_at") or ""),
             compact_failures=int(data.get("compact_failures") or 0),
@@ -276,7 +295,7 @@ def _read_turn_texts(d: Path, qid: str) -> tuple[str, str]:
 def history_note(session: Session) -> str:
     summary = read_compaction_summary(session)
     plan_block = _format_plan_section(session.plan)
-    uncompacted = uncompacted_qids(session)
+    uncompacted = uncompacted_qids(session, has_summary=bool(summary))
     keep_n = COMPACTED_RECENT_KEEP if summary else HISTORY_KEEP
     recent_qids = uncompacted[-keep_n:] if keep_n > 0 else []
     if not summary and not plan_block and not recent_qids and not session.pinned_qids:
@@ -287,7 +306,7 @@ def history_note(session: Session) -> str:
     budget = config.history_chars()
     fallback = lambda qs: f"(Prior turns, oldest first: {', '.join(f'{shown}/questions/{q}.md + {shown}/answers/{q}.md' for q in qs)}. Use read_file if you need context.)\n\n"  # noqa: E731
     if budget <= 0 and not summary and not plan_block:
-        return fallback(recent_qids or (session.qids or [])[-HISTORY_KEEP:])
+        return fallback(recent_qids or active_qids(session)[-HISTORY_KEEP:])
 
     sections: list[str] = [
         "This session is being continued in a fresh Gemini thread. "
@@ -606,7 +625,7 @@ async def run_turn(
     forced_new, text = extract_new_chat_command(text)
     if forced_new:
         _archive_chat(session, session.chat)
-        reset_session_context(session)
+        reset_session_context(session, persist=True)
         await sink.progress("[agy-gemini] starting a fresh Gemini thread (/new)")
     resume = session.chat if persistent_chat and session.started and session.chat_account else None
     max_turns = config.max_turns_per_chat()
@@ -614,11 +633,15 @@ async def run_turn(
     if mode_mismatch:
         old_mode = session.chat_mode
         _archive_chat(session, resume)
-        session.chat, session.chat_mode, session.chat_turns, resume = None, "", 0, None
+        session.chat = session.chat_account = None
+        session.chat_mode, session.chat_turns, resume = "", 0, None
+        session.save()
         await sink.progress(f"[agy-gemini] switching Gemini mode ({old_mode} -> {session.mode}); rolling over to a fresh thread")
     elif persistent_chat and resume and max_turns > 0 and session.chat_turns >= max_turns:
         _archive_chat(session, resume)
-        session.chat, session.chat_mode, session.chat_turns, resume = None, "", 0, None
+        session.chat = session.chat_account = None
+        session.chat_mode, session.chat_turns, resume = "", 0, None
+        session.save()
         await sink.progress(f"[agy-gemini] rolling over to a fresh Gemini thread after {max_turns} turns")
 
     argv = _build_bridge_argv(session, window, timeout, persistent_chat=persistent_chat, resume=resume)
@@ -640,7 +663,9 @@ async def run_turn(
             defer_housekeeping=defer_housekeeping, skip_local_health=skip_local_health)
         if status != "cancelled" and code in (1, 3) and persistent_chat and resume:
             _archive_chat(session, resume)
-            session.chat, session.chat_mode, session.chat_turns = None, "", 0
+            session.chat = session.chat_account = None
+            session.chat_mode, session.chat_turns = "", 0
+            session.save()
             await sink.progress("[agy-gemini] saved Gemini chat could not be resumed; rolling over to a fresh thread")
             try:
                 retry_start = config.activity_path().stat().st_size
@@ -745,7 +770,7 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
             pass
     if resume:
         session.chat = resume
-    elif code != 0 and not session.started:
+    elif session.cancelled or code != 0:
         session.chat = None
 
     async def _close_if_needed() -> None:

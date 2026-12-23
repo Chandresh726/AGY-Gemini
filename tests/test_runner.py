@@ -410,6 +410,61 @@ class TestRunner(unittest.TestCase):
         runner.record_pinned_qid(s, "q3", "Also fix tests")
         self.assertEqual(s.pinned_qids, ["q1", "q3"])
 
+    def test_phase1_review_regressions(self) -> None:
+        d = self.ws / config.STATE_FOLDER
+        (d / "questions").mkdir(parents=True)
+        (d / "answers").mkdir(parents=True)
+        (d / "questions" / "q1.md").write_text("Old goal before compaction", encoding="utf-8")
+        (d / "answers" / "q1.md").write_text("Old answer", encoding="utf-8")
+        (d / "questions" / "q2.md").write_text("After reset question", encoding="utf-8")
+        (d / "answers" / "q2.md").write_text("After reset answer", encoding="utf-8")
+
+        # Bug 2: missing compaction file must NOT hide turns through compacted_through_qid.
+        s = runner.Session(
+            id="reg-missing-comp",
+            cwd=str(self.ws),
+            started=True,
+            qids=["q1"],
+            compacted_through_qid="q1",
+        )
+        with mock.patch.object(config, "history_chars", return_value=2000):
+            note = runner.history_note(s)
+        self.assertIn("Old goal before compaction", note)
+
+        # Bug 3: /new sets reset_through_qid and persists, hiding pre-/new qids from future rollovers.
+        s2 = runner.Session(id="reg-reset-cutoff", cwd=str(self.ws), started=True, qids=["q1"])
+        s2.save()
+        runner.reset_session_context(s2, persist=True)
+        reloaded = runner.Session.load("reg-reset-cutoff")
+        self.assertEqual(reloaded.reset_through_qid, "q1")
+        reloaded.qids.append("q2")
+        with mock.patch.object(config, "history_chars", return_value=2000):
+            note2 = runner.history_note(reloaded)
+        self.assertNotIn("Old goal before compaction", note2)
+        self.assertIn("After reset question", note2)
+
+        # Bug 1: failed rollover turn does NOT persist dead chat URL or stale chat_account.
+        s3 = runner.Session(
+            id="reg-fail-rollover",
+            cwd=str(self.ws),
+            mode="chat",
+            started=True,
+            chat="https://gemini.google.com/app/aaaabbbbccccdddd",
+            chat_account="old@example.com",
+            chat_mode="task",
+            chat_turns=5,
+            qids=["q1"],
+        )
+        s3.save()
+        with mock.patch.object(config, "BRIDGE_CMD", FAKE_BRIDGE), \
+             mock.patch.dict(os.environ, {"AGY_FAKE_MODE": "fail", "AGY_FAKE_EXIT": "1",
+                                          "AGY_FAKE_QID": "q2", "AGY_GEMINI_ACTIVITY": str(self.activity)}), \
+             mock.patch.object(runner, "close_tab"):
+            asyncio.run(runner.run_turn(s3, "Trigger rollover fail", RecordingSink(), persistent_chat=True))
+        reloaded3 = runner.Session.load("reg-fail-rollover")
+        self.assertIsNone(reloaded3.chat)
+        self.assertIsNone(reloaded3.chat_account)
+
 
 if __name__ == "__main__":
     unittest.main()
