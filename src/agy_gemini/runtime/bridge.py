@@ -455,6 +455,17 @@ _VERIFY_RETRY_MSG = (
 )
 _VERIFY_CONFIRM = "Yes, verification complete"
 _VERIFY_CANCEL = "No, stop"
+_VERIFY_CLOSED_MSG = (
+    "Chrome was closed or disconnected before Google verification could be confirmed. "
+    "Retry to reopen verification in Chrome."
+)
+
+
+def _touch_verify_flag() -> None:
+    try:
+        config.write_private(config.CACHE_DIR / "verify-visible.flag", f"{time.time():.3f}\n")
+    except OSError:
+        pass
 
 
 def _is_gemini_ready(br: Browser) -> bool:
@@ -465,13 +476,120 @@ def _is_gemini_ready(br: Browser) -> bool:
         return False
 
 
+def _settle_visible_tab(br: Browser, *, timeout_ms: int = 15000) -> bool:
+    try:
+        br.wait_fn(
+            f"({_EDITOR_READY_JS}) || new RegExp({json.dumps(_GOOGLE_VERIFICATION_URL)}).test(location.href)",
+            timeout_ms,
+        )
+    except (RuntimeError, subprocess.SubprocessError):
+        return False
+    return _is_gemini_ready(br)
+
+
+def _is_gemini_page_url(url: str) -> bool:
+    return bool(
+        url
+        and not _is_google_verification_url(url)
+        and re.match(r"^https://gemini\.google\.com(?:/|$)", url, re.I)
+    )
+
+
+def _probe_open_gemini_tab(br: Browser, *, run_owner: str = "") -> bool:
+    prev_target = getattr(br, "target_id", "") or ""
+    try:
+        pages = chrome.cdp_pages()
+    except (OSError, ValueError, RuntimeError):
+        return False
+    if not isinstance(pages, list):
+        return False
+    for page in pages:
+        if not isinstance(page, dict):
+            continue
+        tid = str(page.get("id") or "")
+        if not tid or tid == prev_target or not _is_gemini_page_url(str(page.get("url") or "")):
+            continue
+        try:
+            if br.attach_target(tid) and _is_gemini_ready(br):
+                if run_owner:
+                    config.register_active_tab(run_owner, tid)
+                return True
+        except (RuntimeError, subprocess.SubprocessError):
+            continue
+    if prev_target and getattr(br, "target_id", "") != prev_target:
+        try:
+            br.attach_target(prev_target)
+        except (RuntimeError, subprocess.SubprocessError):
+            pass
+    return False
+
+
+def _check_verification_state(
+    br: Browser,
+    target_url: str,
+    *,
+    wait_s: float = 8.0,
+    allow_new_tab: bool = True,
+    run_owner: str = "",
+) -> str:
+    """Return ``'ready'``, ``'browser_closed'``, or ``'still_verifying'``."""
+    deadline = time.monotonic() + max(0.0, wait_s)
+    saw_loading = False
+    while True:
+        try:
+            cur = br.run("get", "url", check=False)
+        except (RuntimeError, subprocess.SubprocessError):
+            cur = ""
+        if cur and not _is_google_verification_url(cur):
+            if br.eval(_EDITOR_READY_JS) is True:
+                return "ready"
+            saw_loading = True
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(1.0)
+            continue
+        break
+
+    if not cur and chrome.running_headless() is None:
+        return "browser_closed"
+
+    if _probe_open_gemini_tab(br, run_owner=run_owner):
+        return "ready"
+
+    if allow_new_tab and not saw_loading and (not cur or _is_google_verification_url(cur)):
+        prev_target = getattr(br, "target_id", "") or ""
+        try:
+            br.run("tab", "new", target_url)
+            if _settle_visible_tab(br, timeout_ms=min(int(max(wait_s, 1.0) * 1000), 8000)):
+                new_target = getattr(br, "target_id", "") or ""
+                if new_target and run_owner:
+                    config.register_active_tab(run_owner, new_target)
+                if prev_target and prev_target != new_target:
+                    chrome.close_cdp_target(prev_target)
+                return "ready"
+            if prev_target:
+                br.run("tab", "close", check=False)
+                br.attach_target(prev_target)
+        except (RuntimeError, subprocess.SubprocessError):
+            if prev_target:
+                try:
+                    br.attach_target(prev_target)
+                except (RuntimeError, subprocess.SubprocessError):
+                    pass
+
+    return "browser_closed" if chrome.running_headless() is None else "still_verifying"
+
+
 def _restore_headless_if_safe(
     br: Browser, target_url: str, *, run_owner: str = "", open_target: bool = True,
 ) -> bool:
     verify_flag = config.CACHE_DIR / "verify-visible.flag"
     if not verify_flag.exists():
         return False
-    if not config.headless_browser_enabled() or chrome.running_headless() is not False:
+    is_headless = chrome.running_headless()
+    if not config.headless_browser_enabled() or is_headless is not False:
+        if is_headless is None:
+            chrome.clear_stale_pid()
         verify_flag.unlink(missing_ok=True)
         return False
     restarted = False
@@ -506,6 +624,8 @@ def _restore_headless_if_safe(
         return False
     if restarted and open_target:
         br.run("tab", "new", target_url)
+        if br.target_id and run_owner:
+            config.register_active_tab(run_owner, br.target_id)
         _wait_for_gemini_editor(br, target_url=target_url, allow_recovery=False)
     return restarted
 
@@ -535,30 +655,39 @@ def _recover_google_verification(
             live_url = br.run("get", "url", check=False)
             if live_url and not _is_google_verification_url(live_url) and br.eval(_EDITOR_READY_JS) is True:
                 return True
-            if chrome.running_headless() is False and (not live_url or _is_google_verification_url(live_url)):
+            is_headless = chrome.running_headless()
+            if is_headless is False and (not live_url or _is_google_verification_url(live_url)):
                 try:
                     br.run("tab", "new", target_url)
-                    cur = br.run("get", "url", check=False)
-                    if cur and not _is_google_verification_url(cur) and br.eval(_EDITOR_READY_JS) is True:
+                    if br.target_id and run_owner:
+                        config.register_active_tab(run_owner, br.target_id)
+                    if _settle_visible_tab(br, timeout_ms=10000):
                         return True
                 except (RuntimeError, subprocess.SubprocessError):
                     pass
-            if not interactive:
-                _log_progress("Google verification appeared — opening Chrome on your PC. Complete the check and AGY-Gemini will resume automatically.")
-            if chrome.running_headless() is True:
+                if not interactive:
+                    _log_progress("Google verification appeared — opening Chrome on your PC. Complete the check and AGY-Gemini will resume automatically.")
+            elif is_headless is True:
+                if not interactive:
+                    _log_progress("Google verification appeared — opening Chrome on your PC. Complete the check and AGY-Gemini will resume automatically.")
                 br.close(close_target=False)
                 chrome.stop_browser()
                 chrome.ensure_browser(visible=True)
-                try:
-                    config.write_private(config.CACHE_DIR / "verify-visible.flag", f"{time.time():.3f}\n")
-                except OSError:
-                    pass
+                _touch_verify_flag()
                 br.run("tab", "new", target_url)
+                if br.target_id and run_owner:
+                    config.register_active_tab(run_owner, br.target_id)
+                if _settle_visible_tab(br):
+                    return True
             elif not live_url:
                 br.run("tab", "new", target_url)
+                if br.target_id and run_owner:
+                    config.register_active_tab(run_owner, br.target_id)
+            elif not interactive:
+                _log_progress("Google verification appeared — opening Chrome on your PC. Complete the check and AGY-Gemini will resume automatically.")
 
             if interactive:
-                ready = False
+                verify_status = ""
                 try:
                     answer = client_proxy.confirm_with_client(
                         project_str,
@@ -570,8 +699,8 @@ def _recover_google_verification(
                         timeout=float(modal_timeout),
                     )
                     if answer is True:
-                        ready = _is_gemini_ready(br)
-                        if not ready:
+                        verify_status = _check_verification_state(br, target_url, run_owner=run_owner)
+                        if verify_status == "still_verifying":
                             answer = client_proxy.confirm_with_client(
                                 project_str,
                                 sid=session_id,
@@ -582,19 +711,22 @@ def _recover_google_verification(
                                 timeout=float(modal_timeout),
                             )
                             if answer is True:
-                                ready = _is_gemini_ready(br)
+                                verify_status = _check_verification_state(br, target_url, run_owner=run_owner)
                 except client_proxy.SessionCancelledError as exc:
                     _restore_headless_if_safe(br, target_url, run_owner=run_owner, open_target=False)
                     raise GoogleVerificationError("Google browser verification was cancelled.") from exc
 
                 if answer is True:
-                    if not ready:
-                        _restore_headless_if_safe(br, target_url, run_owner=run_owner, open_target=False)
-                        raise GoogleVerificationError(
-                            "Google verification is still active in Chrome. Complete verification in Chrome and retry."
-                        )
-                    _restore_headless_if_safe(br, target_url, run_owner=run_owner, open_target=True)
-                    return True
+                    if verify_status == "ready":
+                        if (config.CACHE_DIR / "verify-visible.flag").exists():
+                            _touch_verify_flag()
+                        return True
+                    _restore_headless_if_safe(br, target_url, run_owner=run_owner, open_target=False)
+                    if verify_status == "browser_closed":
+                        raise GoogleVerificationError(_VERIFY_CLOSED_MSG)
+                    raise GoogleVerificationError(
+                        "Google verification is still active in Chrome. Complete verification in Chrome and retry."
+                    )
                 if answer is False:
                     _restore_headless_if_safe(br, target_url, run_owner=run_owner, open_target=False)
                     raise GoogleVerificationError(
@@ -606,6 +738,8 @@ def _recover_google_verification(
             while time.monotonic() < deadline:
                 cur = br.run("get", "url", check=False)
                 if cur and not _is_google_verification_url(cur) and br.eval(_EDITOR_READY_JS) is True:
+                    if (config.CACHE_DIR / "verify-visible.flag").exists():
+                        _touch_verify_flag()
                     _log_progress("Google verification completed — resuming automatically.")
                     return True
                 time.sleep(1.5)

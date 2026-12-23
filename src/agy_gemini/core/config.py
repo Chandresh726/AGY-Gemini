@@ -596,6 +596,10 @@ def verify_wait_seconds() -> int:
     return _int_setting("AGY_GEMINI_VERIFY_WAIT", 180, minimum=10)
 
 
+def verify_visible_cooldown_seconds() -> int:
+    return _int_setting("AGY_GEMINI_VERIFY_VISIBLE_COOLDOWN", 900, minimum=0)
+
+
 def auto_delete_chats_enabled() -> bool:
     return _bool_setting("AGY_GEMINI_AUTO_DELETE_CHATS", True)
 

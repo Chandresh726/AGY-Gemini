@@ -276,9 +276,26 @@ class TestRunner(unittest.TestCase):
             self.assertFalse(runner.belongs_to(untagged, "100-p", parent, runs=unique_runs))
 
     def test_prune_idle_browser_restores_headless_after_verify_flag(self) -> None:
+        import time
+
         flag = self.tmp / "verify-visible.flag"
+        # 1. Recent verification stays visible during cooldown window.
+        flag.write_text(f"{time.time():.3f}\n", encoding="utf-8")
+        with mock.patch.object(config, "CACHE_DIR", self.tmp), \
+             mock.patch.object(config, "verify_visible_cooldown_seconds", return_value=900), \
+             mock.patch.object(runner, "active_runs", return_value={}), \
+             mock.patch.object(runner.chrome, "prune_idle_tabs"), \
+             mock.patch.object(config, "headless_browser_enabled", return_value=True), \
+             mock.patch.object(runner.chrome, "running_headless", return_value=False), \
+             mock.patch.object(runner.chrome, "stop_browser") as m_stop_recent:
+            self.assertTrue(runner.prune_idle_browser())
+        m_stop_recent.assert_not_called()
+        self.assertTrue(flag.exists())
+
+        # 2. Expired cooldown stops visible Chrome and removes the flag.
         flag.write_text("123.0\n", encoding="utf-8")
         with mock.patch.object(config, "CACHE_DIR", self.tmp), \
+             mock.patch.object(config, "verify_visible_cooldown_seconds", return_value=900), \
              mock.patch.object(runner, "active_runs", return_value={}), \
              mock.patch.object(runner.chrome, "prune_idle_tabs"), \
              mock.patch.object(config, "headless_browser_enabled", return_value=True), \
@@ -287,6 +304,23 @@ class TestRunner(unittest.TestCase):
             self.assertTrue(runner.prune_idle_browser())
         m_stop.assert_called_once()
         self.assertFalse(flag.exists())
+
+        # 3. Dead Chrome (running_headless is None) clears stale browser.pid and flag immediately.
+        flag.write_text(f"{time.time():.3f}\n", encoding="utf-8")
+        pid_file = self.tmp / "browser.pid"
+        pid_file.write_text("999999", encoding="utf-8")
+        with mock.patch.object(config, "CACHE_DIR", self.tmp), \
+             mock.patch.object(config, "BROWSER_PID", pid_file), \
+             mock.patch.object(runner, "active_runs", return_value={}), \
+             mock.patch.object(runner.chrome, "prune_idle_tabs"), \
+             mock.patch.object(config, "headless_browser_enabled", return_value=True), \
+             mock.patch.object(runner.chrome, "running_headless", return_value=None), \
+             mock.patch.object(runner.chrome.winplat, "pid_alive", return_value=False), \
+             mock.patch.object(runner.chrome, "stop_browser") as m_stop2:
+            self.assertTrue(runner.prune_idle_browser())
+        m_stop2.assert_not_called()
+        self.assertFalse(flag.exists())
+        self.assertFalse(pid_file.exists())
 
     def test_runner_cancel_marks_cancelled_and_stops_web_ui(self) -> None:
         with mock.patch.object(config, "CANCEL_DIR", self.tmp / "cancelled"), \

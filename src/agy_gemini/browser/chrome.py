@@ -208,6 +208,17 @@ def _launch_browser(*, visible: bool | None) -> None:
     raise RuntimeError(f"Browser didn't come up on debugging port {config.cdp_port()} (log: {config.BROWSER_LOG})")
 
 
+def clear_stale_pid() -> bool:
+    """Delete ``browser.pid`` when it points to a dead or invalid process."""
+    if not config.BROWSER_PID.exists():
+        return False
+    pid = config.read_pid(config.BROWSER_PID)
+    if pid and winplat.pid_alive(pid):
+        return False
+    config.BROWSER_PID.unlink(missing_ok=True)
+    return True
+
+
 def stop_browser() -> str:
     if not config.BROWSER_PID.exists():
         return "No browser pid recorded (it may have been started outside AGY-Gemini)."

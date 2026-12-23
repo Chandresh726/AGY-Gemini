@@ -427,8 +427,18 @@ def prune_idle_browser() -> bool:
                 chrome.prune_idle_tabs()
                 verify_flag = config.CACHE_DIR / "verify-visible.flag"
                 if verify_flag.exists() and config.headless_browser_enabled():
-                    if chrome.running_headless() is False:
+                    is_headless = chrome.running_headless()
+                    if is_headless is False:
+                        cooldown = config.verify_visible_cooldown_seconds()
+                        try:
+                            flag_ts = float(verify_flag.read_text(encoding="utf-8").strip())
+                        except (OSError, ValueError):
+                            flag_ts = 0.0
+                        if cooldown > 0 and flag_ts > 0 and (time.time() - flag_ts) < cooldown:
+                            return True
                         chrome.stop_browser()
+                    elif is_headless is None:
+                        chrome.clear_stale_pid()
                     verify_flag.unlink(missing_ok=True)
             return True
     except (OSError, TimeoutError):
