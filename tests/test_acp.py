@@ -133,6 +133,14 @@ class TestACP(unittest.TestCase):
         asyncio.run(qsink.failed(runner.USAGE_LIMIT_EXIT, "Gemini usage limit reached.", [f"[agy-gemini 16:30:00] error: {msg}"], ""))
         self.assertEqual(qsink.error_message, msg)
 
+        # Verification exit preserves specific error line (e.g. user cancelled) and falls back to hint.
+        vsink = acp.ACPSink("verify-test")
+        vmsg = "Google browser verification was cancelled. Complete verification in Chrome and retry."
+        asyncio.run(vsink.failed(runner.GOOGLE_VERIFICATION_EXIT, runner.GOOGLE_VERIFICATION_HINT, [f"[agy-gemini 16:30:00] error: {vmsg}"], ""))
+        self.assertEqual(vsink.error_message, vmsg)
+        asyncio.run(vsink.failed(runner.GOOGLE_VERIFICATION_EXIT, runner.GOOGLE_VERIFICATION_HINT, [], ""))
+        self.assertEqual(vsink.error_message, runner.GOOGLE_VERIFICATION_HINT)
+
     def test_acp_session_lifecycle_title_list_plan_close_delete(self) -> None:
         sent: list[dict] = []
 

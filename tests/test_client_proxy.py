@@ -495,6 +495,73 @@ class TestClientIntegration(unittest.TestCase):
         self.assertEqual(tcu[0]["rawOutput"], {"htmlRender": {"attachmentId": "att-1", "title": "Chart", "height": 500}})
         self.assertTrue(any(u.get("sessionUpdate") == "plan" and u["entries"][0]["content"] == "Step A" for u in updates))
 
+    def test_confirm_with_client_cascade_and_cancellation(self) -> None:
+        # No bridge -> None
+        self.assertIsNone(client_mcp.confirm_with_client(str(self.ws), sid="missing", title="Check", message="Done?"))
+
+        # Tier 1: elicitation/create when elicitation.form is advertised
+        client_mcp.register_bridge(
+            "agyg-elicit", cwd=str(self.ws), client_kind="t3-code",
+            client_capabilities={"elicitation": {"form": {}}},
+            rpc_url="http://127.0.0.1:9999", rpc_token="tok",
+        )
+        with mock.patch.object(
+            client_mcp, "call_acp_client",
+            return_value={"action": "accept", "content": {"answer": "Yes, done"}},
+        ) as m_rpc:
+            ok = client_mcp.confirm_with_client(
+                str(self.ws), sid="agyg-elicit", title="Verify", message="Done?",
+                confirm_label="Yes, done", cancel_label="No, stop",
+            )
+        self.assertTrue(ok)
+        self.assertEqual(m_rpc.call_args.args[1], "elicitation/create")
+
+        with mock.patch.object(client_mcp, "call_acp_client", return_value={"action": "decline"}):
+            self.assertFalse(client_mcp.confirm_with_client(
+                str(self.ws), sid="agyg-elicit", title="Verify", message="Done?",
+                confirm_label="Yes, done", cancel_label="No, stop",
+            ))
+
+        # Tier 1 non-timeout failure falls back to Tier 2 (session/request_permission)
+        with mock.patch.object(
+            client_mcp, "call_acp_client",
+            side_effect=[RuntimeError("method not found"), {"outcome": {"outcome": "selected", "optionId": "confirm"}}],
+        ) as m_rpc:
+            self.assertTrue(client_mcp.confirm_with_client(
+                str(self.ws), sid="agyg-elicit", title="Verify", message="Done?",
+                confirm_label="Yes, done", cancel_label="No, stop",
+            ))
+        self.assertEqual([c.args[1] for c in m_rpc.call_args_list], ["elicitation/create", "session/request_permission"])
+
+        # Tier 2 directly when elicitation.form is not advertised (e.g. Zed)
+        client_mcp.register_bridge(
+            "agyg-perm", cwd=str(self.ws), client_kind="zed-editor",
+            client_capabilities={}, rpc_url="http://127.0.0.1:9999", rpc_token="tok",
+        )
+        with mock.patch.object(
+            client_mcp, "call_acp_client",
+            return_value={"outcome": {"outcome": "selected", "optionId": "confirm"}},
+        ) as m_rpc:
+            self.assertTrue(client_mcp.confirm_with_client(
+                str(self.ws), sid="agyg-perm", title="Verify", message="Done?",
+                confirm_label="Yes, done", cancel_label="No, stop",
+            ))
+        self.assertEqual(m_rpc.call_args.args[1], "session/request_permission")
+
+        with mock.patch.object(
+            client_mcp, "call_acp_client",
+            return_value={"outcome": {"outcome": "selected", "optionId": "cancel"}},
+        ):
+            self.assertFalse(client_mcp.confirm_with_client(
+                str(self.ws), sid="agyg-perm", title="Verify", message="Done?",
+                confirm_label="Yes, done", cancel_label="No, stop",
+            ))
+
+        # SessionCancelledError propagates instead of falling back to None
+        with mock.patch.object(client_mcp, "call_acp_client", side_effect=client_mcp.SessionCancelledError("cancelled")):
+            with self.assertRaises(client_mcp.SessionCancelledError):
+                client_mcp.confirm_with_client(str(self.ws), sid="agyg-perm", title="Verify", message="Done?")
+
 
 if __name__ == "__main__":
     unittest.main()

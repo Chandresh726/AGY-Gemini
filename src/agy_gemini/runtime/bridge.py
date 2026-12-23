@@ -50,6 +50,7 @@ from agy_gemini.browser.gemini_ui import (
 )
 from agy_gemini.core import config
 from agy_gemini.core.winplat import utf8_stdio
+from agy_gemini.mcp import client_proxy
 from agy_gemini.runtime import chats, inbox, runner
 
 MODELS = config.MODEL_PICKER_LABELS
@@ -436,24 +437,107 @@ def _check_google_verification(url: str) -> None:
         raise GoogleVerificationError(runner.GOOGLE_VERIFICATION_HINT)
 
 
-def _recover_google_verification(br: Browser, target_url: str) -> bool:
+_VERIFY_TITLE = "Google verification opened in Chrome — have you completed it?"
+_VERIFY_MSG = (
+    "Google requires verification in Chrome before continuing. "
+    "Complete the check in the Chrome window that opened, then confirm below."
+)
+_VERIFY_RETRY_MSG = (
+    "Chrome is still showing the Google verification check. "
+    "Finish it in Chrome, then click Yes to continue, or click No to stop."
+)
+_VERIFY_CONFIRM = "Yes, verification complete"
+_VERIFY_CANCEL = "No, stop"
+
+
+def _is_gemini_ready(br: Browser) -> bool:
+    try:
+        cur = br.run("get", "url", check=False)
+        return bool(cur and not _is_google_verification_url(cur) and br.eval(_EDITOR_READY_JS) is True)
+    except (RuntimeError, subprocess.SubprocessError):
+        return False
+
+
+def _restore_headless_if_safe(
+    br: Browser, target_url: str, *, run_owner: str = "", open_target: bool = True,
+) -> bool:
+    verify_flag = config.CACHE_DIR / "verify-visible.flag"
+    if not verify_flag.exists():
+        return False
+    if not config.headless_browser_enabled() or chrome.running_headless() is not False:
+        verify_flag.unlink(missing_ok=True)
+        return False
+    restarted = False
+    stopped = False
+    reattach_target = ""
+    try:
+        with config.file_lock(config.CACHE_DIR / "browser-tabs.lock", timeout=30):
+            others = {k: v for k, v in runner.active_runs().items() if k != run_owner}
+            if others or config.active_tab_targets(exclude_run_key=run_owner):
+                return False
+            with config.file_lock(config.CACHE_DIR / "browser-probe.lock", blocking=False):
+                if config.active_tab_targets(exclude_run_key=run_owner):
+                    return False
+                prev_target = br.target_id
+                br.close(close_target=False)
+                chrome.stop_browser()
+                if chrome.running_headless() is not None:
+                    reattach_target = prev_target
+                else:
+                    stopped = True
+                    verify_flag.unlink(missing_ok=True)
+                    if open_target:
+                        chrome.ensure_browser()
+                    restarted = True
+    except (OSError, TimeoutError, RuntimeError, subprocess.SubprocessError):
+        if stopped and open_target:
+            raise
+        return False
+    if reattach_target:
+        if open_target:
+            br.attach_target(reattach_target)
+        return False
+    if restarted and open_target:
+        br.run("tab", "new", target_url)
+        _wait_for_gemini_editor(br, target_url=target_url, allow_recovery=False)
+    return restarted
+
+
+def _recover_google_verification(
+    br: Browser,
+    target_url: str,
+    *,
+    project: Path | str | None = None,
+    session_id: str = "",
+    run_owner: str = "",
+) -> bool:
     if not config.auto_open_verify_enabled():
         return False
     wait_s = config.verify_wait_seconds()
+    modal_timeout = max(wait_s, 300)
+    lock_timeout = 2 * modal_timeout + wait_s + 60
+    project_str = str(project) if project else ""
+    clean_sid = (session_id or "").strip()
+    active_bridge = (
+        client_proxy.resolve_bridge(project_str, sid=clean_sid, allow_ambiguous=False)
+        if clean_sid else None
+    )
+    interactive = bool(active_bridge and active_bridge.get("rpc_url"))
     try:
-        with config.file_lock(config.CACHE_DIR / "verification.lock", timeout=wait_s + 30):
+        with config.file_lock(config.CACHE_DIR / "verification.lock", timeout=lock_timeout):
             live_url = br.run("get", "url", check=False)
-            if live_url and not _is_google_verification_url(live_url) and br.eval(_EDITOR_READY_JS):
+            if live_url and not _is_google_verification_url(live_url) and br.eval(_EDITOR_READY_JS) is True:
                 return True
             if chrome.running_headless() is False and (not live_url or _is_google_verification_url(live_url)):
                 try:
                     br.run("tab", "new", target_url)
                     cur = br.run("get", "url", check=False)
-                    if cur and not _is_google_verification_url(cur) and br.eval(_EDITOR_READY_JS):
+                    if cur and not _is_google_verification_url(cur) and br.eval(_EDITOR_READY_JS) is True:
                         return True
                 except (RuntimeError, subprocess.SubprocessError):
                     pass
-            _log_progress("Google verification appeared — opening Chrome on your PC. Complete the check and AGY-Gemini will resume automatically.")
+            if not interactive:
+                _log_progress("Google verification appeared — opening Chrome on your PC. Complete the check and AGY-Gemini will resume automatically.")
             if chrome.running_headless() is True:
                 br.close(close_target=False)
                 chrome.stop_browser()
@@ -465,6 +549,52 @@ def _recover_google_verification(br: Browser, target_url: str) -> bool:
                 br.run("tab", "new", target_url)
             elif not live_url:
                 br.run("tab", "new", target_url)
+
+            if interactive:
+                ready = False
+                try:
+                    answer = client_proxy.confirm_with_client(
+                        project_str,
+                        sid=session_id,
+                        title=_VERIFY_TITLE,
+                        message=_VERIFY_MSG,
+                        confirm_label=_VERIFY_CONFIRM,
+                        cancel_label=_VERIFY_CANCEL,
+                        timeout=float(modal_timeout),
+                    )
+                    if answer is True:
+                        ready = _is_gemini_ready(br)
+                        if not ready:
+                            answer = client_proxy.confirm_with_client(
+                                project_str,
+                                sid=session_id,
+                                title=_VERIFY_TITLE,
+                                message=_VERIFY_RETRY_MSG,
+                                confirm_label=_VERIFY_CONFIRM,
+                                cancel_label=_VERIFY_CANCEL,
+                                timeout=float(modal_timeout),
+                            )
+                            if answer is True:
+                                ready = _is_gemini_ready(br)
+                except client_proxy.SessionCancelledError as exc:
+                    _restore_headless_if_safe(br, target_url, run_owner=run_owner, open_target=False)
+                    raise GoogleVerificationError("Google browser verification was cancelled.") from exc
+
+                if answer is True:
+                    if not ready:
+                        _restore_headless_if_safe(br, target_url, run_owner=run_owner, open_target=False)
+                        raise GoogleVerificationError(
+                            "Google verification is still active in Chrome. Complete verification in Chrome and retry."
+                        )
+                    _restore_headless_if_safe(br, target_url, run_owner=run_owner, open_target=True)
+                    return True
+                if answer is False:
+                    _restore_headless_if_safe(br, target_url, run_owner=run_owner, open_target=False)
+                    raise GoogleVerificationError(
+                        "Google browser verification was cancelled. Complete verification in Chrome and retry."
+                    )
+                _log_progress("Google verification appeared — complete the check in Chrome and AGY-Gemini will resume automatically.")
+
             deadline = time.monotonic() + wait_s
             while time.monotonic() < deadline:
                 cur = br.run("get", "url", check=False)
@@ -472,15 +602,31 @@ def _recover_google_verification(br: Browser, target_url: str) -> bool:
                     _log_progress("Google verification completed — resuming automatically.")
                     return True
                 time.sleep(1.5)
+    except GoogleVerificationError:
+        raise
     except (OSError, TimeoutError, RuntimeError, subprocess.SubprocessError) as exc:
         log(f"verification recovery did not complete: {exc}")
     return False
 
 
-def _wait_for_gemini_editor(br: Browser, *, target_url: str = "", allow_recovery: bool = False) -> None:
+def _wait_for_gemini_editor(
+    br: Browser,
+    *,
+    target_url: str = "",
+    allow_recovery: bool = False,
+    project: Path | str | None = None,
+    session_id: str = "",
+    run_owner: str = "",
+) -> None:
     br.wait_fn(f"({_EDITOR_READY_JS}) || new RegExp({json.dumps(_GOOGLE_VERIFICATION_URL)}).test(location.href)", 30000)
     if _is_google_verification_url(br.run("get", "url", check=False)):
-        if allow_recovery and _recover_google_verification(br, target_url or gemini_chat_url("")):
+        if allow_recovery and _recover_google_verification(
+            br,
+            target_url or gemini_chat_url(""),
+            project=project,
+            session_id=session_id,
+            run_owner=run_owner,
+        ):
             return
         raise GoogleVerificationError(runner.GOOGLE_VERIFICATION_HINT)
 
@@ -766,7 +912,10 @@ def _start_chat_in_tab(br: Browser, project: Path, qid: str, question: str, wind
                        thought_level: str | None = None) -> tuple[str, dict]:
     if not reuse_tab:
         try:
-            _wait_for_gemini_editor(br, target_url=target_url, allow_recovery=True)
+            _wait_for_gemini_editor(
+                br, target_url=target_url, allow_recovery=True,
+                project=project, session_id=session_id, run_owner=run_owner,
+            )
         except GoogleVerificationError:
             raise
         except (RuntimeError, subprocess.TimeoutExpired) as exc:
@@ -774,7 +923,9 @@ def _start_chat_in_tab(br: Browser, project: Path, qid: str, question: str, wind
                 raise BridgeError("The saved Gemini conversation did not load. Check it in the dedicated browser profile.") from exc
             raise
     else:
-        if _is_google_verification_url(br.run("get", "url", check=False)) and not _recover_google_verification(br, target_url):
+        if _is_google_verification_url(br.run("get", "url", check=False)) and not _recover_google_verification(
+            br, target_url, project=project, session_id=session_id, run_owner=run_owner,
+        ):
             raise GoogleVerificationError(runner.GOOGLE_VERIFICATION_HINT)
         log("reusing open Gemini conversation tab" if resume_chat else "reusing pre-loaded Gemini tab")
     if br.target_id and run_owner:
