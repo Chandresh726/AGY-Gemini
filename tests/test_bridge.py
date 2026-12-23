@@ -674,15 +674,16 @@ class TestBridge(unittest.TestCase):
                 "https://gemini.google.com/app",  # _wait_for_gemini_editor url check
             ]
             br.eval.return_value = True
-            running_states = iter([True, True, False])
+            running_states = iter([True, True, False, None])
             with mock.patch.object(config, "CACHE_DIR", tmp), \
+                 mock.patch.object(config, "ACTIVE_TABS_DIR", tmp / "active-tabs"), \
                  mock.patch.object(config, "auto_open_verify_enabled", return_value=True), \
                  mock.patch.object(config, "verify_wait_seconds", return_value=30), \
                  mock.patch.object(config, "headless_browser_enabled", return_value=True), \
                  mock.patch.object(client_proxy, "resolve_bridge", return_value={"sid": "agyg-1", "rpc_url": "http://127.0.0.1:9999"}), \
                  mock.patch.object(client_proxy, "confirm_with_client", side_effect=[True, True]) as m_confirm, \
                  mock.patch.object(bridge, "_log_progress") as m_prog, \
-                 mock.patch.object(browser, "running_headless", side_effect=lambda: next(running_states, False)), \
+                 mock.patch.object(browser, "running_headless", side_effect=lambda: next(running_states, None)), \
                  mock.patch.object(browser, "stop_browser") as m_stop, \
                  mock.patch.object(browser, "ensure_browser") as m_ensure, \
                  mock.patch.object(bridge.runner, "active_runs", return_value={"123-agyg-1": str(tmp)}):
@@ -710,14 +711,15 @@ class TestBridge(unittest.TestCase):
                 "https://gemini.google.com/app",  # verified check on Yes
             ]
             br.eval.return_value = True
-            running_states = iter([True, True, False])
+            running_states = iter([True, True, False, None])
             with mock.patch.object(config, "CACHE_DIR", tmp), \
+                 mock.patch.object(config, "ACTIVE_TABS_DIR", tmp / "active-tabs"), \
                  mock.patch.object(config, "auto_open_verify_enabled", return_value=True), \
                  mock.patch.object(config, "verify_wait_seconds", return_value=30), \
                  mock.patch.object(config, "headless_browser_enabled", return_value=True), \
                  mock.patch.object(client_proxy, "resolve_bridge", return_value={"sid": "agyg-1", "rpc_url": "http://127.0.0.1:9999"}), \
                  mock.patch.object(client_proxy, "confirm_with_client", return_value=True), \
-                 mock.patch.object(browser, "running_headless", side_effect=lambda: next(running_states, False)), \
+                 mock.patch.object(browser, "running_headless", side_effect=lambda: next(running_states, None)), \
                  mock.patch.object(browser, "stop_browser") as m_stop, \
                  mock.patch.object(browser, "ensure_browser") as m_ensure, \
                  mock.patch.object(bridge.runner, "active_runs", return_value={"123-agyg-1": str(tmp), "456-agyg-2": str(tmp)}):
@@ -740,15 +742,16 @@ class TestBridge(unittest.TestCase):
                 try:
                     br = mock.Mock()
                     br.run.side_effect = ["https://www.google.com/sorry/index", ""]
-                    running_states = iter([True, True, False])
+                    running_states = iter([True, True, False, None])
                     confirm_kw = {"side_effect": effect} if isinstance(effect, BaseException) else {"return_value": effect}
                     with mock.patch.object(config, "CACHE_DIR", tmp), \
+                         mock.patch.object(config, "ACTIVE_TABS_DIR", tmp / "active-tabs"), \
                          mock.patch.object(config, "auto_open_verify_enabled", return_value=True), \
                          mock.patch.object(config, "verify_wait_seconds", return_value=30), \
                          mock.patch.object(config, "headless_browser_enabled", return_value=True), \
                          mock.patch.object(client_proxy, "resolve_bridge", return_value={"sid": "agyg-1", "rpc_url": "http://127.0.0.1:9999"}), \
                          mock.patch.object(client_proxy, "confirm_with_client", **confirm_kw), \
-                         mock.patch.object(browser, "running_headless", side_effect=lambda: next(running_states, False)), \
+                         mock.patch.object(browser, "running_headless", side_effect=lambda: next(running_states, None)), \
                          mock.patch.object(browser, "stop_browser") as m_stop, \
                          mock.patch.object(browser, "ensure_browser") as m_ensure, \
                          mock.patch.object(bridge.runner, "active_runs", return_value={"123-agyg-1": str(tmp)}):
@@ -761,6 +764,66 @@ class TestBridge(unittest.TestCase):
                     self.assertFalse((tmp / "verify-visible.flag").exists())
                 finally:
                     shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_restore_headless_guards_flag_direct_tabs_probe_lock_and_stop_failure(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="agyg-ver-guard-"))
+        try:
+            br = mock.Mock()
+            flag = tmp / "verify-visible.flag"
+            with mock.patch.object(config, "CACHE_DIR", tmp), \
+                 mock.patch.object(config, "ACTIVE_TABS_DIR", tmp / "active-tabs"), \
+                 mock.patch.object(config, "headless_browser_enabled", return_value=True), \
+                 mock.patch.object(bridge.runner, "active_runs", return_value={}), \
+                 mock.patch.object(browser, "running_headless", return_value=False), \
+                 mock.patch.object(browser, "stop_browser") as m_stop, \
+                 mock.patch.object(browser, "ensure_browser") as m_ensure:
+                # 1. Without verify-visible.flag (operator-opened visible Chrome), do not stop Chrome.
+                self.assertFalse(bridge._restore_headless_if_safe(br, "https://gemini.google.com/app", run_owner="run-1"))
+                m_stop.assert_not_called()
+
+                flag.write_text("1.0\n", encoding="utf-8")
+
+                # 2. Direct bridge turn with an active tab blocks restoration.
+                with mock.patch.object(config, "active_tab_targets", return_value={"target-other"}):
+                    self.assertFalse(bridge._restore_headless_if_safe(br, "https://gemini.google.com/app", run_owner="run-1"))
+                m_stop.assert_not_called()
+                self.assertTrue(flag.exists())
+
+                # 3. Busy browser-probe.lock defers restoration cleanly.
+                with config.file_lock(tmp / "browser-probe.lock"):
+                    self.assertFalse(bridge._restore_headless_if_safe(br, "https://gemini.google.com/app", run_owner="run-1"))
+                m_stop.assert_not_called()
+                self.assertTrue(flag.exists())
+
+                # 4. If stop_browser leaves Chrome running, preserve flag and report incomplete.
+                self.assertFalse(bridge._restore_headless_if_safe(br, "https://gemini.google.com/app", run_owner="run-1"))
+                m_stop.assert_called_once()
+                m_ensure.assert_not_called()
+                self.assertTrue(flag.exists())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_verification_without_session_id_does_not_delegate_to_unrelated_acp_bridge(self) -> None:
+        from agy_gemini.mcp import client_proxy
+
+        tmp = Path(tempfile.mkdtemp(prefix="agyg-ver-nosid-"))
+        try:
+            br = mock.Mock()
+            br.run.return_value = "https://gemini.google.com/app"
+            br.eval.return_value = True
+            with mock.patch.object(config, "CACHE_DIR", tmp), \
+                 mock.patch.object(config, "auto_open_verify_enabled", return_value=True), \
+                 mock.patch.object(config, "verify_wait_seconds", return_value=1), \
+                 mock.patch.object(client_proxy, "resolve_bridge") as m_resolve, \
+                 mock.patch.object(client_proxy, "confirm_with_client") as m_confirm:
+                ok = bridge._recover_google_verification(
+                    br, "https://gemini.google.com/app", project=tmp, session_id="", run_owner="pid-1",
+                )
+            self.assertTrue(ok)
+            m_resolve.assert_not_called()
+            m_confirm.assert_not_called()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def test_recent_mcp_activity_detects_active_tools(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="agyg-act-"))
