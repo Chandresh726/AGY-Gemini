@@ -322,7 +322,10 @@ class ProxyMCPServer(MCPServer):
                 contents, preview_text, raw_output = _build_client_tool_result(res)
                 is_err = bool(res.get("isError"))
                 extra = {"raw_output": raw_output} if raw_output is not None else {}
-                activity(id=call_id, tool=name, phase="end", ok=not is_err, preview=preview_text[:2000], **extra)
+                activity(
+                    id=call_id, tool=name, phase="end", ok=not is_err,
+                    preview=preview_text[:2000], result_chars=len(preview_text), **extra,
+                )
                 return CallToolResult(content=contents, is_error=is_err)
             except BaseException as exc:
                 _tool_fail(call_id, name, exc)
@@ -650,9 +653,14 @@ def _tool_begin(name: str, kwargs: dict) -> str:
     extra: dict[str, object] = {}
     if name == "write_file":
         extra.update(_capture_write_diff_extra(kwargs))
+    try:
+        args_chars = len(json.dumps(kwargs, ensure_ascii=False, default=str))
+    except Exception:
+        args_chars = len(str(kwargs))
     activity(
         id=call_id, tool=name, phase="start",
         args={k: (v[:4000] if isinstance(v, str) else v) for k, v in kwargs.items()},
+        args_chars=args_chars,
         **extra,
     )
     return call_id
@@ -661,9 +669,10 @@ def _tool_begin(name: str, kwargs: dict) -> str:
 def _tool_fail(call_id: str, name: str, exc: BaseException) -> None:
     if isinstance(exc, (ValueError, OSError, re.error, RuntimeError)):
         msg = _mask_host_paths(f"{type(exc).__name__}: {exc}")
-        activity(id=call_id, tool=name, phase="end", ok=False, preview=msg[:2000])
+        activity(id=call_id, tool=name, phase="end", ok=False, preview=msg[:2000], result_chars=len(msg))
         raise ToolError(msg) from exc
-    activity(id=call_id, tool=name, phase="end", ok=False, preview=repr(exc)[:2000])
+    err_txt = repr(exc)
+    activity(id=call_id, tool=name, phase="end", ok=False, preview=err_txt[:2000], result_chars=len(err_txt))
     raise exc
 
 
@@ -678,7 +687,11 @@ def safe(fn):
             _tool_fail(call_id, fn.__name__, exc)
         finally:
             _current_call_id.reset(tok)
-        activity(id=call_id, tool=fn.__name__, phase="end", ok=_result_ok(fn.__name__, result), preview=str(result)[:2000])
+        res_str = str(result)
+        activity(
+            id=call_id, tool=fn.__name__, phase="end",
+            ok=_result_ok(fn.__name__, result), preview=res_str[:2000], result_chars=len(res_str),
+        )
         return result
     return wrapper
 

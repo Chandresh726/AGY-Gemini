@@ -432,6 +432,11 @@ class TestCompaction(unittest.TestCase):
             "AGY_GEMINI_COMPACT_MODE",
             "AGY_GEMINI_COMPACT_MODEL",
             "AGY_GEMINI_COMPACT_MIN_TURNS",
+            "AGY_GEMINI_COMPACT_MAX_TOKENS",
+            "AGY_GEMINI_COMPACT_MAX_TOOL_CALLS",
+            "AGY_GEMINI_COMPACT_MAX_DOM_CHARS",
+            "AGY_GEMINI_COMPACT_SOFT_RATIO",
+            "AGY_GEMINI_COMPACT_IDLE_MINUTES",
         ):
             self.assertIn(expected, doc_keys)
 
@@ -460,6 +465,112 @@ class TestCompaction(unittest.TestCase):
         s_pin = runner.Session(id="comp-long-pin", cwd=str(self.ws), qids=["q1"], pinned_qids=["q1"])
         transcript = compaction.build_transcript_prompt(s_pin, prior_summary="", plan_block="", qids=["q1"])
         self.assertIn("FINAL_REQUIREMENT_MARKER", transcript)
+
+    def test_hybrid_pressure_estimation_soft_hard_watermarks_and_rollover(self) -> None:
+        # 1. Default thresholds match 450k tokens, 120 tools, 300k DOM, 30 turns, 80% soft, 15m idle.
+        self.assertEqual(config.compact_max_tokens(), 450_000)
+        self.assertEqual(config.compact_max_tool_calls(), 120)
+        self.assertEqual(config.compact_max_dom_chars(), 300_000)
+        self.assertAlmostEqual(config.compact_soft_ratio(), 0.80)
+        self.assertAlmostEqual(config.compact_idle_minutes(), 15.0)
+
+        # 2. estimate_turn_tokens accounts for text, MCP payloads, tool overhead, attachments, and non-MCP time.
+        heavy = compaction.estimate_turn_tokens(
+            prompt_chars=4_000, answer_chars=4_000, tool_calls=10, tool_chars=35_000, elapsed_s=180.0, attachments=2,
+        )
+        # 2000 text + 10000 tool payload + 12000 tool overhead + 3000 attachments (no non-MCP bonus since tool_calls > 2)
+        self.assertEqual(heavy, 27_000)
+        non_mcp = compaction.estimate_turn_tokens(
+            prompt_chars=400, answer_chars=400, tool_calls=0, tool_chars=0, elapsed_s=105.0,
+        )
+        # 200 text + (105 - 45) * 150 = 9200
+        self.assertEqual(non_mcp, 9_200)
+
+        # 3. Soft zone (80%..99%): respects min turns, active plan, delegate callbacks, and idle gap.
+        now = 1_700_000_000.0
+        s = runner.Session(
+            id="comp-hybrid", cwd=str(self.ws), mode="task", started=True,
+            chat="https://gemini.google.com/app/aaaa1111bbbb2222", chat_account="u@example.com",
+            chat_mode="task", chat_turns=1, chat_est_tokens=380_000, last_turn_ts=now - 60.0,
+        )
+        # Turn 1 in yellow zone (84%) does not soft-compact.
+        trig, reason, p = compaction.should_auto_compact(s, now=now, is_delegate_fn=runner.is_delegate_callback)
+        self.assertFalse(trig)
+        self.assertEqual(p.zone, "yellow")
+        self.assertEqual(p.dominant, "tokens")
+
+        # Turn 3 in yellow zone with in_progress plan and recent turn -> waits.
+        s.chat_turns = 3
+        s.plan = [{"content": "Debug parser", "status": "in_progress", "priority": "high"}]
+        trig, _, _ = compaction.should_auto_compact(s, now=now, is_delegate_fn=runner.is_delegate_callback)
+        self.assertFalse(trig)
+
+        # Same state but 20-minute idle gap -> triggers soft_tokens.
+        s.last_turn_ts = now - 20 * 60.0
+        trig, reason, _ = compaction.should_auto_compact(s, now=now, is_delegate_fn=runner.is_delegate_callback)
+        self.assertTrue(trig)
+        self.assertEqual(reason, "soft_tokens")
+
+        # Delegate callback suppresses soft compaction even when idle.
+        trig, _, _ = compaction.should_auto_compact(
+            s, incoming_text='Delegated task "review" finished.', now=now, is_delegate_fn=runner.is_delegate_callback,
+        )
+        self.assertFalse(trig)
+
+        # Plan completed -> triggers soft_tokens even with recent turn.
+        s.last_turn_ts = now - 30.0
+        s.plan = [{"content": "Debug parser", "status": "completed", "priority": "high"}]
+        trig, reason, _ = compaction.should_auto_compact(s, now=now, is_delegate_fn=runner.is_delegate_callback)
+        self.assertTrue(trig)
+        self.assertEqual(reason, "soft_tokens")
+
+        # 4. Hard cap (>=100%) triggers unconditionally even with active plan and delegate callback.
+        s.plan = [{"content": "Debug parser", "status": "in_progress", "priority": "high"}]
+        s.chat_tool_calls = 125  # 104% > 84% tokens
+        trig, reason, p = compaction.should_auto_compact(
+            s, incoming_text='Delegated task "review" finished.', now=now, is_delegate_fn=runner.is_delegate_callback,
+        )
+        self.assertTrue(trig)
+        self.assertEqual(reason, "hard_tool_calls")
+        self.assertEqual(p.zone, "red")
+        self.assertIn("104%", compaction.format_pressure_line(p))
+        self.assertIn("125/120", compaction.format_pressure_line(p))
+
+        # 5. End-to-end run_turn triggers compaction on hard_tokens, resets counters, and emits usage_update.
+        self._write_turn("q1", "Build hybrid compaction", "Implemented phase 1")
+        s_run = runner.Session(
+            id="comp-hybrid-run", cwd=str(self.ws), mode="task", started=True,
+            chat="https://gemini.google.com/app/cccc3333dddd4444", chat_account="u@example.com",
+            chat_mode="task", chat_turns=4, chat_est_tokens=460_000, chat_tool_calls=95,
+            chat_dom_chars=180_000, qids=["q1"],
+        )
+        usage_events: list[compaction.ContextPressure] = []
+
+        class UsageSink(RecordingSink):
+            async def usage_update(self, pressure: compaction.ContextPressure) -> None:
+                usage_events.append(pressure)
+
+        calls: list[dict] = []
+
+        async def fake_run(session, argv, start, text, window, sink_arg, **kwargs):
+            calls.append({"internal": kwargs.get("internal"), "resume": kwargs.get("resume")})
+            if kwargs.get("internal"):
+                return "end_turn", 0, [], "<summary>\n## Completed Work, Files & Repo State\nPhase 1 done.\n</summary>"
+            session.chat = "https://gemini.google.com/app/eeee5555ffff6666"
+            session.chat_turns = 1
+            session.chat_est_tokens = 35_000
+            await sink_arg.answer("Resumed cleanly.", session.chat)
+            return "end_turn", 0, [], "Resumed cleanly."
+
+        sink = UsageSink()
+        with mock.patch.object(runner, "_run", side_effect=fake_run), \
+             mock.patch.object(config, "auto_compact_enabled", return_value=True):
+            stop_reason = asyncio.run(runner.run_turn(s_run, "Next step", sink, persistent_chat=True))
+        self.assertEqual(stop_reason, "end_turn")
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0]["internal"])
+        self.assertIsNone(calls[1]["resume"])
+        self.assertTrue(any(u.est_tokens == 0 and u.tool_calls == 0 for u in usage_events))
 
 
 if __name__ == "__main__":

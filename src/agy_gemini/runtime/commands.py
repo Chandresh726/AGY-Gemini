@@ -82,6 +82,10 @@ async def _handle_status(session: Any, _args: str) -> str:
         fresh = runner.Session.load(session.id, session.cwd)
         session.chat = fresh.chat
         session.chat_turns = fresh.chat_turns
+        session.chat_est_tokens = fresh.chat_est_tokens
+        session.chat_tool_calls = fresh.chat_tool_calls
+        session.chat_dom_chars = fresh.chat_dom_chars
+        session.last_turn_ts = fresh.last_turn_ts
         session.chat_mode = fresh.chat_mode
         session.model = fresh.model
         session.compacted_at = fresh.compacted_at
@@ -98,6 +102,8 @@ async def _handle_status(session: Any, _args: str) -> str:
     mcp_ok = await asyncio.to_thread(config.http_health_ok, local_url, 1.5, expect_app="agy-gemini")
     from agy_gemini.runtime import compaction
 
+    pressure = compaction.compute_pressure(session)
+    pressure_str = compaction.format_pressure_line(pressure)
     compact_ckpt = (
         f"`{session.compacted_at}` (through `{session.compacted_through_qid or '-'}`)"
         if session.compacted_at and compaction.read_summary(session.cwd, session.id)
@@ -108,6 +114,7 @@ async def _handle_status(session: Any, _args: str) -> str:
         f"- **Session:** `{session.id}`",
         f"- **Model:** `{session.model}`",
         f"- **Turns:** {turns_str}",
+        f"- **Context pressure:** {pressure_str}",
         f"- **Gemini chat:** {session.chat or '(none — fresh chat on next turn)'}",
         f"- **Compaction:** auto `{'on' if config.auto_compact_enabled() else 'off'}` | fallback `{config.compact_mode()}/{config.compact_model()}` | checkpoint {compact_ckpt}",
         f"- **Chat cleanup:** auto-delete `{'on' if config.auto_delete_chats_enabled() else 'off'}` | TTL `{ttl_str}` | queued `{pending}` | failed `{failed}`",
@@ -137,6 +144,6 @@ register(SlashCommand(
 ))
 register(SlashCommand(
     name="status",
-    description="Show session model, turn count, chat cleanup queue, and MCP server health (local, no AI turn)",
+    description="Show session model, context pressure, turn count, chat cleanup queue, and MCP server health (local, no AI turn)",
     handler=_handle_status,
 ))

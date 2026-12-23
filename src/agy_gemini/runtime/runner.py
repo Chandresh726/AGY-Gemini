@@ -33,7 +33,8 @@ EXIT_HINTS = {
 }
 SAVED = (
     "cwd", "mode", "model", "thought_level", "started", "chat", "chat_account", "chat_mode",
-    "qids", "pinned_qids", "plan", "chat_turns", "prior_chats", "title",
+    "qids", "pinned_qids", "plan", "chat_turns", "chat_est_tokens", "chat_tool_calls",
+    "chat_dom_chars", "last_turn_ts", "prior_chats", "title",
     "reset_through_qid", "compacted_through_qid", "compacted_at", "compact_failures",
 )
 HISTORY_KEEP = 6
@@ -138,6 +139,10 @@ def reset_session_context(session: "Session", *, persist: bool = False) -> None:
     session.chat = session.chat_account = None
     session.chat_mode = ""
     session.chat_turns = 0
+    session.chat_est_tokens = 0
+    session.chat_tool_calls = 0
+    session.chat_dom_chars = 0
+    session.last_turn_ts = 0.0
     session.plan = []
     session.pinned_qids = []
     if session.qids:
@@ -174,6 +179,10 @@ class Session:
     chat_account: str | None = None
     chat_mode: str = ""
     chat_turns: int = 0
+    chat_est_tokens: int = 0
+    chat_tool_calls: int = 0
+    chat_dom_chars: int = 0
+    last_turn_ts: float = 0.0
     prior_chats: list[str] = field(default_factory=list)
     title: str = ""
     reset_through_qid: str = ""
@@ -215,7 +224,11 @@ class Session:
         self.chat_mode = str(self.chat_mode or "").strip().lower()
         if self.chat_mode not in ("chat", "task"):
             self.chat_mode = self.mode if self.chat else ""
-        self.chat_turns = int(self.chat_turns or 0)
+        self.chat_turns = max(0, int(self.chat_turns or 0))
+        self.chat_est_tokens = max(0, int(self.chat_est_tokens or 0))
+        self.chat_tool_calls = max(0, int(self.chat_tool_calls or 0))
+        self.chat_dom_chars = max(0, int(self.chat_dom_chars or 0))
+        self.last_turn_ts = max(0.0, float(self.last_turn_ts or 0.0))
         self.prior_chats = list(self.prior_chats or [])
         self.title = str(self.title or "")
         self.reset_through_qid = str(self.reset_through_qid or "")
@@ -252,7 +265,12 @@ class Session:
             qids=data.get("qids") or [],
             pinned_qids=data.get("pinned_qids") or [],
             plan=data.get("plan") or [],
-            chat_turns=int(data.get("chat_turns") or 0), prior_chats=list(data.get("prior_chats") or []),
+            chat_turns=int(data.get("chat_turns") or 0),
+            chat_est_tokens=int(data.get("chat_est_tokens") or 0),
+            chat_tool_calls=int(data.get("chat_tool_calls") or 0),
+            chat_dom_chars=int(data.get("chat_dom_chars") or 0),
+            last_turn_ts=float(data.get("last_turn_ts") or 0.0),
+            prior_chats=list(data.get("prior_chats") or []),
             title=str(data.get("title") or ""),
             reset_through_qid=str(data.get("reset_through_qid") or ""),
             compacted_through_qid=str(data.get("compacted_through_qid") or ""),
@@ -281,6 +299,9 @@ class Sink:
         summary: str = "",
         error: str = "",
     ) -> None:
+        return None
+
+    async def usage_update(self, pressure: compaction.ContextPressure) -> None:
         return None
 
 
@@ -470,7 +491,14 @@ def is_plumbing(rec: dict) -> bool:
     return rec.get("tool") in INBOX_TOOLS
 
 
-async def tail_activity(session: Session, start: int, stop: asyncio.Event, sink: Sink) -> None:
+async def tail_activity(
+    session: Session,
+    start: int,
+    stop: asyncio.Event,
+    sink: Sink,
+    *,
+    stats: dict[str, int] | None = None,
+) -> None:
     pos, shown, me, cwd, log_path = start, set(), session.run_key, session.cwd, config.activity_path()
     cached_runs: dict[str, str] | None = None
     cached_runs_ts = 0.0
@@ -520,10 +548,19 @@ async def tail_activity(session: Session, start: int, stop: asyncio.Event, sink:
                                 if entries:
                                     session.plan = entries
                             shown.add(rid)
+                            if stats is not None:
+                                stats["tool_calls"] = stats.get("tool_calls", 0) + 1
+                                raw_ac = rec.get("args_chars")
+                                ac = int(raw_ac) if isinstance(raw_ac, int) and raw_ac >= 0 else len(json.dumps(rec.get("args") or {}, ensure_ascii=False))
+                                stats["tool_chars"] = stats.get("tool_chars", 0) + ac
                             await sink.tool_start(rec)
                     elif phase == "progress" and rid in shown:
                         await sink.tool_progress(rec)
                     elif phase == "end" and rid in shown:
+                        if stats is not None:
+                            raw_rc = rec.get("result_chars")
+                            rc = int(raw_rc) if isinstance(raw_rc, int) and raw_rc >= 0 else len(str(rec.get("preview") or ""))
+                            stats["tool_chars"] = stats.get("tool_chars", 0) + rc
                         await sink.tool_end(rec)
         except (FileNotFoundError, OSError):
             pass
@@ -581,6 +618,9 @@ def _rollover_chat(session: Session, url: str | None, *, started: bool | None = 
         _archive_chat(session, url)
     session.chat = session.chat_account = None
     session.chat_mode, session.chat_turns = "", 0
+    session.chat_est_tokens = 0
+    session.chat_tool_calls = 0
+    session.chat_dom_chars = 0
     if started is not None:
         session.started = started
     session.save()
@@ -701,9 +741,9 @@ async def run_turn(
     if forced_new:
         _archive_chat(session, session.chat)
         reset_session_context(session, persist=True)
+        await sink.usage_update(compaction.compute_pressure(session))
         await sink.progress("[agy-gemini] starting a fresh Gemini thread (/new)")
     resume = session.chat if persistent_chat and session.started and session.chat_account else None
-    max_turns = config.max_turns_per_chat()
     mode_mismatch = bool(persistent_chat and resume and session.chat_mode and session.chat_mode != session.mode)
 
     session.run_key = f"{os.getpid()}-{session.id}"
@@ -734,6 +774,7 @@ async def run_turn(
                 return "cancelled"
             if outcome == "compacted":
                 _rollover_chat(session, session.chat, started=True)
+                await sink.usage_update(compaction.compute_pressure(session))
                 if sink.supports_compaction_updates():
                     await sink.answer("Context compacted. Your next turn will start in a fresh Gemini thread with this checkpoint.", None)
                 else:
@@ -755,18 +796,31 @@ async def run_turn(
             else:
                 await sink.progress(f"[agy-gemini] switching Gemini mode ({old_mode} -> {session.mode}); rolling over to a fresh thread")
             _rollover_chat(session, resume)
+            await sink.usage_update(compaction.compute_pressure(session))
             resume = None
-        elif persistent_chat and resume and max_turns > 0 and session.chat_turns >= max_turns:
-            if config.auto_compact_enabled():
+        elif persistent_chat and resume:
+            should_trigger, trigger_reason, pressure = compaction.should_auto_compact(
+                session, incoming_text=text, is_delegate_fn=is_delegate_callback,
+            )
+            if should_trigger and config.auto_compact_enabled():
                 if not sink.supports_compaction_updates():
-                    await sink.progress(f"[agy-gemini] compacting thread context before rolling over after {max_turns} turns...")
-                outcome, _ = await _compact("max_turns")
+                    await sink.progress(
+                        f"[agy-gemini] context pressure at {pressure.percent}% ({trigger_reason}); "
+                        "compacting context before rolling over..."
+                    )
+                outcome, _ = await _compact(trigger_reason)
                 if outcome == "cancelled":
                     return "cancelled"
-            else:
-                await sink.progress(f"[agy-gemini] rolling over to a fresh Gemini thread after {max_turns} turns")
-            _rollover_chat(session, resume)
-            resume = None
+                _rollover_chat(session, resume)
+                await sink.usage_update(compaction.compute_pressure(session))
+                resume = None
+            elif should_trigger and trigger_reason.startswith("hard_"):
+                await sink.progress(
+                    f"[agy-gemini] rolling over to a fresh Gemini thread ({trigger_reason}, pressure {pressure.percent}%)"
+                )
+                _rollover_chat(session, resume)
+                await sink.usage_update(compaction.compute_pressure(session))
+                resume = None
         elif persistent_chat and session.started and not resume and not forced_new:
             outcome, _ = await _compact("missing_chat_fallback", allow_in_place=False)
             if outcome == "cancelled":
@@ -820,7 +874,8 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
         limit=1024 * 1024, cwd=session.cwd, env=child_env, creationflags=flags)
     session.proc, session._stop_sent = proc, False
     stop = asyncio.Event()
-    tailer = asyncio.create_task(tail_activity(session, start, stop, sink))
+    turn_stats: dict[str, int] = {"tool_calls": 0, "tool_chars": 0}
+    tailer = asyncio.create_task(tail_activity(session, start, stop, sink, stats=None if internal else turn_stats))
     saved_chat = session.chat
     prior_cid = chrome.conversation_id(saved_chat or "")
     session.chat = None if (window == "0" or internal) else session.chat
@@ -834,9 +889,10 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     err_tail: list[str] = []
     run_qids: list[str] = []
     verified_account: str | None = None
+    run_dom_chars = 0
 
     async def pump_err() -> None:
-        nonlocal verified_account
+        nonlocal verified_account, run_dom_chars
         assert proc.stderr is not None
         while True:
             try:
@@ -849,6 +905,9 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
                 continue
             if (am := re.fullmatch(r"\[agy-gemini [^\]]+\] chat account: ([^\s@]+@[^\s@]+)", line)):
                 verified_account = am.group(1)
+                continue
+            if (dm := re.search(r"\] q\d+: dom_chars=(\d+)\s*$", line)):
+                run_dom_chars = max(run_dom_chars, int(dm.group(1)))
                 continue
             err_tail.append(_EMAIL_RE.sub("<redacted-email>", line))
             del err_tail[:-15]
@@ -869,10 +928,11 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     stop.set()
     await tailer
     session.proc = None
+    elapsed_s = time.monotonic() - t0
     err_summary = (err_tail[-1][:180] if err_tail else "")
     config.debug(
         f"turn sid={session.id} qid={','.join(run_qids) or '-'} code={code} "
-        f"cancelled={session.cancelled} internal={internal} elapsed={time.monotonic() - t0:.1f}s"
+        f"cancelled={session.cancelled} internal={internal} elapsed={elapsed_s:.1f}s"
         + (f" err={err_summary}" if code != 0 and err_summary else "")
     )
 
@@ -935,9 +995,28 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
                 session.chat_account = verified_account
         elif persistent_chat and resume and not session.chat_mode:
             session.chat_mode = session.mode
+        if not resume:
+            session.chat_est_tokens = compaction.baseline_tokens(session.chat_mode or session.mode)
+            session.chat_tool_calls = 0
+            session.chat_dom_chars = 0
+        attachments = len(re.findall(r'\[Attached (?:image|file) "', text))
+        turn_tokens = compaction.estimate_turn_tokens(
+            prompt_chars=len(lead) + len(text),
+            answer_chars=len(answer),
+            tool_calls=turn_stats["tool_calls"],
+            tool_chars=turn_stats["tool_chars"],
+            elapsed_s=elapsed_s,
+            attachments=attachments,
+        )
+        session.chat_est_tokens += turn_tokens
+        session.chat_tool_calls += turn_stats["tool_calls"]
+        if run_dom_chars > 0:
+            session.chat_dom_chars = max(session.chat_dom_chars, run_dom_chars)
+        session.last_turn_ts = time.time()
         _record_turn_qid(session, run_qids, text)
         session.save()
         await sink.answer(answer, session.chat)
+        await sink.usage_update(compaction.compute_pressure(session))
     elif not defer_failure:
         if session.started and run_qids:
             _record_turn_qid(session, run_qids, text)

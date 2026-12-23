@@ -691,6 +691,73 @@ class TestACP(unittest.TestCase):
         with mock.patch.object(acp, "send", side_effect=fake_send), mock.patch.object(acp, "_sync_bridge"):
             asyncio.run(flow())
 
+    def test_acp_usage_update_and_status_context_pressure(self) -> None:
+        sent: list[dict] = []
+
+        async def fake_send(obj: dict) -> None:
+            sent.append(obj)
+
+        async def flow() -> None:
+            await acp.handle({"id": 1, "method": "initialize", "params": {"clientCapabilities": {}}})
+            sent.clear()
+            await acp.handle({"id": 2, "method": "session/new", "params": {"cwd": str(self.ws)}})
+            sid = next(m["result"]["sessionId"] for m in sent if m.get("id") == 2)
+            usage_new = [
+                m["params"]["update"] for m in sent
+                if m.get("method") == "session/update" and m["params"]["update"].get("sessionUpdate") == "usage_update"
+            ]
+            self.assertEqual(len(usage_new), 1)
+            self.assertEqual(usage_new[0]["used"], 0)
+            self.assertEqual(usage_new[0]["size"], 450_000)
+            self.assertEqual(usage_new[0]["_meta"]["zone"], "green")
+
+            # Persist non-zero telemetry and verify session/load + /status surface it accurately.
+            s = acp.sessions[sid]
+            s.chat_turns = 5
+            s.chat_est_tokens = 365_000
+            s.chat_tool_calls = 72
+            s.chat_dom_chars = 120_000
+            s.save()
+
+            sent.clear()
+            await acp.handle({"id": 3, "method": "session/load", "params": {"sessionId": sid, "cwd": str(self.ws)}})
+            usage_load = [
+                m["params"]["update"] for m in sent
+                if m.get("method") == "session/update" and m["params"]["update"].get("sessionUpdate") == "usage_update"
+            ]
+            self.assertEqual(len(usage_load), 1)
+            self.assertEqual(usage_load[0]["used"], 365_000)
+            self.assertEqual(usage_load[0]["size"], 450_000)
+            self.assertEqual(usage_load[0]["_meta"]["zone"], "yellow")
+            self.assertEqual(usage_load[0]["_meta"]["toolCalls"], 72)
+
+            sent.clear()
+            with mock.patch.object(config, "http_health_ok", return_value=True):
+                await acp.handle({"id": 4, "method": "session/prompt", "params": {
+                    "sessionId": sid, "prompt": [{"type": "text", "text": "/status"}],
+                }})
+            status_text = "".join(
+                m["params"]["update"]["content"]["text"] for m in sent
+                if m.get("method") == "session/update" and m["params"]["update"].get("sessionUpdate") == "agent_message_chunk"
+            )
+            self.assertIn("Context pressure:", status_text)
+            self.assertIn("81%", status_text)
+            self.assertIn("365k/450k", status_text)
+            self.assertIn("72/120", status_text)
+
+            # When max_tokens == 0, usage_update is omitted per ACP spec.
+            sent.clear()
+            with mock.patch.object(config, "compact_max_tokens", return_value=0):
+                await acp.handle({"id": 5, "method": "session/load", "params": {"sessionId": sid, "cwd": str(self.ws)}})
+            usage_disabled = [
+                m["params"]["update"] for m in sent
+                if m.get("method") == "session/update" and m["params"]["update"].get("sessionUpdate") == "usage_update"
+            ]
+            self.assertEqual(usage_disabled, [])
+
+        with mock.patch.object(acp, "send", side_effect=fake_send), mock.patch.object(acp, "_sync_bridge"):
+            asyncio.run(flow())
+
 
 if __name__ == "__main__":
     unittest.main()
