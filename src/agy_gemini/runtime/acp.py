@@ -148,6 +148,8 @@ def _apply_config_option(s: Session, config_id: str, raw_value: object) -> list[
         if norm not in allowed_modes:
             raise ValueError(f"unknown mode {raw_value!r}")
         if norm != s.mode:
+            if s.proc is not None:
+                raise BlockingIOError("cannot change mode while a task is running in this session")
             runner._archive_chat(s, s.chat)
             s.chat = s.chat_account = None
             s.chat_turns = 0

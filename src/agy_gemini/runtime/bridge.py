@@ -618,9 +618,9 @@ def _enter_task_mode(br: Browser, task_btn: str) -> None:
         br.wait_fn(_TASK_SELECTED_JS, 15000)
 
 
-def _resolve_mode_target(model: str, account: str) -> tuple[str, str | None]:
+def _resolve_mode_target(model: str, account: str, *, mode: str | None = None) -> tuple[str, str | None]:
     key = config.normalize_model_id(model, account) or (model or "").strip().lower()
-    if (cached := config.cached_mode_entry(key, account)):
+    if (cached := config.cached_mode_entry(key, account, mode=mode)):
         return str(cached["label"]), (str(cached.get("model_name") or "") or None)
     if key in MODELS:
         return MODELS[key], (config.MODEL_DESCRIPTIONS.get(key) if key != "auto" else None)
@@ -818,7 +818,7 @@ def _start_chat_in_tab(br: Browser, project: Path, qid: str, question: str, wind
         else:
             log("this account has no Task mode; using Chat")
     if model:
-        want, alias = _resolve_mode_target(model, shown_email or account)
+        want, alias = _resolve_mode_target(model, shown_email or account, mode=("task" if (in_task or task) else "chat"))
         ok, current, asked_upgrade = _select_mode(
             br, want, alias=alias, account=shown_email or account, model_id=model,
             update_cache=(not resume_chat and not in_task),

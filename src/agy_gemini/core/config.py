@@ -249,25 +249,30 @@ def normalize_model_id(raw: str | None, account: str | None = None) -> str:
     return key
 
 
-def cached_mode_entry(model_id: str, account: str | None = None) -> dict | None:
+def cached_mode_entry(model_id: str, account: str | None = None, *, mode: str | None = None) -> dict | None:
     """Look up a discovered mode entry by id, legacy alias, model_name, or label (case-insensitive)."""
     key = _norm_mode_key(model_id)
     if not key:
         return None
-    catalog = cached_modes_catalog(account)
-    for entry in catalog:
-        if key in (
-            _norm_mode_key(entry.get("id") or ""),
-            _norm_mode_key(entry.get("legacy_id") or ""),
-            _norm_mode_key(entry.get("model_name") or ""),
-            _norm_mode_key(entry.get("label") or ""),
-        ):
-            return entry
-    canonical_key = LEGACY_MODEL_ALIASES.get(key, key)
-    if canonical_key != key:
+    norm_mode = str(mode or "").strip().lower()
+    if norm_mode == "task":
+        catalogs = [cached_task_modes_catalog(account), cached_modes_catalog(account)]
+    else:
+        catalogs = [cached_modes_catalog(account)]
+    for catalog in catalogs:
         for entry in catalog:
-            if canonical_key == _norm_mode_key(entry.get("id") or ""):
+            if key in (
+                _norm_mode_key(entry.get("id") or ""),
+                _norm_mode_key(entry.get("legacy_id") or ""),
+                _norm_mode_key(entry.get("model_name") or ""),
+                _norm_mode_key(entry.get("label") or ""),
+            ):
                 return entry
+        canonical_key = LEGACY_MODEL_ALIASES.get(key, key)
+        if canonical_key != key:
+            for entry in catalog:
+                if canonical_key == _norm_mode_key(entry.get("id") or ""):
+                    return entry
     return None
 
 

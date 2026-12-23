@@ -291,6 +291,8 @@ class TestConfigAndWinplat(unittest.TestCase):
                 config.available_models_for_mode("task"),
                 [{"modelId": "taskonly", "name": "TaskOnly"}],
             )
+            self.assertIsNotNone(config.cached_mode_entry("taskonly", mode="task"))
+            self.assertIsNone(config.cached_mode_entry("taskonly", mode="chat"))
 
 
 if __name__ == "__main__":
