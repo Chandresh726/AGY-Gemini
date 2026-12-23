@@ -614,17 +614,21 @@ def _build_bridge_argv(
     resume: str | None,
     mode_override: str | None = None,
     model_override: str | None = None,
+    skip_model: bool = False,
 ) -> list[str]:
     mode = "task" if (mode_override or session.mode) == "task" else "chat"
     model = model_override or session.model
-    argv = [*config.BRIDGE_CMD, "-C", session.cwd, "--model", model, "--mode", mode]
+    argv = [*config.BRIDGE_CMD, "-C", session.cwd]
+    if not skip_model and model:
+        argv.extend(["--model", model])
+    argv.extend(["--mode", mode])
     if session.id:
         argv.extend(["--session-id", session.id])
     if persistent_chat:
         argv.append("--persistent-chat")
     if mode == "task":
         argv.append("--task")
-    elif not model_override and session.thought_level and config.model_supports_thought_level(mode, model, session.account):
+    elif not skip_model and not model_override and session.thought_level and config.model_supports_thought_level(mode, model, session.account):
         argv.extend(["--thought-level", session.thought_level])
     argv.extend(["--window", window, "--timeout", timeout])
     if resume:
@@ -684,6 +688,7 @@ async def compact_session(
             persistent_chat=True,
             resume=session.chat,
             mode_override=(session.chat_mode or session.mode),
+            skip_model=True,
         )
         status, code, _err, raw = await _run(
             session,
@@ -704,7 +709,7 @@ async def compact_session(
             return "cancelled", ""
         if code in (USAGE_LIMIT_EXIT, GOOGLE_VERIFICATION_EXIT):
             return "failed", ""
-        if code in (0, 3) and (summary := compaction.extract_summary(raw)):
+        if code == 0 and (summary := compaction.extract_summary(raw)):
             compaction.write_summary(session, summary, through_qid=through_qid)
             config.debug(f"compacted sid={session.id} tier=1 reason={reason} through={through_qid or '-'} chars={len(summary)}")
             return "compacted", summary
@@ -717,7 +722,12 @@ async def compact_session(
     if allow_fallback:
         prior_summary = read_compaction_summary(session)
         uncomp = uncompacted_qids(session, has_summary=bool(prior_summary))
-        if not force and len(uncomp) <= config.compact_min_uncompacted_turns():
+        min_turns = (
+            min(config.compact_min_uncompacted_turns(), COMPACTED_RECENT_KEEP)
+            if prior_summary
+            else config.compact_min_uncompacted_turns()
+        )
+        if not force and len(uncomp) <= min_turns:
             if attempted:
                 session.compact_failures += 1
                 session.save()
@@ -732,6 +742,8 @@ async def compact_session(
         attempted = True
         c_mode = config.compact_mode()
         c_model = config.compact_model()
+        if c_mode == "task" and c_model.lower() == "auto":
+            c_model = config.current_default_model(mode="task", account=session.account)
         await sink.progress(f"[agy-gemini] compacting prior context in a fresh {c_mode}/{c_model} thread...")
         transcript_prompt = compaction.build_transcript_prompt(
             session,
@@ -768,7 +780,7 @@ async def compact_session(
             return "cancelled", ""
         if code in (USAGE_LIMIT_EXIT, GOOGLE_VERIFICATION_EXIT):
             return "failed", ""
-        if code in (0, 3) and (summary := compaction.extract_summary(raw)):
+        if code == 0 and (summary := compaction.extract_summary(raw)):
             compaction.write_summary(session, summary, through_qid=through_qid)
             config.debug(f"compacted sid={session.id} tier=2 reason={reason} through={through_qid or '-'} chars={len(summary)}")
             return "compacted", summary
@@ -903,7 +915,8 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     flags = (winplat.CREATE_NO_WINDOW | winplat.CREATE_NEW_PROCESS_GROUP) if winplat.IS_WINDOWS else 0
     child_env = {**config.child_env(), "AGY_GEMINI_RUN_KEY": session.run_key,
                  **({"AGY_GEMINI_SESSION_ID": session.id} if session.id else {}),
-                 **({"AGY_GEMINI_SKIP_LOCAL_HEALTH": "1"} if skip_local_health else {})}
+                 **({"AGY_GEMINI_SKIP_LOCAL_HEALTH": "1"} if skip_local_health else {}),
+                 **({"AGY_GEMINI_INTERNAL_COMPACT": "1"} if internal else {})}
     proc = await asyncio.create_subprocess_exec(
         *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         limit=1024 * 1024, cwd=session.cwd, env=child_env, creationflags=flags)
@@ -980,7 +993,11 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
                 )
             except OSError:
                 pass
+        if resume and not session.chat:
+            session.chat = resume
         if need_close:
+            if not session.chat and (tid := config.active_tab_for_run(session.run_key or "")):
+                await asyncio.to_thread(chrome.close_cdp_target, tid)
             await asyncio.to_thread(close_tab, session)
         session.chat = saved_chat
         return ("cancelled" if session.cancelled else "end_turn"), code, err_tail, answer

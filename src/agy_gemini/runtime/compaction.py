@@ -26,6 +26,10 @@ MIN_SUMMARY_CHARS = 20
 
 _ANALYSIS_RE = re.compile(r"<analysis\b[^>]*>.*?</analysis>", re.I | re.S)
 _SUMMARY_RE = re.compile(r"<summary\b[^>]*>(.*?)</summary>", re.I | re.S)
+_SCHEMA_HEADING_RE = re.compile(
+    r"(?m)^##\s+(?:Primary Request|Key Technical|Completed Work|Errors,|Active Plan|Active Delegates|User Preferences|Immediate Next Action)\b",
+    re.I,
+)
 
 _SCHEMA_INSTRUCTIONS = """\
 Wrap your brief chronological verification scratchpad in <analysis>...</analysis> \
@@ -86,8 +90,10 @@ def build_transcript_prompt(
     # Assemble uncompacted turns newest-first within budget, preserving user prompts generously.
     remaining = max(2000, budget)
     turn_blocks: list[str] = []
+    included_qids: set[str] = set()
     omitted_count = 0
-    for qid in reversed(qids):
+    rev_qids = list(reversed(qids))
+    for idx, qid in enumerate(rev_qids):
         qp = d / "questions" / f"{qid}.md"
         ap = d / "answers" / f"{qid}.md"
         try:
@@ -105,12 +111,32 @@ def build_transcript_prompt(
             a_text = a_text[:2500].rstrip() + "... [truncated]"
         block = f"### Turn {qid}\nUser: {q_text}\nAssistant: {a_text}"
         if turn_blocks and len(block) > remaining:
-            omitted_count += 1
-            continue
+            omitted_count = len(rev_qids) - idx
+            break
         if len(block) > remaining:
             block = block[:remaining].rstrip() + "... [truncated]"
         remaining -= len(block) + 2
         turn_blocks.append(block)
+        included_qids.add(qid)
+
+    # Preserve pinned human user goals (e.g. initial multi-phase prompt) if older turns were omitted.
+    if omitted_count and not prior_summary and session.pinned_qids:
+        pin_lines: list[str] = []
+        for qid in session.pinned_qids:
+            if qid in included_qids:
+                continue
+            qp = d / "questions" / f"{qid}.md"
+            try:
+                q_text = qp.read_text(encoding="utf-8", errors="replace").strip() if qp.is_file() else ""
+            except OSError:
+                q_text = ""
+            if not q_text:
+                continue
+            if len(q_text) > 1000:
+                q_text = q_text[:1000].rstrip() + "... [truncated]"
+            pin_lines.append(f"- [{qid}] {q_text}")
+        if pin_lines:
+            parts.append("[Pinned User Goals (from omitted earlier turns)]\n" + "\n".join(pin_lines))
 
     if turn_blocks:
         header = "[Session Transcript (oldest first)]"
@@ -122,7 +148,7 @@ def build_transcript_prompt(
 
 
 def extract_summary(raw_text: str) -> str:
-    """Strip <analysis> scratchpad and extract the <summary> body (or clean fallback text)."""
+    """Strip <analysis> scratchpad and extract the <summary> body (or schema-verified fallback)."""
     text = (raw_text or "").strip()
     if not text:
         return ""
@@ -131,9 +157,11 @@ def extract_summary(raw_text: str) -> str:
     if m:
         body = m.group(1).strip()
         return body if len(body) >= MIN_SUMMARY_CHARS else ""
-    # Fallback: if model omitted <summary> tags (e.g. plain-text fallback), accept substantive markdown.
+    # Tagless fallback: require at least one expected compaction schema heading so refusals/errors are rejected.
     cleaned = re.sub(r"</?(?:analysis|summary)\b[^>]*>", "", stripped, flags=re.I).strip()
-    return cleaned if len(cleaned) >= MIN_SUMMARY_CHARS else ""
+    if len(cleaned) >= MIN_SUMMARY_CHARS and _SCHEMA_HEADING_RE.search(cleaned):
+        return cleaned
+    return ""
 
 
 def write_summary(session: "Session", summary: str, *, through_qid: str = "") -> Path:

@@ -73,8 +73,9 @@ class TestCompaction(unittest.TestCase):
         self.assertNotIn("Checked turns", summary)
         self.assertIn("Complete all 3 phases.", summary)
 
-        # Plain-text fallback without tags works for substantive output; tiny output rejected.
-        self.assertIn("Finished Phase 1 and Phase 2", compaction.extract_summary("## Completed\nFinished Phase 1 and Phase 2."))
+        # Plain-text fallback requires a known schema heading; refusals/errors are rejected.
+        self.assertIn("Finished Phase 1 and Phase 2", compaction.extract_summary("## Completed Work, Files & Repo State\nFinished Phase 1 and Phase 2."))
+        self.assertEqual(compaction.extract_summary("I am sorry, I cannot complete this request right now."), "")
         self.assertEqual(compaction.extract_summary("too short"), "")
         self.assertEqual(compaction.extract_summary("<analysis>only analysis</analysis>"), "")
 
@@ -92,6 +93,16 @@ class TestCompaction(unittest.TestCase):
         self.assertIn("[Active Plan]", prompt)
         self.assertIn("Complete all 3 phases", prompt)
         self.assertIn("(interrupted before answer)", prompt)
+
+        # When older turns are omitted on first compaction, pinned q1 is preserved and budget breaks cleanly.
+        self._write_turn("q3", "Large recent turn " * 120, "Large reply " * 120)
+        s_pin = runner.Session(id="comp-tx-pin", cwd=str(self.ws), qids=["q1", "q2", "q3"], pinned_qids=["q1"])
+        prompt_pin = compaction.build_transcript_prompt(
+            s_pin, prior_summary="", plan_block="", qids=["q1", "q2", "q3"], budget=2200,
+        )
+        self.assertIn("[Pinned User Goals (from omitted earlier turns)]", prompt_pin)
+        self.assertIn("Complete all 3 phases", prompt_pin)
+        self.assertIn("2 older turn(s) omitted for length", prompt_pin)
 
     def test_tier1_in_place_compaction_on_max_turns_and_mode_switch(self) -> None:
         self._write_turn("q1", "Complete all 3 phases autonomously", "Done phase 1")
@@ -132,11 +143,12 @@ class TestCompaction(unittest.TestCase):
 
         self.assertEqual(reason, "end_turn")
         self.assertEqual(len(calls), 2)
-        # Call 1: Tier 1 in-place compaction resumed the old chat in its original mode ("task").
+        # Call 1: Tier 1 in-place compaction resumed the old chat in its original mode ("task") without touching --model.
         self.assertTrue(calls[0]["internal"])
         self.assertEqual(calls[0]["resume"], "https://gemini.google.com/app/1111222233334444")
         self.assertEqual(calls[0]["argv"][calls[0]["argv"].index("--mode") + 1], "task")
         self.assertIn("--task", calls[0]["argv"])
+        self.assertNotIn("--model", calls[0]["argv"])
         # Call 2: Fresh chat in new mode ("chat") seeded with compacted summary (analysis stripped).
         self.assertFalse(calls[1]["internal"])
         self.assertIsNone(calls[1]["resume"])

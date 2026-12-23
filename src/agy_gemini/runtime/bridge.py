@@ -1337,10 +1337,14 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                     if a.model:
                         _mark_mode_quota_limited(a.account or "", a.model, limit_msg)
                     raise UsageLimitError(f'Gemini usage limit reached: "{limit_msg}"')
-                no_tools = bool(no_tools_re().search(reply[:600]))
+                is_compact_reply = (
+                    os.environ.get("AGY_GEMINI_INTERNAL_COMPACT") == "1"
+                    and ("<summary>" in reply.lower() or "<analysis>" in reply.lower())
+                )
+                no_tools = False if is_compact_reply else bool(no_tools_re().search(reply[:600]))
                 if no_tools:
                     log(f"{qid}: model says it has no tools in that chat: {reply[:160]!r}")
-                if reply and not no_tools and "Let Gemini use" not in reply and (delivered or getattr(a, "resume_chat", None) or getattr(a, "persistent_chat", False)):
+                if reply and not no_tools and "Let Gemini use" not in reply and (delivered or getattr(a, "resume_chat", None) or getattr(a, "persistent_chat", False) or is_compact_reply):
                     log(f"{qid}: turn ended without submitting an answer; using its chat reply")
                     inbox.write_answer(project, qid, reply + "\n")
                     continue
