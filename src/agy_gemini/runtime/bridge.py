@@ -108,6 +108,7 @@ PAGE_LOAD_WAIT = _env_int("AGY_GEMINI_PAGE_WAIT", 60)
 TASK_TOGGLE_WAIT = _env_int("AGY_GEMINI_TASK_WAIT", 30)
 TASK_TOGGLE_KNOWN_ABSENT_WAIT = 3
 _norm_url = chrome.normalize_url
+_REPORTABLE_STATUS_RE = re.compile(r"^(?:connecting|reconnecting)\s+to\b", re.I)
 
 
 def no_tools_re(name: str | None = None) -> re.Pattern:
@@ -1143,7 +1144,7 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                             _log_progress(r_chunk)
                         elif not thought_cursor and not reply_cursor and not state["thought"].strip() and not state["reply"].strip():
                             status_txt = (state.get("status") or "").strip()
-                            if status_txt and status_txt != last_status:
+                            if status_txt and _REPORTABLE_STATUS_RE.search(status_txt) and status_txt != last_status:
                                 last_status = status_txt
                                 _log_progress(status_txt)
                     if (

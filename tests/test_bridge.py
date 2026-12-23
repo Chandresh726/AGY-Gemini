@@ -1078,6 +1078,10 @@ class TestBridge(unittest.TestCase):
             t_now = [1000.0]
             polls = [
                 {"url": app_url, "allowed": "", "generating": True, "thought": "", "reply": "",
+                 "status": "Thinking it through...", "thoughtCount": 0, "replyCount": 0, "responseCount": 1, "banners": []},
+                {"url": app_url, "allowed": "", "generating": True, "thought": "", "reply": "",
+                 "status": "Thinking", "thoughtCount": 0, "replyCount": 0, "responseCount": 1, "banners": []},
+                {"url": app_url, "allowed": "", "generating": True, "thought": "", "reply": "",
                  "status": "Connecting to AGY-Gemini", "thoughtCount": 0, "replyCount": 0, "responseCount": 1, "banners": []},
                 {"url": app_url, "allowed": "", "generating": True, "thought": "short", "reply": "",
                  "status": "short", "thoughtCount": 1, "replyCount": 0, "responseCount": 1, "banners": []},
@@ -1107,6 +1111,8 @@ class TestBridge(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(inbox.read_answer(tmp, "q1"), "Hello from inline chat\n")
             self.assertEqual(progress_lines.count("Connecting to AGY-Gemini"), 1)
+            self.assertNotIn("Thinking it through...", progress_lines)
+            self.assertNotIn("Thinking", progress_lines)
             self.assertNotIn("short", progress_lines)
             stall_msgs = [p for p in progress_lines if "still connecting to AGY-Gemini" in p]
             self.assertEqual(len(stall_msgs), 1)
