@@ -89,7 +89,7 @@ def _build_config_options(s: Session) -> list[dict]:
     if config.model_supports_thought_level(active_mode, active_model):
         levels = config.cached_thinking_levels()
         level_ids = {lvl["value"] for lvl in levels}
-        active_level = s.thought_level if s.thought_level in level_ids else (levels[0]["value"] if levels else "low")
+        active_level = s.thought_level if s.thought_level in level_ids else config.valid_thought_level(None)
         if active_level != s.thought_level:
             s.thought_level = active_level
         opts.append({

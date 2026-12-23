@@ -129,6 +129,7 @@ MODEL_DESCRIPTIONS = {
 FALLBACK_MODEL = "auto"
 VALID_MODES = ("chat", "task")
 DEFAULT_MODE = "chat"
+DEFAULT_THOUGHT_LEVEL = "medium"
 DEFAULT_THINKING_LEVELS: tuple[dict[str, str], ...] = (
     {"value": "low", "name": "Low", "description": "Fast and efficient"},
     {"value": "medium", "name": "Medium", "description": "Balanced depth"},
@@ -393,7 +394,9 @@ def valid_thought_level(raw: str | None, account: str | None = None) -> str:
     value = re.sub(r"[^a-z0-9]+", "_", str(raw or "").strip().lower()).strip("_")
     if value in allowed:
         return value
-    return levels[0]["value"] if levels else "low"
+    if DEFAULT_THOUGHT_LEVEL in allowed:
+        return DEFAULT_THOUGHT_LEVEL
+    return levels[0]["value"] if levels else DEFAULT_THOUGHT_LEVEL
 
 
 def _valid_model(raw: str, *, mode: str = "chat", account: str | None = None) -> str:

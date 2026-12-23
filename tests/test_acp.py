@@ -457,7 +457,7 @@ class TestACP(unittest.TestCase):
             opts2 = {o["id"]: o for o in next(m["result"]["configOptions"] for m in sent if m.get("id") == 2)}
             self.assertEqual(opts2["model"]["currentValue"], "helium")
             self.assertIn("thought_level", opts2)
-            self.assertEqual(opts2["thought_level"]["currentValue"], "low")
+            self.assertEqual(opts2["thought_level"]["currentValue"], "medium")
 
             # 3. Set thought_level to high.
             await acp.handle({"id": 3, "method": "session/set_config_option",

@@ -264,7 +264,8 @@ class TestConfigAndWinplat(unittest.TestCase):
             self.assertTrue(config.model_supports_thought_level("chat", "helium"))
             self.assertFalse(config.model_supports_thought_level("task", "helium"))
             self.assertEqual(config.valid_thought_level("extra_high"), "extra_high")
-            self.assertEqual(config.valid_thought_level("bogus"), "low")
+            self.assertEqual(config.valid_thought_level("bogus"), "medium")
+            self.assertEqual(config.current_default_thought_level(), "medium")
             self.assertEqual([m["value"] for m in config.available_modes_for_account()], ["chat", "task"])
 
             # When task_mode is False, only chat mode is advertised.
