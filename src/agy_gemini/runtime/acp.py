@@ -17,7 +17,7 @@ from agy_gemini import VERSION
 from agy_gemini.core import config
 from agy_gemini.core.winplat import utf8_stdio
 from agy_gemini.mcp import client_proxy
-from agy_gemini.runtime import chats, commands, inbox, runner
+from agy_gemini.runtime import chats, commands, compaction, inbox, runner
 from agy_gemini.runtime.runner import Session, Sink, valid_sid
 
 KIND = {
@@ -111,7 +111,7 @@ def _session_config_payload(s: Session) -> dict:
     }
 
 
-def _persist_session_config(s: Session, *, reset_chat: bool = False) -> None:
+def _persist_session_config(s: Session) -> None:
     """Persist mode/model/thought_level on disk without replacing the live Session or clobbering saved cwd."""
     with config.file_lock(config.SESS_DIR / f"{s.id}.meta.lock", timeout=5):
         disk = config.read_json(config.SESS_DIR / f"{s.id}.json", None)
@@ -119,24 +119,21 @@ def _persist_session_config(s: Session, *, reset_chat: bool = False) -> None:
             disk["mode"] = s.mode
             disk["model"] = s.model
             disk["thought_level"] = s.thought_level
-            if reset_chat:
-                disk["chat"] = s.chat
-                disk["chat_account"] = s.chat_account
-                disk["chat_turns"] = s.chat_turns
-                disk["prior_chats"] = list(s.prior_chats)
+            if s.chat_mode:
+                disk["chat_mode"] = s.chat_mode
             config.write_private(config.SESS_DIR / f"{s.id}.json", json.dumps(disk), fsync=False)
         else:
             s.save()
 
 
 def _switch_mode_and_persist(s: Session, target_mode: str, target_model: str | None = None) -> list[dict]:
-    """Archive/clear the active conversation under ``turn.lock`` when switching mode, then persist."""
+    """Update session mode under ``turn.lock``; defer chat rollover/compaction until the next turn."""
     if s.proc is not None:
         raise BlockingIOError("cannot change mode while a task is running in this session")
     with config.file_lock(config.SESS_DIR / f"{s.id}.turn.lock", blocking=False):
-        runner._archive_chat(s, s.chat)
-        s.chat = s.chat_account = None
-        s.chat_turns = 0
+        old_mode = s.mode
+        if s.chat and not s.chat_mode:
+            s.chat_mode = old_mode
         s.mode = target_mode
         s.task = target_mode == "task"
         if target_model is not None:
@@ -147,7 +144,7 @@ def _switch_mode_and_persist(s: Session, target_mode: str, target_model: str | N
             if s.model not in model_ids and mode_models:
                 s.model = mode_models[0]["modelId"]
         opts = _build_config_options(s)
-        _persist_session_config(s, reset_chat=True)
+        _persist_session_config(s)
         return opts
 
 
@@ -417,11 +414,40 @@ def tool_content(rec: dict) -> list:
     return []
 
 
+def _client_supports_compaction() -> bool:
+    sess_caps = _client_capabilities.get("session")
+    return isinstance(sess_caps, dict) and isinstance(sess_caps.get("compaction"), dict)
+
+
 class ACPSink(Sink):
     def __init__(self, sid: str) -> None:
         self.sid, self.error_message = sid, None
         self._plan_only_ids: set = set()
         self._terminal_ids: set = set()
+
+    def supports_compaction_updates(self) -> bool:
+        return _client_supports_compaction()
+
+    async def compaction_update(
+        self,
+        compaction_id: str,
+        status: str,
+        *,
+        summary: str = "",
+        error: str = "",
+    ) -> None:
+        if not _client_supports_compaction():
+            return
+        payload: dict[str, object] = {
+            "sessionUpdate": "compaction_update",
+            "compactionId": compaction_id,
+            "status": status,
+        }
+        if summary:
+            payload["summary"] = [{"type": "text", "text": summary}]
+        if error:
+            payload["error"] = error
+        await notify(self.sid, payload)
 
     async def progress(self, line: str) -> None:
         is_prog, body = runner.strip_progress(line)
@@ -512,15 +538,34 @@ class ACPSink(Sink):
 
 
 async def _replay_session_history(s: Session, *, cwd: str | None = None) -> None:
-    """Replay persisted Q&A turns on session/load so generic ACP clients restore transcript."""
+    """Replay persisted Q&A turns (and compaction boundary if supported) on session/load."""
     hist_cwd = cwd if cwd is not None else s.cwd
-    if not s.qids or not hist_cwd:
+    if not hist_cwd:
+        return
+    replay_summary = compaction.read_summary(hist_cwd, s.id) if (_client_supports_compaction() and s.id) else ""
+
+    async def _emit_replay_compaction() -> None:
+        if not replay_summary:
+            return
+        await notify(s.id, {
+            "sessionUpdate": "compaction_update",
+            "compactionId": f"cmp_replay_{s.compacted_through_qid or 'latest'}",
+            "status": "completed",
+            "summary": [{"type": "text", "text": replay_summary}],
+        })
+
+    compaction_emitted = False
+    target_qid = s.compacted_through_qid or ""
+    if replay_summary and (not s.qids or not target_qid or target_qid not in s.qids):
+        await _emit_replay_compaction()
+        compaction_emitted = True
+    if not s.qids:
         return
     for qid in s.qids:
         if not isinstance(qid, str) or not re.fullmatch(r"q\d+", qid):
             continue
         try:
-            q_text = (await asyncio.to_thread(inbox.read_question, hist_cwd, qid) or "").strip()
+            q_text = compaction.strip_injected_history(await asyncio.to_thread(inbox.read_question, hist_cwd, qid) or "")
             a_text = (await asyncio.to_thread(inbox.read_answer, hist_cwd, qid) or "").strip()
         except (OSError, RuntimeError, ValueError):
             continue
@@ -528,6 +573,11 @@ async def _replay_session_history(s: Session, *, cwd: str | None = None) -> None
             await text_update(s.id, "user_message_chunk", q_text)
         if a_text:
             await text_update(s.id, "agent_message_chunk", a_text)
+        if replay_summary and not compaction_emitted and qid == target_qid:
+            await _emit_replay_compaction()
+            compaction_emitted = True
+    if replay_summary and not compaction_emitted:
+        await _emit_replay_compaction()
 
 
 def _ensure_server_running() -> bool:
@@ -644,6 +694,12 @@ async def handle(msg: dict) -> None:
                         chats.spawn_drain_background()
                     except OSError:
                         pass
+                try:
+                    del_cwd = (s.cwd if s else None) or (saved.get("cwd") if isinstance(saved := config.read_json(config.SESS_DIR / f"{sid}.json", None), dict) else None)
+                    if del_cwd:
+                        compaction.checkpoint_path(del_cwd, sid).unlink(missing_ok=True)
+                except OSError:
+                    pass
                 for suffix in (".json", ".lock", ".turn.lock", ".meta.lock"):
                     (config.SESS_DIR / f"{sid}{suffix}").unlink(missing_ok=True)
             await reply({})

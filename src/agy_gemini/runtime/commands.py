@@ -82,7 +82,10 @@ async def _handle_status(session: Any, _args: str) -> str:
         fresh = runner.Session.load(session.id, session.cwd)
         session.chat = fresh.chat
         session.chat_turns = fresh.chat_turns
+        session.chat_mode = fresh.chat_mode
         session.model = fresh.model
+        session.compacted_at = fresh.compacted_at
+        session.compacted_through_qid = fresh.compacted_through_qid
     max_turns = config.max_turns_per_chat()
     turns_str = f"{session.chat_turns} / {max_turns}" if max_turns > 0 else f"{session.chat_turns} (rollover disabled)"
     ttl = config.chat_ttl_hours()
@@ -93,12 +96,20 @@ async def _handle_status(session: Any, _args: str) -> str:
     port = settings["PORT"]
     local_url = f"http://127.0.0.1:{port}/health"
     mcp_ok = await asyncio.to_thread(config.http_health_ok, local_url, 1.5, expect_app="agy-gemini")
+    from agy_gemini.runtime import compaction
+
+    compact_ckpt = (
+        f"`{session.compacted_at}` (through `{session.compacted_through_qid or '-'}`)"
+        if session.compacted_at and compaction.read_summary(session.cwd, session.id)
+        else "`none`"
+    )
     lines = [
         "**AGY-Gemini Session Status**",
         f"- **Session:** `{session.id}`",
         f"- **Model:** `{session.model}`",
         f"- **Turns:** {turns_str}",
         f"- **Gemini chat:** {session.chat or '(none — fresh chat on next turn)'}",
+        f"- **Compaction:** auto `{'on' if config.auto_compact_enabled() else 'off'}` | fallback `{config.compact_mode()}/{config.compact_model()}` | checkpoint {compact_ckpt}",
         f"- **Chat cleanup:** auto-delete `{'on' if config.auto_delete_chats_enabled() else 'off'}` | TTL `{ttl_str}` | queued `{pending}` | failed `{failed}`",
         f"- **Permissions:** `{'approval-required' if config.require_permission_enabled() else 'auto'}` (`AGY_GEMINI_REQUIRE_PERMISSION`)",
         f"- **MCP server:** `{'healthy' if mcp_ok else 'unreachable'}` (`127.0.0.1:{port}`)",
@@ -109,8 +120,14 @@ async def _handle_status(session: Any, _args: str) -> str:
 # Built-in slash commands advertised to ACP clients (order preserved in the `/` picker).
 register(SlashCommand(
     name="new",
-    description="Start a fresh Gemini conversation thread (rolls over context)",
+    description="Start a fresh Gemini conversation thread with a clean slate (clears context)",
     handler=None,
+))
+register(SlashCommand(
+    name="compact",
+    description="Compact conversation context into a checkpoint and roll over to a fresh Gemini thread",
+    handler=None,
+    input_hint="[optional focus]",
 ))
 register(SlashCommand(
     name="usage",

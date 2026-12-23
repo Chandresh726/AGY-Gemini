@@ -330,10 +330,11 @@ class TestACP(unittest.TestCase):
     def test_acp_slash_commands_registry_status_and_usage_interception(self) -> None:
         advertised = commands.available_commands_payload()
         names = [c["name"] for c in advertised]
-        for expected in ("new", "usage", "status"):
+        for expected in ("new", "compact", "usage", "status"):
             self.assertIn(expected, names)
 
         self.assertIsNone(commands.match_local_command("/new hello"))
+        self.assertIsNone(commands.match_local_command("/compact focus on tests"))
         self.assertIsNone(commands.match_local_command("hello /usage"))
         self.assertIsNone(commands.match_local_command("/unknown"))
         m = commands.match_local_command("  /USAGE refresh  ")
@@ -357,6 +358,8 @@ class TestACP(unittest.TestCase):
         self.assertIn("agyg-stat1", status_out)
         self.assertIn("0 / 30", status_out)
         self.assertIn("(none", status_out)
+        self.assertIn("Compaction:", status_out)
+        self.assertIn("fallback `chat/auto`", status_out)
         self.assertIn("127.0.0.1:8791", status_out)
         health_mock.assert_called_once_with("http://127.0.0.1:8791/health", 1.5, expect_app="agy-gemini")
 
@@ -517,9 +520,10 @@ class TestACP(unittest.TestCase):
                               "params": {"sessionId": sid, "configId": "model", "value": "task/helium"}})
             self.assertEqual(acp.sessions[sid].mode, "task")
 
-            # 6. Switching mode clears & archives an active saved chat and persists the reset.
+            # 6. Switching mode preserves active chat + chat_mode so the next turn can compact/roll over cleanly.
             acp.sessions[sid].chat = "https://gemini.google.com/app/aaaabbbbccccdddd"
             acp.sessions[sid].chat_account = "user@example.com"
+            acp.sessions[sid].chat_mode = "task"
             acp.sessions[sid].chat_turns = 3
             acp.sessions[sid].save()
             await acp.handle({"id": 7, "method": "session/set_mode",
@@ -527,13 +531,13 @@ class TestACP(unittest.TestCase):
             updates = [m["params"]["update"] for m in sent if m.get("method") == "session/update"]
             self.assertTrue(any(u.get("sessionUpdate") == "current_mode_update" and u.get("currentModeId") == "chat" for u in updates))
             self.assertTrue(any(u.get("sessionUpdate") == "config_option_update" for u in updates))
-            # Persisted state retains mode=chat, model=helium, thought_level=high and cleared chat.
+            # Persisted state updates mode=chat while retaining chat/chat_mode="task" until next turn.
             reloaded = runner.Session.load(sid)
             self.assertEqual((reloaded.mode, reloaded.model, reloaded.thought_level), ("chat", "helium", "high"))
-            self.assertIsNone(reloaded.chat)
-            self.assertIsNone(reloaded.chat_account)
-            self.assertEqual(reloaded.chat_turns, 0)
-            self.assertIn("https://gemini.google.com/app/aaaabbbbccccdddd", reloaded.prior_chats)
+            self.assertEqual(reloaded.chat, "https://gemini.google.com/app/aaaabbbbccccdddd")
+            self.assertEqual(reloaded.chat_account, "user@example.com")
+            self.assertEqual(reloaded.chat_mode, "task")
+            self.assertEqual(reloaded.chat_turns, 3)
 
             # 7. Reject mode change while a turn is running (s.proc set OR turn.lock held during startup).
             acp.sessions[sid].proc = mock.Mock()
@@ -566,6 +570,125 @@ class TestACP(unittest.TestCase):
              mock.patch.object(config, "child_env", return_value={}), \
              mock.patch.object(acp, "send", side_effect=fake_send), \
              mock.patch.object(acp, "_sync_bridge"):
+            asyncio.run(flow())
+
+    def test_acp_compaction_update_capability_lifecycle_and_replay(self) -> None:
+        sent: list[dict] = []
+
+        async def fake_send(msg: dict) -> None:
+            sent.append(msg)
+
+        async def flow() -> None:
+            # 1. Without clientCapabilities.session.compaction, no compaction_update is emitted.
+            await acp.handle({"id": 1, "method": "initialize", "params": {"clientCapabilities": {"session": {"compaction": None}}}})
+            self.assertFalse(acp._client_supports_compaction())
+            s_legacy = runner.Session(
+                id="agyg-cmp-legacy",
+                cwd=str(self.ws),
+                mode="task",
+                model="neon",
+                started=True,
+                chat="https://gemini.google.com/app/1111222233334444",
+                chat_account="owner@example.com",
+                chat_mode="task",
+                chat_turns=5,
+                qids=["q1"],
+            )
+            s_legacy.save()
+
+            async def ok_run(*args, **kwargs):
+                return "end_turn", 0, [], "<summary>## Primary Request, User Goals & Stopping Criteria\nLegacy client summary.</summary>"
+
+            with mock.patch.object(runner, "_run", side_effect=ok_run):
+                await runner.run_turn(s_legacy, "/compact", acp.ACPSink(s_legacy.id), persistent_chat=True)
+            cmp_legacy = [m for m in sent if m.get("method") == "session/update" and m["params"]["update"].get("sessionUpdate") == "compaction_update"]
+            self.assertEqual(cmp_legacy, [])
+            msg_legacy = [m["params"]["update"]["content"]["text"] for m in sent if m.get("method") == "session/update" and m["params"]["update"].get("sessionUpdate") == "agent_message_chunk"]
+            self.assertTrue(any("Legacy client summary." in t for t in msg_legacy))
+
+            # 2. With clientCapabilities.session.compaction: {}, emits in_progress -> completed with summary and matching compactionId.
+            sent.clear()
+            await acp.handle({"id": 2, "method": "initialize", "params": {"clientCapabilities": {"session": {"compaction": {}}}}})
+            self.assertTrue(acp._client_supports_compaction())
+            s_cap = runner.Session(
+                id="agyg-cmp-cap",
+                cwd=str(self.ws),
+                mode="task",
+                model="neon",
+                started=True,
+                chat="https://gemini.google.com/app/2222333344445555",
+                chat_account="owner@example.com",
+                chat_mode="task",
+                chat_turns=5,
+                qids=["q1", "q2"],
+            )
+            s_cap.save()
+            with mock.patch.object(runner, "_run", side_effect=ok_run):
+                await runner.run_turn(s_cap, "/compact", acp.ACPSink(s_cap.id), persistent_chat=True)
+            cmp_updates = [m["params"]["update"] for m in sent if m.get("method") == "session/update" and m["params"]["update"].get("sessionUpdate") == "compaction_update"]
+            self.assertEqual([u["status"] for u in cmp_updates], ["in_progress", "completed"])
+            self.assertEqual(cmp_updates[0]["compactionId"], cmp_updates[1]["compactionId"])
+            self.assertTrue(cmp_updates[0]["compactionId"].startswith("cmp_"))
+            self.assertEqual(cmp_updates[1]["summary"][0]["type"], "text")
+            self.assertIn("Legacy client summary.", cmp_updates[1]["summary"][0]["text"])
+            # Summary is not duplicated in agent_message_chunk when native compaction_update is active.
+            msg_cap = [m["params"]["update"]["content"]["text"] for m in sent if m.get("method") == "session/update" and m["params"]["update"].get("sessionUpdate") == "agent_message_chunk"]
+            self.assertEqual(len(msg_cap), 1)
+            self.assertNotIn("Legacy client summary.", msg_cap[0])
+
+            # 3. Failed and cancelled compactions always emit a terminal status.
+            sent.clear()
+            s_cap.chat = "https://gemini.google.com/app/2222333344445555"
+            s_cap.chat_account = "owner@example.com"
+
+            async def fail_run(*args, **kwargs):
+                return "end_turn", 1, ["boom"], ""
+
+            with mock.patch.object(runner, "_run", side_effect=fail_run):
+                await runner.compact_session(s_cap, acp.ACPSink(s_cap.id), reason="manual", force=True)
+            fail_updates = [m["params"]["update"] for m in sent if m.get("method") == "session/update" and m["params"]["update"].get("sessionUpdate") == "compaction_update"]
+            self.assertEqual([u["status"] for u in fail_updates], ["in_progress", "failed"])
+            self.assertEqual(fail_updates[0]["compactionId"], fail_updates[1]["compactionId"])
+            self.assertTrue(bool(fail_updates[1].get("error")))
+
+            sent.clear()
+
+            async def cancel_run(*args, **kwargs):
+                return "cancelled", 1, [], ""
+
+            with mock.patch.object(runner, "_run", side_effect=cancel_run):
+                await runner.compact_session(s_cap, acp.ACPSink(s_cap.id), reason="manual", force=True)
+            canc_updates = [m["params"]["update"] for m in sent if m.get("method") == "session/update" and m["params"]["update"].get("sessionUpdate") == "compaction_update"]
+            self.assertEqual([u["status"] for u in canc_updates], ["in_progress", "cancelled"])
+            self.assertEqual(canc_updates[0]["compactionId"], canc_updates[1]["compactionId"])
+
+            # 4. session/load replays compaction_update at the compacted_through_qid boundary and strips injected rollover headers.
+            acp.inbox.ensure_state(self.ws)
+            (self.ws / config.STATE_FOLDER / "questions" / "q1.md").write_text("Q1", encoding="utf-8")
+            (self.ws / config.STATE_FOLDER / "answers" / "q1.md").write_text("A1", encoding="utf-8")
+            injected_q2 = (
+                "This session is being continued in a fresh Gemini thread. Resume seamlessly.\n\n"
+                "[Compacted Session Context]\nOld summary\n\n[Current User Request]\nQ2 real prompt"
+            )
+            (self.ws / config.STATE_FOLDER / "questions" / "q2.md").write_text(injected_q2, encoding="utf-8")
+            (self.ws / config.STATE_FOLDER / "answers" / "q2.md").write_text("A2", encoding="utf-8")
+            s_cap.compacted_through_qid = "q1"
+            s_cap.save()
+            sent.clear()
+            await acp.handle({"id": 3, "method": "session/load", "params": {"sessionId": s_cap.id, "cwd": str(self.ws)}})
+            seq = [m["params"]["update"]["sessionUpdate"] for m in sent if m.get("method") == "session/update"]
+            self.assertEqual(seq[:5], ["user_message_chunk", "agent_message_chunk", "compaction_update", "user_message_chunk", "agent_message_chunk"])
+            user_chunks = [m["params"]["update"]["content"]["text"] for m in sent if m.get("method") == "session/update" and m["params"]["update"].get("sessionUpdate") == "user_message_chunk"]
+            self.assertEqual(user_chunks, ["Q1", "Q2 real prompt"])
+
+            # Without capability, session/load omits compaction_update.
+            sent.clear()
+            await acp.handle({"id": 4, "method": "initialize", "params": {"clientCapabilities": {}}})
+            await acp.handle({"id": 5, "method": "session/load", "params": {"sessionId": s_cap.id, "cwd": str(self.ws)}})
+            seq_no_cap = [m["params"]["update"]["sessionUpdate"] for m in sent if m.get("method") == "session/update"]
+            self.assertNotIn("compaction_update", seq_no_cap)
+
+        with mock.patch.object(acp, "send", side_effect=fake_send), mock.patch.object(acp, "_sync_bridge"):
             asyncio.run(flow())
 
 
