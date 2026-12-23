@@ -505,7 +505,7 @@ class TestACP(unittest.TestCase):
             self.assertEqual(reloaded.chat_turns, 0)
             self.assertIn("https://gemini.google.com/app/aaaabbbbccccdddd", reloaded.prior_chats)
 
-            # 7. Reject mode change while a turn is running.
+            # 7. Reject mode change while a turn is running (s.proc set OR turn.lock held during startup).
             acp.sessions[sid].proc = mock.Mock()
             await acp.handle({"id": 71, "method": "session/set_mode",
                               "params": {"sessionId": sid, "modeId": "task"}})
@@ -513,6 +513,12 @@ class TestACP(unittest.TestCase):
             self.assertEqual(err71["error"]["code"], -32000)
             self.assertEqual(acp.sessions[sid].mode, "chat")
             acp.sessions[sid].proc = None
+            with config.file_lock(config.SESS_DIR / f"{sid}.turn.lock", blocking=False):
+                await acp.handle({"id": 72, "method": "session/set_mode",
+                                  "params": {"sessionId": sid, "modeId": "task"}})
+            err72 = next(m for m in sent if m.get("id") == 72)
+            self.assertEqual(err72["error"]["code"], -32000)
+            self.assertEqual(acp.sessions[sid].mode, "chat")
 
             # 8. session/load persists normalized model when saved model is now plan-locked.
             locked_s = runner.Session(id="agyg-locked1", cwd=str(self.ws), mode="chat", model="carbon")

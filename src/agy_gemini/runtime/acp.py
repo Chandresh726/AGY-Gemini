@@ -150,16 +150,20 @@ def _apply_config_option(s: Session, config_id: str, raw_value: object) -> list[
         if norm != s.mode:
             if s.proc is not None:
                 raise BlockingIOError("cannot change mode while a task is running in this session")
-            runner._archive_chat(s, s.chat)
-            s.chat = s.chat_account = None
-            s.chat_turns = 0
-            reset_chat = True
-        s.mode = norm
-        s.task = norm == "task"
-        mode_models = available_models(s.mode)
-        model_ids = {m["modelId"] for m in mode_models}
-        if s.model not in model_ids and mode_models:
-            s.model = mode_models[0]["modelId"]
+            with config.file_lock(config.SESS_DIR / f"{s.id}.turn.lock", blocking=False):
+                runner._archive_chat(s, s.chat)
+                s.chat = s.chat_account = None
+                s.chat_turns = 0
+                reset_chat = True
+                s.mode = norm
+                s.task = norm == "task"
+                mode_models = available_models(s.mode)
+                model_ids = {m["modelId"] for m in mode_models}
+                if s.model not in model_ids and mode_models:
+                    s.model = mode_models[0]["modelId"]
+                opts = _build_config_options(s)
+                _persist_session_config(s, reset_chat=reset_chat)
+                return opts
     elif cid == "model":
         norm = config.normalize_model_id(val)
         mode_models = available_models(s.mode)
