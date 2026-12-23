@@ -13,7 +13,7 @@ from pathlib import Path
 
 from agy_gemini.browser import chrome
 from agy_gemini.core import config, winplat
-from agy_gemini.runtime import chats
+from agy_gemini.runtime import chats, compaction
 
 USAGE_LIMIT_EXIT = 7
 GOOGLE_VERIFICATION_EXIT = 9
@@ -273,6 +273,31 @@ class Sink:
     async def tool_end(self, rec: dict) -> None: ...
     async def answer(self, text: str, chat: str | None) -> None: ...
     async def failed(self, code: int, hint: str, stderr_tail: list[str], partial: str) -> None: ...
+
+
+class _CompactionSink(Sink):
+    """Quiet sink for internal compaction turns (suppresses noisy tool/answer output)."""
+
+    async def progress(self, line: str) -> None:
+        return None
+
+    async def update(self, text: str) -> None:
+        return None
+
+    async def tool_start(self, rec: dict) -> None:
+        return None
+
+    async def tool_progress(self, rec: dict) -> None:
+        return None
+
+    async def tool_end(self, rec: dict) -> None:
+        return None
+
+    async def answer(self, text: str, chat: str | None) -> None:
+        return None
+
+    async def failed(self, code: int, hint: str, stderr_tail: list[str], partial: str) -> None:
+        return None
 
 
 def _format_plan_section(plan: list[dict[str, str]]) -> str:
@@ -580,16 +605,26 @@ def _archive_chat(session: Session, url: str | None) -> None:
             pass
 
 
-def _build_bridge_argv(session: Session, window: str, timeout: str, *, persistent_chat: bool, resume: str | None) -> list[str]:
-    mode = "task" if session.mode == "task" else "chat"
-    argv = [*config.BRIDGE_CMD, "-C", session.cwd, "--model", session.model, "--mode", mode]
+def _build_bridge_argv(
+    session: Session,
+    window: str,
+    timeout: str,
+    *,
+    persistent_chat: bool,
+    resume: str | None,
+    mode_override: str | None = None,
+    model_override: str | None = None,
+) -> list[str]:
+    mode = "task" if (mode_override or session.mode) == "task" else "chat"
+    model = model_override or session.model
+    argv = [*config.BRIDGE_CMD, "-C", session.cwd, "--model", model, "--mode", mode]
     if session.id:
         argv.extend(["--session-id", session.id])
     if persistent_chat:
         argv.append("--persistent-chat")
     if mode == "task":
         argv.append("--task")
-    elif session.thought_level and config.model_supports_thought_level(mode, session.model, session.account):
+    elif not model_override and session.thought_level and config.model_supports_thought_level(mode, model, session.account):
         argv.extend(["--thought-level", session.thought_level])
     argv.extend(["--window", window, "--timeout", timeout])
     if resume:
@@ -599,6 +634,150 @@ def _build_bridge_argv(session: Session, window: str, timeout: str, *, persisten
     if not resume and (not session.started or window == "0"):
         argv.append("--new")
     return argv
+
+
+def _activity_offset() -> int:
+    try:
+        return config.activity_path().stat().st_size
+    except OSError:
+        return 0
+
+
+async def compact_session(
+    session: Session,
+    sink: Sink,
+    *,
+    reason: str,
+    focus: str = "",
+    allow_in_place: bool = True,
+    allow_fallback: bool = True,
+    force: bool = False,
+    window: str = "0",
+    timeout: str | None = None,
+    defer_housekeeping: bool = False,
+    skip_local_health: bool = False,
+) -> tuple[str, str]:
+    """Run Tier 1 (in-place) and/or Tier 2 (auto-chat transcript) compaction.
+
+    Returns ``(outcome, summary)`` where ``outcome`` is one of:
+    ``"compacted"``, ``"cancelled"``, ``"skipped"``, or ``"failed"``.
+    """
+    if not force and not config.auto_compact_enabled():
+        return "skipped", ""
+    if not force and session.compact_failures >= compaction.MAX_CONSECUTIVE_FAILURES:
+        return "skipped", ""
+
+    active = active_qids(session)
+    through_qid = active[-1] if active else ""
+    timeout_s = str(timeout if timeout is not None else (session.timeout if session.timeout is not None else config.TIMEOUT))
+    quiet = _CompactionSink()
+    attempted = False
+
+    # Tier 1: Healthy in-place compaction on the live Gemini conversation.
+    if allow_in_place and session.chat and session.chat_account and session.started:
+        attempted = True
+        in_place_prompt = compaction.build_in_place_prompt(focus=focus)
+        in_place_argv = _build_bridge_argv(
+            session,
+            window,
+            timeout_s,
+            persistent_chat=True,
+            resume=session.chat,
+            mode_override=(session.chat_mode or session.mode),
+        )
+        status, code, _err, raw = await _run(
+            session,
+            in_place_argv,
+            _activity_offset(),
+            in_place_prompt,
+            window,
+            quiet,
+            persistent_chat=True,
+            resume=session.chat,
+            skip_history=True,
+            defer_failure=True,
+            defer_housekeeping=defer_housekeeping,
+            skip_local_health=skip_local_health,
+            internal=True,
+        )
+        if status == "cancelled":
+            return "cancelled", ""
+        if code in (USAGE_LIMIT_EXIT, GOOGLE_VERIFICATION_EXIT):
+            return "failed", ""
+        if code in (0, 3) and (summary := compaction.extract_summary(raw)):
+            compaction.write_summary(session, summary, through_qid=through_qid)
+            config.debug(f"compacted sid={session.id} tier=1 reason={reason} through={through_qid or '-'} chars={len(summary)}")
+            return "compacted", summary
+        if not allow_fallback:
+            session.compact_failures += 1
+            session.save()
+            return "failed", ""
+
+    # Tier 2: Dead-chat / fallback compactor in a fresh auto-chat thread.
+    if allow_fallback:
+        prior_summary = read_compaction_summary(session)
+        uncomp = uncompacted_qids(session, has_summary=bool(prior_summary))
+        if not force and len(uncomp) <= config.compact_min_uncompacted_turns():
+            if attempted:
+                session.compact_failures += 1
+                session.save()
+                return "failed", ""
+            return "skipped", ""
+        if not uncomp and not prior_summary and not session.plan:
+            if attempted:
+                session.compact_failures += 1
+                session.save()
+                return "failed", ""
+            return "skipped", ""
+        attempted = True
+        c_mode = config.compact_mode()
+        c_model = config.compact_model()
+        await sink.progress(f"[agy-gemini] compacting prior context in a fresh {c_mode}/{c_model} thread...")
+        transcript_prompt = compaction.build_transcript_prompt(
+            session,
+            prior_summary=prior_summary,
+            plan_block=_format_plan_section(session.plan),
+            qids=uncomp,
+            focus=focus,
+        )
+        fallback_argv = _build_bridge_argv(
+            session,
+            "0",
+            timeout_s,
+            persistent_chat=False,
+            resume=None,
+            mode_override=c_mode,
+            model_override=c_model,
+        )
+        status, code, _err, raw = await _run(
+            session,
+            fallback_argv,
+            _activity_offset(),
+            transcript_prompt,
+            "0",
+            quiet,
+            persistent_chat=False,
+            resume=None,
+            skip_history=True,
+            defer_failure=True,
+            defer_housekeeping=defer_housekeeping,
+            skip_local_health=skip_local_health,
+            internal=True,
+        )
+        if status == "cancelled":
+            return "cancelled", ""
+        if code in (USAGE_LIMIT_EXIT, GOOGLE_VERIFICATION_EXIT):
+            return "failed", ""
+        if code in (0, 3) and (summary := compaction.extract_summary(raw)):
+            compaction.write_summary(session, summary, through_qid=through_qid)
+            config.debug(f"compacted sid={session.id} tier=2 reason={reason} through={through_qid or '-'} chars={len(summary)}")
+            return "compacted", summary
+
+    if attempted:
+        session.compact_failures += 1
+        session.save()
+        return "failed", ""
+    return "skipped", ""
 
 
 async def _post_turn_housekeeping(session: Session, *, cancelled: bool, account: str | None) -> None:
@@ -630,25 +809,6 @@ async def run_turn(
     resume = session.chat if persistent_chat and session.started and session.chat_account else None
     max_turns = config.max_turns_per_chat()
     mode_mismatch = bool(persistent_chat and resume and session.chat_mode and session.chat_mode != session.mode)
-    if mode_mismatch:
-        old_mode = session.chat_mode
-        _archive_chat(session, resume)
-        session.chat = session.chat_account = None
-        session.chat_mode, session.chat_turns, resume = "", 0, None
-        session.save()
-        await sink.progress(f"[agy-gemini] switching Gemini mode ({old_mode} -> {session.mode}); rolling over to a fresh thread")
-    elif persistent_chat and resume and max_turns > 0 and session.chat_turns >= max_turns:
-        _archive_chat(session, resume)
-        session.chat = session.chat_account = None
-        session.chat_mode, session.chat_turns, resume = "", 0, None
-        session.save()
-        await sink.progress(f"[agy-gemini] rolling over to a fresh Gemini thread after {max_turns} turns")
-
-    argv = _build_bridge_argv(session, window, timeout, persistent_chat=persistent_chat, resume=resume)
-    try:
-        start = config.activity_path().stat().st_size
-    except OSError:
-        start = 0
 
     session.run_key = f"{os.getpid()}-{session.id}"
     if session.id:
@@ -657,6 +817,50 @@ async def run_turn(
     with config.file_lock(config.CACHE_DIR / "browser-tabs.lock"):
         config.write_private(marker, session.cwd, fsync=False)
     try:
+        if mode_mismatch:
+            old_mode = session.chat_mode
+            if config.auto_compact_enabled():
+                await sink.progress(f"[agy-gemini] switching Gemini mode ({old_mode} -> {session.mode}); compacting context before rolling over...")
+                outcome, _ = await compact_session(
+                    session, sink, reason="mode_switch", allow_in_place=True, allow_fallback=True,
+                    window=window, timeout=timeout, defer_housekeeping=defer_housekeeping,
+                    skip_local_health=skip_local_health,
+                )
+                if outcome == "cancelled":
+                    return "cancelled"
+            else:
+                await sink.progress(f"[agy-gemini] switching Gemini mode ({old_mode} -> {session.mode}); rolling over to a fresh thread")
+            _archive_chat(session, resume)
+            session.chat = session.chat_account = None
+            session.chat_mode, session.chat_turns, resume = "", 0, None
+            session.save()
+        elif persistent_chat and resume and max_turns > 0 and session.chat_turns >= max_turns:
+            if config.auto_compact_enabled():
+                await sink.progress(f"[agy-gemini] compacting thread context before rolling over after {max_turns} turns...")
+                outcome, _ = await compact_session(
+                    session, sink, reason="max_turns", allow_in_place=True, allow_fallback=True,
+                    window=window, timeout=timeout, defer_housekeeping=defer_housekeeping,
+                    skip_local_health=skip_local_health,
+                )
+                if outcome == "cancelled":
+                    return "cancelled"
+            else:
+                await sink.progress(f"[agy-gemini] rolling over to a fresh Gemini thread after {max_turns} turns")
+            _archive_chat(session, resume)
+            session.chat = session.chat_account = None
+            session.chat_mode, session.chat_turns, resume = "", 0, None
+            session.save()
+        elif persistent_chat and session.started and not resume and not forced_new:
+            outcome, _ = await compact_session(
+                session, sink, reason="missing_chat_fallback", allow_in_place=False, allow_fallback=True,
+                window=window, timeout=timeout, defer_housekeeping=defer_housekeeping,
+                skip_local_health=skip_local_health,
+            )
+            if outcome == "cancelled":
+                return "cancelled"
+
+        argv = _build_bridge_argv(session, window, timeout, persistent_chat=persistent_chat, resume=resume)
+        start = _activity_offset()
         status, code, err_tail, answer = await _run(
             session, argv, start, text, window, sink, persistent_chat=persistent_chat, resume=resume,
             skip_history=forced_new, defer_failure=bool(persistent_chat and resume),
@@ -667,10 +871,14 @@ async def run_turn(
             session.chat_mode, session.chat_turns = "", 0
             session.save()
             await sink.progress("[agy-gemini] saved Gemini chat could not be resumed; rolling over to a fresh thread")
-            try:
-                retry_start = config.activity_path().stat().st_size
-            except OSError:
-                retry_start = start
+            outcome, _ = await compact_session(
+                session, sink, reason="resume_failed", allow_in_place=False, allow_fallback=True,
+                window=window, timeout=timeout, defer_housekeeping=defer_housekeeping,
+                skip_local_health=skip_local_health,
+            )
+            if outcome == "cancelled":
+                return "cancelled"
+            retry_start = _activity_offset()
             retry_argv = _build_bridge_argv(session, window, timeout, persistent_chat=True, resume=None)
             status, *_ = await _run(
                 session, retry_argv, retry_start, text, window, sink, persistent_chat=True, resume=None,
@@ -689,7 +897,8 @@ async def run_turn(
 
 async def _run(session: Session, argv: list[str], start: int, text: str, window: str, sink: Sink, *,
                persistent_chat: bool, resume: str | None, skip_history: bool = False,
-               defer_failure: bool = False, defer_housekeeping: bool = False, skip_local_health: bool = False) -> tuple[str, int, list[str], str]:
+               defer_failure: bool = False, defer_housekeeping: bool = False, skip_local_health: bool = False,
+               internal: bool = False) -> tuple[str, int, list[str], str]:
     t0 = time.monotonic()
     flags = (winplat.CREATE_NO_WINDOW | winplat.CREATE_NEW_PROCESS_GROUP) if winplat.IS_WINDOWS else 0
     child_env = {**config.child_env(), "AGY_GEMINI_RUN_KEY": session.run_key,
@@ -701,9 +910,10 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     session.proc, session.cancelled, session._stop_sent = proc, False, False
     stop = asyncio.Event()
     tailer = asyncio.create_task(tail_activity(session, start, stop, sink))
-    prior_cid = chrome.conversation_id(session.chat or "")
-    session.chat = None if window == "0" else session.chat
-    lead = history_note(session) if (session.started and window == "0" and not resume and not skip_history) else ""
+    saved_chat = session.chat
+    prior_cid = chrome.conversation_id(saved_chat or "")
+    session.chat = None if (window == "0" or internal) else session.chat
+    lead = "" if internal else (history_note(session) if (session.started and window == "0" and not resume and not skip_history) else "")
     assert proc.stdin is not None
     proc.stdin.write((lead + text).encode("utf-8"))
     await proc.stdin.drain()
@@ -750,15 +960,31 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     err_summary = (err_tail[-1][:180] if err_tail else "")
     config.debug(
         f"turn sid={session.id} qid={','.join(run_qids) or '-'} code={code} "
-        f"cancelled={session.cancelled} elapsed={time.monotonic() - t0:.1f}s"
+        f"cancelled={session.cancelled} internal={internal} elapsed={time.monotonic() - t0:.1f}s"
         + (f" err={err_summary}" if code != 0 and err_summary else "")
     )
 
-    keep_tab = (persistent_chat and code == 0 and not session.cancelled
+    keep_tab = (not internal and persistent_chat and code == 0 and not session.cancelled
                 and config.keep_session_tab_enabled() and bool(chrome.conversation_id(session.chat or resume or "")))
-    need_close = (window == "0" or session.cancelled) and not keep_tab
+    need_close = (window == "0" or session.cancelled or internal) and not keep_tab
     new_cid = chrome.conversation_id(session.chat or "")
     leaked_chat = session.chat if (not resume and new_cid and new_cid != prior_cid) else None
+
+    if internal:
+        if leaked_chat and config.auto_delete_chats_enabled():
+            try:
+                chats.enqueue_chat(
+                    leaked_chat,
+                    account=verified_account or session.chat_account or session.account or "",
+                    reason="compaction",
+                )
+            except OSError:
+                pass
+        if need_close:
+            await asyncio.to_thread(close_tab, session)
+        session.chat = saved_chat
+        return ("cancelled" if session.cancelled else "end_turn"), code, err_tail, answer
+
     if leaked_chat and (session.cancelled or code != 0) and config.auto_delete_chats_enabled():
         try:
             chats.enqueue_chat(
