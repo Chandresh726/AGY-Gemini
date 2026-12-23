@@ -402,6 +402,17 @@ class Browser:
             "banners": [str(x) for x in res["banners"]] if isinstance(res.get("banners"), list) else [],
         }
 
+    def dom_chars(self) -> int:
+        """Measure total conversation text length once (avoids per-poll string allocations)."""
+        res = self.eval(
+            '(()=>{'
+            'let n=0;'
+            'for(const e of document.querySelectorAll("user-query,model-response"))n+=(e.textContent||"").length;'
+            'return n;})()',
+            retry=False,
+        )
+        return int(res) if isinstance(res, int) and not isinstance(res, bool) and res > 0 else 0
+
     def upload_files(self, paths: list[str]) -> bool:
         if not paths or self._cdp is None:
             return False

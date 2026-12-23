@@ -1253,6 +1253,15 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                 if not internal_compact and a.persistent_chat and config.keep_session_tab_enabled() and br.target_id and chrome.conversation_id(cur_chat):
                     chrome.record_session_tab(cur_chat, br.target_id)
             log(f"{qid}: answered after {time.time() - t0:.0f}s")
+            if not a.queue_only and not internal_compact:
+                dom_fn = getattr(br, "dom_chars", None)
+                if callable(dom_fn):
+                    try:
+                        dom_n = int(dom_fn() or 0)
+                    except Exception:
+                        dom_n = 0
+                    if dom_n > 0:
+                        log(f"{qid}: dom_chars={dom_n}")
             if used_warm:
                 release_warm_tab(owner=run_owner, discard=internal_compact)
             sys.stdout.write(text if text.endswith("\n") else text + "\n")

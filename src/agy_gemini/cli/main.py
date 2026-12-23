@@ -90,6 +90,22 @@ class TerminalSink:
         self.exit_code = code
         print(f"agy-gemini: bridge failed (exit {code}: {hint})", file=sys.stderr, flush=True)
 
+    def supports_compaction_updates(self) -> bool:
+        return False
+
+    async def compaction_update(
+        self,
+        compaction_id: str,
+        status: str,
+        *,
+        summary: str = "",
+        error: str = "",
+    ) -> None:
+        return None
+
+    async def usage_update(self, pressure) -> None:
+        return None
+
 
 def _cmd_ask(argv: list[str]) -> int:
     import asyncio
@@ -165,7 +181,11 @@ def _cmd_ask(argv: list[str]) -> int:
         if session.mode != req_mode:
             runner._archive_chat(session, session.chat)
             session.chat = session.chat_account = None
+            session.chat_mode = ""
             session.chat_turns = 0
+            session.chat_est_tokens = 0
+            session.chat_tool_calls = 0
+            session.chat_dom_chars = 0
         session.mode = req_mode
         session.task = req_mode == "task"
         if args.model is not None:

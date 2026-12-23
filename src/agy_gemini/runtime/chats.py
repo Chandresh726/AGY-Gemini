@@ -195,7 +195,13 @@ def enqueue_stale_sessions(
                 queued += sum(1 for u in to_queue if enqueue_chat(u, account=account, reason=reason))
                 changed = False
                 if clear_chat:
-                    data["chat"], data["chat_turns"], changed = None, 0, True
+                    data["chat"] = None
+                    data["chat_mode"] = ""
+                    data["chat_turns"] = 0
+                    data["chat_est_tokens"] = 0
+                    data["chat_tool_calls"] = 0
+                    data["chat_dom_chars"] = 0
+                    changed = True
                 if len(kept_prior) != len(prior):
                     data["prior_chats"], changed = kept_prior, True
                 if changed:

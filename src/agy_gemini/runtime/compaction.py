@@ -10,8 +10,10 @@ and OpenCode:
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import re
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -30,6 +32,176 @@ _INJECTED_HISTORY_PREFIXES = (
     "This session is being continued in a fresh Gemini thread.",
     "(Prior turns, oldest first:",
 )
+
+# Hybrid context-pressure estimation constants (calibrated to approximate actual Gemini context).
+TASK_BASELINE_TOKENS = 30_000
+CHAT_BASELINE_TOKENS = 10_000
+CHARS_PER_TEXT_TOKEN = 4.0
+CHARS_PER_TOOL_TOKEN = 3.5
+TOKENS_PER_TOOL_CALL = 1_200
+TOKENS_PER_ATTACHMENT = 1_500
+NON_MCP_ELAPSED_THRESHOLD_S = 45.0
+NON_MCP_TOKENS_PER_SEC = 150.0
+NON_MCP_MAX_BONUS_TOKENS = 25_000
+SOFT_MIN_TURNS = 2
+
+
+def baseline_tokens(mode: str) -> int:
+    """Return estimated fixed baseline tokens for a fresh Gemini chat in ``mode``."""
+    return TASK_BASELINE_TOKENS if (mode or "").strip().lower() == "task" else CHAT_BASELINE_TOKENS
+
+
+def estimate_turn_tokens(
+    *,
+    prompt_chars: int,
+    answer_chars: int,
+    tool_calls: int,
+    tool_chars: int,
+    elapsed_s: float = 0.0,
+    attachments: int = 0,
+) -> int:
+    """Estimate incremental Gemini context tokens added by one completed turn."""
+    text_toks = (max(0, prompt_chars) + max(0, answer_chars)) / CHARS_PER_TEXT_TOKEN
+    tc = max(0, tool_calls)
+    tool_toks = (max(0, tool_chars) / CHARS_PER_TOOL_TOKEN) + (tc * TOKENS_PER_TOOL_CALL)
+    attach_toks = max(0, attachments) * TOKENS_PER_ATTACHMENT
+    non_mcp_bonus = 0.0
+    if elapsed_s > NON_MCP_ELAPSED_THRESHOLD_S and tc <= 2:
+        non_mcp_bonus = min(
+            NON_MCP_MAX_BONUS_TOKENS,
+            (elapsed_s - NON_MCP_ELAPSED_THRESHOLD_S) * NON_MCP_TOKENS_PER_SEC,
+        )
+    return int(round(text_toks + tool_toks + attach_toks + non_mcp_bonus))
+
+
+@dataclasses.dataclass(frozen=True)
+class ContextPressure:
+    """Multi-signal context pressure snapshot for an active Gemini chat."""
+
+    est_tokens: int
+    max_tokens: int
+    tool_calls: int
+    max_tool_calls: int
+    dom_chars: int
+    max_dom_chars: int
+    turns: int
+    max_turns: int
+    soft_ratio: float
+
+    @property
+    def ratios(self) -> dict[str, float]:
+        out: dict[str, float] = {}
+        if self.max_tokens > 0:
+            out["tokens"] = self.est_tokens / self.max_tokens
+        if self.max_tool_calls > 0:
+            out["tool_calls"] = self.tool_calls / self.max_tool_calls
+        if self.max_dom_chars > 0:
+            out["dom"] = self.dom_chars / self.max_dom_chars
+        if self.max_turns > 0:
+            out["turns"] = self.turns / self.max_turns
+        return out
+
+    @property
+    def score(self) -> float:
+        r = self.ratios
+        return max(r.values()) if r else 0.0
+
+    @property
+    def percent(self) -> int:
+        return int(round(self.score * 100))
+
+    @property
+    def dominant(self) -> str:
+        r = self.ratios
+        if not r:
+            return ""
+        return max(r.items(), key=lambda kv: kv[1])[0]
+
+    @property
+    def zone(self) -> str:
+        s = self.score
+        if s >= 1.0:
+            return "red"
+        if self.soft_ratio > 0 and s >= self.soft_ratio:
+            return "yellow"
+        return "green"
+
+
+def compute_pressure(session: "Session") -> ContextPressure:
+    """Compute the current hybrid ContextPressure snapshot for ``session``."""
+    return ContextPressure(
+        est_tokens=max(0, int(getattr(session, "chat_est_tokens", 0) or 0)),
+        max_tokens=config.compact_max_tokens(),
+        tool_calls=max(0, int(getattr(session, "chat_tool_calls", 0) or 0)),
+        max_tool_calls=config.compact_max_tool_calls(),
+        dom_chars=max(0, int(getattr(session, "chat_dom_chars", 0) or 0)),
+        max_dom_chars=config.compact_max_dom_chars(),
+        turns=max(0, int(getattr(session, "chat_turns", 0) or 0)),
+        max_turns=config.max_turns_per_chat(),
+        soft_ratio=config.compact_soft_ratio(),
+    )
+
+
+def should_auto_compact(
+    session: "Session",
+    *,
+    incoming_text: str = "",
+    now: float | None = None,
+    is_delegate_fn: Callable[[str], bool] | None = None,
+) -> tuple[bool, str, ContextPressure]:
+    """Evaluate pre-turn hybrid compaction triggers (soft breakpoint vs. hard cap).
+
+    Returns ``(should_trigger, reason, pressure)`` where ``reason`` is e.g.
+    ``"hard_tokens"``, ``"soft_tool_calls"``, or ``""``.
+    """
+    pressure = compute_pressure(session)
+    if pressure.turns < 1 or not pressure.dominant:
+        return False, "", pressure
+    if pressure.score >= 1.0:
+        return True, f"hard_{pressure.dominant}", pressure
+    if pressure.soft_ratio > 0 and pressure.score >= pressure.soft_ratio and pressure.turns >= SOFT_MIN_TURNS:
+        if is_delegate_fn and is_delegate_fn(incoming_text):
+            return False, "", pressure
+        plan = getattr(session, "plan", None) or ()
+        plan_idle = not any(isinstance(item, dict) and item.get("status") == "in_progress" for item in plan)
+        idle_min = config.compact_idle_minutes()
+        last_ts = float(getattr(session, "last_turn_ts", 0.0) or 0.0)
+        now_ts = time.time() if now is None else now
+        idle_gap = idle_min > 0 and last_ts > 0 and (now_ts - last_ts) >= (idle_min * 60.0)
+        if plan_idle or idle_gap:
+            return True, f"soft_{pressure.dominant}", pressure
+    return False, "", pressure
+
+
+def _fmt_compact_num(val: int) -> str:
+    if val >= 1_000_000:
+        return f"{val / 1_000_000:.1f}M"
+    if val >= 1_000:
+        return f"{round(val / 1_000)}k"
+    return str(val)
+
+
+def format_pressure_line(pressure: ContextPressure) -> str:
+    """Format a concise human-readable pressure summary for ``/status`` and notices."""
+    parts: list[str] = []
+    if pressure.max_tokens > 0:
+        parts.append(f"`{_fmt_compact_num(pressure.est_tokens)}/{_fmt_compact_num(pressure.max_tokens)}` tok")
+    else:
+        parts.append(f"`{_fmt_compact_num(pressure.est_tokens)}` tok")
+    if pressure.max_tool_calls > 0:
+        parts.append(f"`{pressure.tool_calls}/{pressure.max_tool_calls}` tools")
+    else:
+        parts.append(f"`{pressure.tool_calls}` tools")
+    if pressure.max_dom_chars > 0:
+        parts.append(f"`{_fmt_compact_num(pressure.dom_chars)}/{_fmt_compact_num(pressure.max_dom_chars)}` DOM")
+    elif pressure.dom_chars > 0:
+        parts.append(f"`{_fmt_compact_num(pressure.dom_chars)}` DOM")
+    if pressure.max_turns > 0:
+        parts.append(f"`{pressure.turns}/{pressure.max_turns}` turns")
+    else:
+        parts.append(f"`{pressure.turns}` turns")
+    soft_note = f", soft `{int(round(pressure.soft_ratio * 100))}%`" if pressure.soft_ratio > 0 else ""
+    return f"`{pressure.percent}%` ({pressure.zone}{soft_note}) — " + " | ".join(parts)
 
 
 def strip_injected_history(text: str) -> str:
@@ -74,6 +246,9 @@ class CompactionSink:
         return False
 
     async def compaction_update(self, compaction_id: str, status: str, *, summary: str = "", error: str = "") -> None:
+        return None
+
+    async def usage_update(self, pressure: ContextPressure) -> None:
         return None
 
     async def progress(self, line: str) -> None:

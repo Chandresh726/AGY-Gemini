@@ -419,6 +419,29 @@ def _client_supports_compaction() -> bool:
     return isinstance(sess_caps, dict) and isinstance(sess_caps.get("compaction"), dict)
 
 
+async def _emit_usage_update(sid: str, pressure: compaction.ContextPressure) -> None:
+    if pressure.max_tokens <= 0:
+        return
+    await notify(sid, {
+        "sessionUpdate": "usage_update",
+        "used": pressure.est_tokens,
+        "size": pressure.max_tokens,
+        "_meta": {
+            "estimated": True,
+            "pressurePercent": pressure.percent,
+            "zone": pressure.zone,
+            "dominant": pressure.dominant or None,
+            "softRatio": pressure.soft_ratio,
+            "toolCalls": pressure.tool_calls,
+            "maxToolCalls": pressure.max_tool_calls,
+            "domChars": pressure.dom_chars,
+            "maxDomChars": pressure.max_dom_chars,
+            "turns": pressure.turns,
+            "maxTurns": pressure.max_turns,
+        },
+    })
+
+
 class ACPSink(Sink):
     def __init__(self, sid: str) -> None:
         self.sid, self.error_message = sid, None
@@ -427,6 +450,9 @@ class ACPSink(Sink):
 
     def supports_compaction_updates(self) -> bool:
         return _client_supports_compaction()
+
+    async def usage_update(self, pressure: compaction.ContextPressure) -> None:
+        await _emit_usage_update(self.sid, pressure)
 
     async def compaction_update(
         self,
@@ -632,6 +658,7 @@ async def handle(msg: dict) -> None:
             _sync_bridge(s)
             await reply({"sessionId": sid, **payload})
             await _emit_available_commands(sid)
+            await _emit_usage_update(sid, compaction.compute_pressure(s))
         elif method in ("session/load", "session/resume", "unstable_resumeSession"):
             sid = p.get("sessionId")
             saved_cwd: str | None = None
@@ -655,6 +682,7 @@ async def handle(msg: dict) -> None:
                 _persist_session_config(s)
             await reply(payload)
             await _emit_available_commands(s.id)
+            await _emit_usage_update(s.id, compaction.compute_pressure(s))
         elif method == "session/list":
             want_cwd = os.path.normcase(os.path.normpath(str(p.get("cwd") or ""))) if p.get("cwd") else ""
             items = []

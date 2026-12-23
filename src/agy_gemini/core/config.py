@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -502,9 +503,12 @@ def _int_setting(key: str, default: int, *, minimum: int = 0) -> int:
 
 def _float_setting(key: str, default: float, *, minimum: float = 0.0) -> float:
     try:
-        return max(minimum, float((child_env().get(key) or str(default)).strip()))
+        val = float((child_env().get(key) or str(default)).strip())
     except ValueError:
         return default
+    if not math.isfinite(val):
+        return default
+    return max(minimum, val)
 
 
 def cdp_port() -> int:
@@ -550,6 +554,26 @@ def compact_model() -> str:
 
 def compact_min_uncompacted_turns() -> int:
     return _int_setting("AGY_GEMINI_COMPACT_MIN_TURNS", 4, minimum=1)
+
+
+def compact_max_tokens() -> int:
+    return _int_setting("AGY_GEMINI_COMPACT_MAX_TOKENS", 450_000, minimum=0)
+
+
+def compact_max_tool_calls() -> int:
+    return _int_setting("AGY_GEMINI_COMPACT_MAX_TOOL_CALLS", 120, minimum=0)
+
+
+def compact_max_dom_chars() -> int:
+    return _int_setting("AGY_GEMINI_COMPACT_MAX_DOM_CHARS", 300_000, minimum=0)
+
+
+def compact_soft_ratio() -> float:
+    return min(1.0, _float_setting("AGY_GEMINI_COMPACT_SOFT_RATIO", 0.80, minimum=0.0))
+
+
+def compact_idle_minutes() -> float:
+    return _float_setting("AGY_GEMINI_COMPACT_IDLE_MINUTES", 15.0, minimum=0.0)
 
 
 def keep_session_tab_enabled() -> bool:
@@ -885,6 +909,11 @@ def documented_keys() -> tuple[tuple[str, str], ...]:
         ("AGY_GEMINI_COMPACT_MODE", "chat"),
         ("AGY_GEMINI_COMPACT_MODEL", "auto"),
         ("AGY_GEMINI_COMPACT_MIN_TURNS", "4"),
+        ("AGY_GEMINI_COMPACT_MAX_TOKENS", "450000"),
+        ("AGY_GEMINI_COMPACT_MAX_TOOL_CALLS", "120"),
+        ("AGY_GEMINI_COMPACT_MAX_DOM_CHARS", "300000"),
+        ("AGY_GEMINI_COMPACT_SOFT_RATIO", "0.80"),
+        ("AGY_GEMINI_COMPACT_IDLE_MINUTES", "15"),
         ("AGY_GEMINI_KEEP_SESSION_TAB", "1"),
         ("AGY_GEMINI_SESSION_TAB_TTL", "300"),
         ("AGY_GEMINI_NEW_TAB_COOLDOWN", "2.0"),
