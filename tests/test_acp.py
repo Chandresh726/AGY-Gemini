@@ -517,9 +517,10 @@ class TestACP(unittest.TestCase):
                               "params": {"sessionId": sid, "configId": "model", "value": "task/helium"}})
             self.assertEqual(acp.sessions[sid].mode, "task")
 
-            # 6. Switching mode clears & archives an active saved chat and persists the reset.
+            # 6. Switching mode preserves active chat + chat_mode so the next turn can compact/roll over cleanly.
             acp.sessions[sid].chat = "https://gemini.google.com/app/aaaabbbbccccdddd"
             acp.sessions[sid].chat_account = "user@example.com"
+            acp.sessions[sid].chat_mode = "task"
             acp.sessions[sid].chat_turns = 3
             acp.sessions[sid].save()
             await acp.handle({"id": 7, "method": "session/set_mode",
@@ -527,13 +528,13 @@ class TestACP(unittest.TestCase):
             updates = [m["params"]["update"] for m in sent if m.get("method") == "session/update"]
             self.assertTrue(any(u.get("sessionUpdate") == "current_mode_update" and u.get("currentModeId") == "chat" for u in updates))
             self.assertTrue(any(u.get("sessionUpdate") == "config_option_update" for u in updates))
-            # Persisted state retains mode=chat, model=helium, thought_level=high and cleared chat.
+            # Persisted state updates mode=chat while retaining chat/chat_mode="task" until next turn.
             reloaded = runner.Session.load(sid)
             self.assertEqual((reloaded.mode, reloaded.model, reloaded.thought_level), ("chat", "helium", "high"))
-            self.assertIsNone(reloaded.chat)
-            self.assertIsNone(reloaded.chat_account)
-            self.assertEqual(reloaded.chat_turns, 0)
-            self.assertIn("https://gemini.google.com/app/aaaabbbbccccdddd", reloaded.prior_chats)
+            self.assertEqual(reloaded.chat, "https://gemini.google.com/app/aaaabbbbccccdddd")
+            self.assertEqual(reloaded.chat_account, "user@example.com")
+            self.assertEqual(reloaded.chat_mode, "task")
+            self.assertEqual(reloaded.chat_turns, 3)
 
             # 7. Reject mode change while a turn is running (s.proc set OR turn.lock held during startup).
             acp.sessions[sid].proc = mock.Mock()

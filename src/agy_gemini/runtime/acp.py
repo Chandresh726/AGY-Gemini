@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import uuid
+from pathlib import Path
 
 from agy_gemini import VERSION
 from agy_gemini.core import config
@@ -119,9 +120,12 @@ def _persist_session_config(s: Session, *, reset_chat: bool = False) -> None:
             disk["mode"] = s.mode
             disk["model"] = s.model
             disk["thought_level"] = s.thought_level
+            if s.chat_mode:
+                disk["chat_mode"] = s.chat_mode
             if reset_chat:
                 disk["chat"] = s.chat
                 disk["chat_account"] = s.chat_account
+                disk["chat_mode"] = s.chat_mode
                 disk["chat_turns"] = s.chat_turns
                 disk["prior_chats"] = list(s.prior_chats)
             config.write_private(config.SESS_DIR / f"{s.id}.json", json.dumps(disk), fsync=False)
@@ -130,13 +134,13 @@ def _persist_session_config(s: Session, *, reset_chat: bool = False) -> None:
 
 
 def _switch_mode_and_persist(s: Session, target_mode: str, target_model: str | None = None) -> list[dict]:
-    """Archive/clear the active conversation under ``turn.lock`` when switching mode, then persist."""
+    """Update session mode under ``turn.lock``; defer chat rollover/compaction until the next turn."""
     if s.proc is not None:
         raise BlockingIOError("cannot change mode while a task is running in this session")
     with config.file_lock(config.SESS_DIR / f"{s.id}.turn.lock", blocking=False):
-        runner._archive_chat(s, s.chat)
-        s.chat = s.chat_account = None
-        s.chat_turns = 0
+        old_mode = s.mode
+        if s.chat and not s.chat_mode:
+            s.chat_mode = old_mode
         s.mode = target_mode
         s.task = target_mode == "task"
         if target_model is not None:
@@ -147,7 +151,7 @@ def _switch_mode_and_persist(s: Session, target_mode: str, target_model: str | N
             if s.model not in model_ids and mode_models:
                 s.model = mode_models[0]["modelId"]
         opts = _build_config_options(s)
-        _persist_session_config(s, reset_chat=True)
+        _persist_session_config(s)
         return opts
 
 
@@ -644,6 +648,12 @@ async def handle(msg: dict) -> None:
                         chats.spawn_drain_background()
                     except OSError:
                         pass
+                try:
+                    del_cwd = (s.cwd if s else None) or (saved.get("cwd") if isinstance(saved := config.read_json(config.SESS_DIR / f"{sid}.json", None), dict) else None)
+                    if del_cwd:
+                        (Path(del_cwd) / config.STATE_FOLDER / "compactions" / f"{sid}.md").unlink(missing_ok=True)
+                except OSError:
+                    pass
                 for suffix in (".json", ".lock", ".turn.lock", ".meta.lock"):
                     (config.SESS_DIR / f"{sid}{suffix}").unlink(missing_ok=True)
             await reply({})

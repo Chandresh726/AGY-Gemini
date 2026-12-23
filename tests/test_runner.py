@@ -327,6 +327,89 @@ class TestRunner(unittest.TestCase):
         # TerminalSink must handle phase="progress" records from tail_activity without raising.
         asyncio.run(TerminalSink().tool_progress({"id": "t1", "tool": "run_command", "preview": "working..."}))
 
+    def test_history_note_includes_compaction_plan_pinned_and_interrupted(self) -> None:
+        d = self.ws / config.STATE_FOLDER
+        (d / "questions").mkdir(parents=True)
+        (d / "answers").mkdir(parents=True)
+        (d / "compactions").mkdir(parents=True)
+        (d / "questions" / "q1.md").write_text("Complete all 3 phases autonomously.", encoding="utf-8")
+        (d / "answers" / "q1.md").write_text("Starting phase 1.", encoding="utf-8")
+        (d / "questions" / "q8.md").write_text("Interrupted turn question", encoding="utf-8")
+        # No answer file for q8 -> should be marked interrupted
+        s = runner.Session(
+            id="hist-rich-1",
+            cwd=str(self.ws),
+            model="deep",
+            started=True,
+            qids=["q1", "q2", "q3", "q4", "q5", "q6", "q7", "q8"],
+            pinned_qids=["q1"],
+            plan=[
+                {"content": "Phase 1", "status": "completed", "priority": "high"},
+                {"content": "Phase 2", "status": "in_progress", "priority": "high"},
+                {"content": "Phase 3", "status": "pending", "priority": "high"},
+            ],
+        )
+        with mock.patch.object(config, "history_chars", return_value=4000):
+            note = runner.history_note(s)
+        self.assertIn("[Active Plan]", note)
+        self.assertIn("- [pending] Phase 3", note)
+        self.assertIn("[Pinned User Instructions]", note)
+        self.assertIn("Complete all 3 phases autonomously.", note)
+        self.assertIn("(interrupted before answer)", note)
+
+        # With a compaction checkpoint, compacted summary is included and uncompacted qids are sliced.
+        runner.compaction_path(s).write_text("## Objective\nFinish all 3 phases.", encoding="utf-8")
+        s.compacted_through_qid = "q7"
+        with mock.patch.object(config, "history_chars", return_value=4000):
+            note2 = runner.history_note(s)
+        self.assertIn("[Compacted Session Context]", note2)
+        self.assertIn("Finish all 3 phases.", note2)
+        self.assertIn("Interrupted turn question", note2)
+        self.assertNotIn("[Pinned User Instructions]", note2)  # q1 is already covered by compaction
+
+        # reset_session_context clears compaction file, plan, pinned_qids, chat_mode
+        runner.reset_session_context(s)
+        self.assertFalse(runner.compaction_path(s).exists())
+        self.assertEqual(s.plan, [])
+        self.assertEqual(s.pinned_qids, [])
+        self.assertEqual(s.chat_mode, "")
+
+    def test_deferred_mode_switch_rolls_over_on_next_turn(self) -> None:
+        s = runner.Session(
+            id="mode-rollover-1",
+            cwd=str(self.ws),
+            mode="chat",
+            model="auto",
+            started=True,
+            chat="https://gemini.google.com/app/1111222233334444",
+            chat_account="test@example.com",
+            chat_mode="task",
+            chat_turns=5,
+            qids=["q1"],
+        )
+        s.save()
+        sink = RecordingSink()
+        capture = self.tmp / "mode_rollover.json"
+        with mock.patch.object(config, "BRIDGE_CMD", FAKE_BRIDGE), \
+             mock.patch.dict(os.environ, {"AGY_GEMINI_ACTIVITY": str(self.activity), "AGY_FAKE_CAPTURE": str(capture)}), \
+             mock.patch.object(runner, "close_tab"):
+            reason = asyncio.run(runner.run_turn(s, "Continue in chat mode", sink, persistent_chat=True))
+        self.assertEqual(reason, "end_turn")
+        self.assertTrue(any("switching Gemini mode (task -> chat)" in line for line in sink.progress_lines))
+        self.assertEqual(s.chat_mode, "chat")
+        self.assertEqual(s.chat_turns, 1)
+        self.assertIn("https://gemini.google.com/app/1111222233334444", s.prior_chats)
+        captured = json.loads(capture.read_text(encoding="utf-8"))
+        self.assertIn("--new", captured["argv"])
+        self.assertNotIn("--resume-chat", captured["argv"])
+
+    def test_pinned_qids_ignores_delegate_callbacks(self) -> None:
+        s = runner.Session(id="pin-test-1", cwd=str(self.ws))
+        runner.record_pinned_qid(s, "q1", "Complete all 3 phases")
+        runner.record_pinned_qid(s, "q2", 'Delegated task "Review phase 1" [completed]')
+        runner.record_pinned_qid(s, "q3", "Also fix tests")
+        self.assertEqual(s.pinned_qids, ["q1", "q3"])
+
 
 if __name__ == "__main__":
     unittest.main()

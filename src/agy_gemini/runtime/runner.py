@@ -31,11 +31,22 @@ EXIT_HINTS = {
     8: "MCP server or tunnel is down",
     GOOGLE_VERIFICATION_EXIT: GOOGLE_VERIFICATION_HINT,
 }
-SAVED = ("cwd", "mode", "model", "thought_level", "started", "chat", "chat_account", "qids", "chat_turns", "prior_chats", "title")
+SAVED = (
+    "cwd", "mode", "model", "thought_level", "started", "chat", "chat_account", "chat_mode",
+    "qids", "pinned_qids", "plan", "chat_turns", "prior_chats", "title",
+    "compacted_through_qid", "compacted_at", "compact_failures",
+)
 HISTORY_KEEP = 6
+COMPACTED_RECENT_KEEP = 3
+MAX_SAVED_QIDS = 200
+MAX_PINNED_QIDS = 4
 ABS_PATH = re.compile(r"(?<![\w.~-])(/[\w.@+-]+(?:/[\w.@+-]+)*)")
 INBOX_TOOLS = ("submit_answer", "report_progress")
 _NEW_CMD_PREFIX_RE = re.compile(r"^(?P<prefix>\s*)/new(?:\s+|$)", re.I)
+_DELEGATE_CALLBACK_RE = re.compile(
+    r"^\s*(?:Delegated task\s+[\"']|Subagent\s+[\"']|<delegate_result>|\[delegate\b)",
+    re.I,
+)
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}")
 _BACKGROUND_TASKS: set[asyncio.Task] = set()
 under = config.is_under
@@ -51,6 +62,85 @@ def valid_sid(sid) -> bool:
     return isinstance(sid, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", sid) is not None
 
 
+def normalize_plan_entries(raw: object) -> list[dict[str, str]]:
+    """Normalize update_plan entries to {content, status, priority} dicts."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict) or not item.get("content"):
+            continue
+        status = str(item.get("status") or "pending").lower()
+        if status not in ("pending", "in_progress", "completed"):
+            status = "pending"
+        priority = str(item.get("priority") or "medium").lower()
+        if priority not in ("high", "medium", "low"):
+            priority = "medium"
+        out.append({"content": str(item["content"]), "status": status, "priority": priority})
+    return out
+
+
+def is_delegate_callback(text: str) -> bool:
+    """Return True when a prompt looks like an automated subagent/delegate completion callback."""
+    return bool(_DELEGATE_CALLBACK_RE.match(text or ""))
+
+
+def compaction_path(session: "Session") -> Path:
+    """Return the per-session compaction checkpoint markdown path."""
+    return Path(session.cwd) / config.STATE_FOLDER / "compactions" / f"{session.id}.md"
+
+
+def read_compaction_summary(session: "Session") -> str:
+    """Read the saved compaction checkpoint for ``session``, or empty string if absent."""
+    try:
+        p = compaction_path(session)
+        return p.read_text(encoding="utf-8", errors="replace").strip() if p.is_file() else ""
+    except OSError:
+        return ""
+
+
+def uncompacted_qids(session: "Session") -> list[str]:
+    """Return session qids recorded after ``session.compacted_through_qid``."""
+    qids = list(session.qids or [])
+    marker = (session.compacted_through_qid or "").strip()
+    if marker and marker in qids:
+        idx = len(qids) - 1 - qids[::-1].index(marker)
+        return qids[idx + 1:]
+    return qids
+
+
+def record_pinned_qid(session: "Session", qid: str, prompt_text: str) -> None:
+    """Pin non-delegate human prompts (first goal + most recent human prompts)."""
+    if not qid or is_delegate_callback(prompt_text):
+        return
+    pinned = [q for q in (session.pinned_qids or []) if q]
+    if qid in pinned:
+        return
+    if not pinned:
+        session.pinned_qids = [qid]
+        return
+    # Always preserve the first human prompt plus the most recent (MAX_PINNED_QIDS - 1) human prompts.
+    first = pinned[0]
+    tail = [q for q in pinned[1:] if q != first] + [qid]
+    session.pinned_qids = [first] + tail[-(MAX_PINNED_QIDS - 1):]
+
+
+def reset_session_context(session: "Session") -> None:
+    """Clear conversation, plan, and compaction state for a clean-slate /new reset."""
+    session.chat = session.chat_account = None
+    session.chat_mode = ""
+    session.chat_turns = 0
+    session.plan = []
+    session.pinned_qids = []
+    session.compacted_through_qid = ""
+    session.compacted_at = ""
+    session.compact_failures = 0
+    try:
+        compaction_path(session).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 @dataclass
 class Session:
     """Persistent conversation state plus runtime handles for an active turn."""
@@ -63,14 +153,20 @@ class Session:
     started: bool = False
     chat: str | None = None
     qids: list[str] = field(default_factory=list)
+    pinned_qids: list[str] = field(default_factory=list)
+    plan: list[dict[str, str]] = field(default_factory=list)
     task: bool | None = None
     window: str | None = None
     timeout: str | None = None
     account: str | None = None
     chat_account: str | None = None
+    chat_mode: str = ""
     chat_turns: int = 0
     prior_chats: list[str] = field(default_factory=list)
     title: str = ""
+    compacted_through_qid: str = ""
+    compacted_at: str = ""
+    compact_failures: int = 0
     client_kind: str = "generic"
     mcp_servers: list[dict] = field(default_factory=list)
     proc: asyncio.subprocess.Process | None = field(default=None, init=False, repr=False)
@@ -101,9 +197,17 @@ class Session:
             else config.current_default_thought_level(self.account)
         )
         self.qids = list(self.qids or [])
+        self.pinned_qids = [str(q) for q in (self.pinned_qids or []) if q]
+        self.plan = normalize_plan_entries(self.plan)
+        self.chat_mode = str(self.chat_mode or "").strip().lower()
+        if self.chat_mode not in ("chat", "task"):
+            self.chat_mode = self.mode if self.chat else ""
         self.chat_turns = int(self.chat_turns or 0)
         self.prior_chats = list(self.prior_chats or [])
         self.title = str(self.title or "")
+        self.compacted_through_qid = str(self.compacted_through_qid or "")
+        self.compacted_at = str(self.compacted_at or "")
+        self.compact_failures = max(0, int(self.compact_failures or 0))
         self.client_kind = str(self.client_kind or "generic")
         self.mcp_servers = list(self.mcp_servers or [])
 
@@ -129,9 +233,16 @@ class Session:
             model=data.get("model") or "",
             thought_level=str(data.get("thought_level") or ""),
             started=bool(data.get("started", False)), chat=data.get("chat"),
-            chat_account=data.get("chat_account"), qids=data.get("qids") or [],
+            chat_account=data.get("chat_account"),
+            chat_mode=str(data.get("chat_mode") or ""),
+            qids=data.get("qids") or [],
+            pinned_qids=data.get("pinned_qids") or [],
+            plan=data.get("plan") or [],
             chat_turns=int(data.get("chat_turns") or 0), prior_chats=list(data.get("prior_chats") or []),
             title=str(data.get("title") or ""),
+            compacted_through_qid=str(data.get("compacted_through_qid") or ""),
+            compacted_at=str(data.get("compacted_at") or ""),
+            compact_failures=int(data.get("compact_failures") or 0),
         )
 
 
@@ -145,43 +256,104 @@ class Sink:
     async def failed(self, code: int, hint: str, stderr_tail: list[str], partial: str) -> None: ...
 
 
-def history_note(session: Session) -> str:
-    qids = (session.qids or [])[-HISTORY_KEEP:]
-    if not qids:
+def _format_plan_section(plan: list[dict[str, str]]) -> str:
+    if not plan:
         return ""
+    lines = [f"- [{item['status']}] {item['content']}" for item in plan if item.get("content")]
+    return ("[Active Plan]\n" + "\n".join(lines)) if lines else ""
+
+
+def _read_turn_texts(d: Path, qid: str) -> tuple[str, str]:
+    qp, ap = d / "questions" / f"{qid}.md", d / "answers" / f"{qid}.md"
+    try:
+        q_text = qp.read_text(encoding="utf-8", errors="replace").strip() if qp.is_file() else ""
+        a_text = ap.read_text(encoding="utf-8", errors="replace").strip() if ap.is_file() else ""
+    except OSError:
+        return "", ""
+    return q_text, a_text
+
+
+def history_note(session: Session) -> str:
+    summary = read_compaction_summary(session)
+    plan_block = _format_plan_section(session.plan)
+    uncompacted = uncompacted_qids(session)
+    keep_n = COMPACTED_RECENT_KEEP if summary else HISTORY_KEEP
+    recent_qids = uncompacted[-keep_n:] if keep_n > 0 else []
+    if not summary and not plan_block and not recent_qids and not session.pinned_qids:
+        return ""
+
     d = Path(session.cwd) / config.STATE_FOLDER
     shown = (config.to_model_path(str(d)) or str(d)).replace("\\", "/").rstrip("/")
     budget = config.history_chars()
-    fallback = lambda: f"(Prior turns, oldest first: {', '.join(f'{shown}/questions/{q}.md + {shown}/answers/{q}.md' for q in qids)}. Use read_file if you need context.)\n\n"  # noqa: E731
-    if budget <= 0:
-        return fallback()
-    entries, omitted, remaining = [], [], budget
-    per_q, per_a = min(800, max(200, budget // 4)), min(2000, max(300, budget // 2))
-    for qid in reversed(qids):
-        qp, ap = d / "questions" / f"{qid}.md", d / "answers" / f"{qid}.md"
-        try:
-            q_text = qp.read_text(encoding="utf-8", errors="replace").strip() if qp.is_file() else ""
-            a_text = ap.read_text(encoding="utf-8", errors="replace").strip() if ap.is_file() else ""
-        except OSError:
-            q_text = a_text = ""
-        if not q_text and not a_text:
-            continue
-        if len(q_text) > per_q:
-            q_text = q_text[:per_q].rstrip() + f"... (full: {shown}/questions/{qid}.md)"
-        if len(a_text) > per_a:
-            a_text = a_text[:per_a].rstrip() + f"... (full: {shown}/answers/{qid}.md)"
-        block = f"[{qid}] Q: {q_text}\nA: {a_text}"
-        if remaining <= 0 or (entries and len(block) > remaining):
-            omitted.append(qid)
-            continue
-        if len(block) > remaining:
-            block = block[:remaining].rstrip() + f"... (full: {shown}/answers/{qid}.md)"
-        remaining -= len(block) + 2
-        entries.append(block)
-    if not entries:
-        return fallback()
-    extra = f"; earlier turns omitted, read if needed: {', '.join(f'{shown}/questions/{q}.md+{shown}/answers/{q}.md' for q in reversed(omitted))}" if omitted else ""
-    return f"Prior turns in this session (oldest first{extra}):\n" + "\n\n".join(reversed(entries)) + "\n\n"
+    fallback = lambda qs: f"(Prior turns, oldest first: {', '.join(f'{shown}/questions/{q}.md + {shown}/answers/{q}.md' for q in qs)}. Use read_file if you need context.)\n\n"  # noqa: E731
+    if budget <= 0 and not summary and not plan_block:
+        return fallback(recent_qids or (session.qids or [])[-HISTORY_KEEP:])
+
+    sections: list[str] = [
+        "This session is being continued in a fresh Gemini thread. "
+        "Resume seamlessly from the context below without restarting completed work."
+    ]
+    if summary:
+        sections.append(f"[Compacted Session Context]\n{summary}")
+    if plan_block:
+        sections.append(plan_block)
+
+    # Pin human user goals that are not already covered by the compaction checkpoint or recent slice.
+    recent_set = set(recent_qids)
+    uncompacted_set = set(uncompacted)
+    pinned_candidates = [
+        q for q in (session.pinned_qids or [])
+        if q not in recent_set and (not summary or q in uncompacted_set)
+    ]
+    if pinned_candidates and budget > 0:
+        pin_lines: list[str] = []
+        pin_budget = min(1500, max(400, budget // 3))
+        for qid in pinned_candidates:
+            q_text, _ = _read_turn_texts(d, qid)
+            if not q_text:
+                continue
+            if len(q_text) > 500:
+                q_text = q_text[:500].rstrip() + f"... (full: {shown}/questions/{qid}.md)"
+            line = f"- [{qid}] {q_text}"
+            if pin_lines and len(line) > pin_budget:
+                break
+            pin_lines.append(line)
+            pin_budget -= len(line) + 1
+        if pin_lines:
+            sections.append("[Pinned User Instructions]\n" + "\n".join(pin_lines))
+
+    if recent_qids and budget > 0:
+        entries, omitted, remaining = [], [], budget
+        per_q, per_a = min(800, max(200, budget // 4)), min(2000, max(300, budget // 2))
+        for qid in reversed(recent_qids):
+            q_text, a_text = _read_turn_texts(d, qid)
+            if not q_text and not a_text:
+                continue
+            if q_text and not a_text:
+                a_text = "(interrupted before answer)"
+            if len(q_text) > per_q:
+                q_text = q_text[:per_q].rstrip() + f"... (full: {shown}/questions/{qid}.md)"
+            if len(a_text) > per_a:
+                a_text = a_text[:per_a].rstrip() + f"... (full: {shown}/answers/{qid}.md)"
+            block = f"[{qid}] Q: {q_text}\nA: {a_text}"
+            if remaining <= 0 or (entries and len(block) > remaining):
+                omitted.append(qid)
+                continue
+            if len(block) > remaining:
+                block = block[:remaining].rstrip() + f"... (full: {shown}/answers/{qid}.md)"
+            remaining -= len(block) + 2
+            entries.append(block)
+        if entries:
+            extra = f"; earlier turns omitted, read if needed: {', '.join(f'{shown}/questions/{q}.md+{shown}/answers/{q}.md' for q in reversed(omitted))}" if omitted else ""
+            sections.append(f"Prior turns in this session (oldest first{extra}):\n" + "\n\n".join(reversed(entries)))
+        elif not summary and not plan_block:
+            return fallback(recent_qids)
+    elif recent_qids and budget <= 0:
+        sections.append(fallback(recent_qids).strip())
+
+    if len(sections) == 1:
+        return ""
+    return "\n\n".join(sections) + "\n\n"
 
 
 def strip_progress(line: str) -> tuple[bool, str]:
@@ -334,6 +506,10 @@ async def tail_activity(session: Session, start: int, stop: asyncio.Event, sink:
                             continue
                         batch_runs = _get_runs()
                         if belongs_to(rec, me, cwd, runs=batch_runs, sid=session.id):
+                            if rec.get("tool") == "update_plan":
+                                entries = normalize_plan_entries((rec.get("args") or {}).get("entries"))
+                                if entries:
+                                    session.plan = entries
                             shown.add(rid)
                             await sink.tool_start(rec)
                     elif phase == "progress" and rid in shown:
@@ -430,14 +606,19 @@ async def run_turn(
     forced_new, text = extract_new_chat_command(text)
     if forced_new:
         _archive_chat(session, session.chat)
-        session.chat = session.chat_account = None
-        session.chat_turns = 0
+        reset_session_context(session)
         await sink.progress("[agy-gemini] starting a fresh Gemini thread (/new)")
     resume = session.chat if persistent_chat and session.started and session.chat_account else None
     max_turns = config.max_turns_per_chat()
-    if persistent_chat and resume and max_turns > 0 and session.chat_turns >= max_turns:
+    mode_mismatch = bool(persistent_chat and resume and session.chat_mode and session.chat_mode != session.mode)
+    if mode_mismatch:
+        old_mode = session.chat_mode
         _archive_chat(session, resume)
-        session.chat, session.chat_turns, resume = None, 0, None
+        session.chat, session.chat_mode, session.chat_turns, resume = None, "", 0, None
+        await sink.progress(f"[agy-gemini] switching Gemini mode ({old_mode} -> {session.mode}); rolling over to a fresh thread")
+    elif persistent_chat and resume and max_turns > 0 and session.chat_turns >= max_turns:
+        _archive_chat(session, resume)
+        session.chat, session.chat_mode, session.chat_turns, resume = None, "", 0, None
         await sink.progress(f"[agy-gemini] rolling over to a fresh Gemini thread after {max_turns} turns")
 
     argv = _build_bridge_argv(session, window, timeout, persistent_chat=persistent_chat, resume=resume)
@@ -459,7 +640,7 @@ async def run_turn(
             defer_housekeeping=defer_housekeeping, skip_local_health=skip_local_health)
         if status != "cancelled" and code in (1, 3) and persistent_chat and resume:
             _archive_chat(session, resume)
-            session.chat, session.chat_turns = None, 0
+            session.chat, session.chat_mode, session.chat_turns = None, "", 0
             await sink.progress("[agy-gemini] saved Gemini chat could not be resumed; rolling over to a fresh thread")
             try:
                 retry_start = config.activity_path().stat().st_size
@@ -573,17 +754,37 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
             _spawn_bg(coro) if defer_housekeeping else await coro
 
     if session.cancelled:
+        if session.started and run_qids:
+            last_qid = run_qids[-1]
+            if last_qid not in (session.qids or []):
+                session.qids = ((session.qids or []) + [last_qid])[-MAX_SAVED_QIDS:]
+            record_pinned_qid(session, last_qid, text)
+            session.save()
         await _close_if_needed()
         return "cancelled", code, err_tail, answer
     if code == 0:
         session.started = True
         session.chat_turns = (session.chat_turns + 1) if resume else 1
-        if persistent_chat and not resume and verified_account and chrome.conversation_id(session.chat or ""):
-            session.chat_account = verified_account
-        session.qids = ((session.qids or []) + run_qids[-1:])[-HISTORY_KEEP:]
+        if persistent_chat and not resume:
+            session.chat_mode = session.mode
+            if verified_account and chrome.conversation_id(session.chat or ""):
+                session.chat_account = verified_account
+        elif persistent_chat and resume and not session.chat_mode:
+            session.chat_mode = session.mode
+        if run_qids:
+            last_qid = run_qids[-1]
+            if last_qid not in (session.qids or []):
+                session.qids = ((session.qids or []) + [last_qid])[-MAX_SAVED_QIDS:]
+            record_pinned_qid(session, last_qid, text)
         session.save()
         await sink.answer(answer, session.chat)
     elif not defer_failure:
+        if session.started and run_qids:
+            last_qid = run_qids[-1]
+            if last_qid not in (session.qids or []):
+                session.qids = ((session.qids or []) + [last_qid])[-MAX_SAVED_QIDS:]
+            record_pinned_qid(session, last_qid, text)
+            session.save()
         await sink.failed(code, EXIT_HINTS.get(code, "error"), err_tail, answer)
     await _close_if_needed()
     return "end_turn", code, err_tail, answer

@@ -534,6 +534,24 @@ def max_turns_per_chat() -> int:
     return _int_setting("AGY_GEMINI_MAX_TURNS_PER_CHAT", 30)
 
 
+def auto_compact_enabled() -> bool:
+    return _bool_setting("AGY_GEMINI_AUTO_COMPACT", True)
+
+
+def compact_mode() -> str:
+    raw = (child_env().get("AGY_GEMINI_COMPACT_MODE") or "chat").strip().lower()
+    return raw if raw in ("chat", "task") else "chat"
+
+
+def compact_model() -> str:
+    raw = (child_env().get("AGY_GEMINI_COMPACT_MODEL") or "auto").strip()
+    return raw or "auto"
+
+
+def compact_min_uncompacted_turns() -> int:
+    return _int_setting("AGY_GEMINI_COMPACT_MIN_TURNS", 4, minimum=1)
+
+
 def keep_session_tab_enabled() -> bool:
     return _bool_setting("AGY_GEMINI_KEEP_SESSION_TAB", True)
 
