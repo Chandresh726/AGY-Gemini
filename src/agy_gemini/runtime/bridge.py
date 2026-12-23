@@ -156,10 +156,17 @@ def _ensure_git_exclude(project: Path) -> None:
         if excl is None:
             return
         existing = excl.read_text(encoding="utf-8", errors="replace") if excl.exists() else ""
+        compactions_entry = f"/{config.STATE_FOLDER}/compactions/"
         if f"/{config.STATE_FOLDER}/questions/" not in existing:
             with open(excl, "a", encoding="utf-8", newline="\n") as f:
-                f.write(f"\n# agy-gemini bridge\n/{config.STATE_FOLDER}/questions/\n/{config.STATE_FOLDER}/answers/\n"
-                        f"/{config.STATE_FOLDER}/bridge.json*\n/{config.STATE_FOLDER}/.lock\n")
+                f.write(
+                    f"\n# agy-gemini bridge\n/{config.STATE_FOLDER}/questions/\n/{config.STATE_FOLDER}/answers/\n"
+                    f"{compactions_entry}\n/{config.STATE_FOLDER}/bridge.json*\n/{config.STATE_FOLDER}/.lock\n"
+                )
+        elif compactions_entry not in existing:
+            with open(excl, "a", encoding="utf-8", newline="\n") as f:
+                prefix = "" if not existing or existing.endswith("\n") else "\n"
+                f.write(f"{prefix}{compactions_entry}\n")
     except (OSError, RuntimeError):
         pass
 
@@ -1126,11 +1133,12 @@ def _prepare_question(project: Path, question: str, a: argparse.Namespace) -> tu
 
 def _open_or_reuse_chat(project: Path, qid: str, question: str, a: argparse.Namespace,
                         run_owner: str, sess_key: str | None) -> tuple[Browser, bool, dict]:
+    internal_compact = os.environ.get("AGY_GEMINI_INTERNAL_COMPACT") == "1"
     used_warm = reused_open = False
     if a.resume_chat:
         br = Browser(project, run_key=sess_key)
         reused_open = bool((tid := chrome.find_open_chat_target(a.resume_chat)) and br.attach_target(tid))
-    elif claim_warm_tab(a.account, owner=run_owner):
+    elif not internal_compact and claim_warm_tab(a.account, owner=run_owner):
         br = Browser(session=WARM_SESSION)
         warm_tid = chrome.claimed_warm_target_id(run_owner)
         if warm_tid and br.attach_target(warm_tid):
@@ -1156,8 +1164,9 @@ def _open_or_reuse_chat(project: Path, qid: str, question: str, a: argparse.Name
             release_warm_tab(owner=run_owner, discard=True)
         raise
     except Exception as exc:
+        close_on_err = os.environ.get("AGY_GEMINI_INTERNAL_COMPACT") == "1"
         if isinstance(exc, (PlanError, ConnectorError, UsageLimitError, SignedOutError, OutsideSandboxError)):
-            br.close(close_target=False)
+            br.close(close_target=close_on_err)
             if used_warm:
                 release_warm_tab(owner=run_owner, discard=True)
             raise
@@ -1168,6 +1177,8 @@ def _open_or_reuse_chat(project: Path, qid: str, question: str, a: argparse.Name
                                    resume_chat=a.resume_chat, persistent_chat=a.persistent_chat,
                                    session_id=sid, thought_level=thought_level)
         elif not used_warm:
+            if close_on_err:
+                br.close(close_target=True)
             raise
         else:
             release_warm_tab(owner=run_owner, discard=True)
@@ -1175,7 +1186,7 @@ def _open_or_reuse_chat(project: Path, qid: str, question: str, a: argparse.Name
             url, prev = start_chat(br, project, qid, question, a.window, a.model, use_task, a.account,
                                    persistent_chat=a.persistent_chat, session_id=sid, thought_level=thought_level)
     _record_chat_url(project, qid, url, a.window)
-    if a.persistent_chat and config.keep_session_tab_enabled() and br.target_id and chrome.conversation_id(url):
+    if not internal_compact and a.persistent_chat and config.keep_session_tab_enabled() and br.target_id and chrome.conversation_id(url):
         chrome.record_session_tab(url, br.target_id)
     log(f"chat: {url}")
     return br, used_warm, prev
@@ -1193,6 +1204,7 @@ def _recent_mcp_activity(activity_file: Path, now: float, window_s: float = 30.0
 
 def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespace, br: Browser,
                      used_warm: bool, run_owner: str, sess_key: str | None, t0: float, previous_response: dict) -> int:
+    internal_compact = os.environ.get("AGY_GEMINI_INTERNAL_COMPACT") == "1"
     activity_file, turn_sid = config.activity_path(), str(getattr(a, "session_id", "") or "").strip()
     state_file = inbox.state_dir(project) / "bridge.json"
     last_check = last_hb = 0.0
@@ -1238,11 +1250,11 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                             break
                         if attempt < 2:
                             time.sleep(0.5)
-                if a.persistent_chat and config.keep_session_tab_enabled() and br.target_id and chrome.conversation_id(cur_chat):
+                if not internal_compact and a.persistent_chat and config.keep_session_tab_enabled() and br.target_id and chrome.conversation_id(cur_chat):
                     chrome.record_session_tab(cur_chat, br.target_id)
             log(f"{qid}: answered after {time.time() - t0:.0f}s")
             if used_warm:
-                release_warm_tab(owner=run_owner, discard=False)
+                release_warm_tab(owner=run_owner, discard=internal_compact)
             sys.stdout.write(text if text.endswith("\n") else text + "\n")
             sys.stdout.flush()
             return 0
@@ -1313,7 +1325,10 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                         inbox.touch_heartbeat(project, s.get("id"), qid=qid)
                         last_hb = now
                 idle_checks = 0 if (generating or active_mcp) else idle_checks + 1
-                ended = idle_checks >= (6 if delivered else 3) and now - float(s.get("started", 0)) > 60
+                ended = idle_checks >= (6 if delivered else 3) and (
+                    now - float(s.get("started", 0)) > 60
+                    or (internal_compact and bool(state["reply"].strip()))
+                )
             else:
                 poll_interval = 10.0
                 off_chat_checks = 0 if active_mcp else off_chat_checks + 1
@@ -1337,13 +1352,21 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                     if a.model:
                         _mark_mode_quota_limited(a.account or "", a.model, limit_msg)
                     raise UsageLimitError(f'Gemini usage limit reached: "{limit_msg}"')
-                no_tools = bool(no_tools_re().search(reply[:600]))
+                is_compact_reply = False
+                if internal_compact:
+                    from agy_gemini.runtime import compaction
+
+                    is_compact_reply = bool(compaction.extract_summary(reply))
+                no_tools = False if is_compact_reply else bool(no_tools_re().search(reply[:600]))
                 if no_tools:
                     log(f"{qid}: model says it has no tools in that chat: {reply[:160]!r}")
-                if reply and not no_tools and "Let Gemini use" not in reply and (delivered or getattr(a, "resume_chat", None) or getattr(a, "persistent_chat", False)):
+                if reply and not no_tools and "Let Gemini use" not in reply and (delivered or getattr(a, "resume_chat", None) or getattr(a, "persistent_chat", False) or is_compact_reply):
                     log(f"{qid}: turn ended without submitting an answer; using its chat reply")
                     inbox.write_answer(project, qid, reply + "\n")
                     continue
+                if internal_compact:
+                    log(f"{qid}: internal compaction did not return a valid summary")
+                    return 1
                 if off_chat_checks >= 6 and not url:
                     if a.resume_chat or a.persistent_chat:
                         raise BridgeError("Lost contact with the Gemini tab while waiting for a reply (poll failed or tab closed).")
@@ -1469,7 +1492,7 @@ def _main(argv: list[str] | None = None) -> int:
         return _poll_until_done(project, qid, question, a, br, used_warm, run_owner, sess_key, t0, prev)
     finally:
         config.unregister_active_tab(run_owner)
-        br.close(close_target=False)
+        br.close(close_target=(os.environ.get("AGY_GEMINI_INTERNAL_COMPACT") == "1"))
 
 
 def main(argv: list[str] | None = None) -> int:

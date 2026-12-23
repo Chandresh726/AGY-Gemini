@@ -534,6 +534,24 @@ def max_turns_per_chat() -> int:
     return _int_setting("AGY_GEMINI_MAX_TURNS_PER_CHAT", 30)
 
 
+def auto_compact_enabled() -> bool:
+    return _bool_setting("AGY_GEMINI_AUTO_COMPACT", True)
+
+
+def compact_mode() -> str:
+    raw = (child_env().get("AGY_GEMINI_COMPACT_MODE") or "chat").strip().lower()
+    return raw if raw in ("chat", "task") else "chat"
+
+
+def compact_model() -> str:
+    raw = (child_env().get("AGY_GEMINI_COMPACT_MODEL") or "auto").strip()
+    return raw or "auto"
+
+
+def compact_min_uncompacted_turns() -> int:
+    return _int_setting("AGY_GEMINI_COMPACT_MIN_TURNS", 4, minimum=1)
+
+
 def keep_session_tab_enabled() -> bool:
     return _bool_setting("AGY_GEMINI_KEEP_SESSION_TAB", True)
 
@@ -863,6 +881,10 @@ def documented_keys() -> tuple[tuple[str, str], ...]:
         ("AGY_GEMINI_WARM_TAB", "1"),
         ("AGY_GEMINI_AUTO_ALLOW_ALL", "1"),
         ("AGY_GEMINI_MAX_TURNS_PER_CHAT", "30"),
+        ("AGY_GEMINI_AUTO_COMPACT", "1"),
+        ("AGY_GEMINI_COMPACT_MODE", "chat"),
+        ("AGY_GEMINI_COMPACT_MODEL", "auto"),
+        ("AGY_GEMINI_COMPACT_MIN_TURNS", "4"),
         ("AGY_GEMINI_KEEP_SESSION_TAB", "1"),
         ("AGY_GEMINI_SESSION_TAB_TTL", "300"),
         ("AGY_GEMINI_NEW_TAB_COOLDOWN", "2.0"),
