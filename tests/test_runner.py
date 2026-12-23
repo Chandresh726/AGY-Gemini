@@ -91,6 +91,17 @@ class TestRunner(unittest.TestCase):
         self.assertIn("--task", task_argv)
         self.assertNotIn("--thought-level", task_argv)
 
+        # Legacy session file without a 'mode' key maps to Task (when Task mode is enabled).
+        legacy_path = config.SESS_DIR / "test-legacy-1.json"
+        legacy_path.write_text(json.dumps({"cwd": str(self.ws), "model": "fast", "started": True}), encoding="utf-8")
+        try:
+            with mock.patch.object(config, "task_mode_enabled", return_value=True):
+                legacy = runner.Session.load("test-legacy-1")
+            self.assertEqual(legacy.mode, "task")
+            self.assertTrue(legacy.task)
+        finally:
+            legacy_path.unlink(missing_ok=True)
+
     def test_run_turn_streams_activity_filters_plumbing_and_saves_history(self) -> None:
         sink = RecordingSink()
         cap = self.tmp / "capture.json"

@@ -213,6 +213,8 @@ def _normalize_catalog_entry(raw: dict) -> dict | None:
     entry = dict(raw)
     entry["id"] = mid
     entry["display_name"] = display_name
+    if raw_id in LEGACY_MODEL_ALIASES and raw_id != mid:
+        entry["legacy_id"] = raw_id
     return entry
 
 
@@ -240,10 +242,10 @@ def normalize_model_id(raw: str | None, account: str | None = None) -> str:
     key = (raw or "").strip().lower()
     if not key:
         return ""
-    if key in LEGACY_MODEL_ALIASES:
-        key = LEGACY_MODEL_ALIASES[key]
     if (entry := cached_mode_entry(key, account)):
         return str(entry["id"])
+    if key in LEGACY_MODEL_ALIASES:
+        return LEGACY_MODEL_ALIASES[key]
     return key
 
 
@@ -252,14 +254,20 @@ def cached_mode_entry(model_id: str, account: str | None = None) -> dict | None:
     key = _norm_mode_key(model_id)
     if not key:
         return None
-    canonical_key = LEGACY_MODEL_ALIASES.get(key, key)
-    for entry in cached_modes_catalog(account):
+    catalog = cached_modes_catalog(account)
+    for entry in catalog:
         if key in (
             _norm_mode_key(entry.get("id") or ""),
+            _norm_mode_key(entry.get("legacy_id") or ""),
             _norm_mode_key(entry.get("model_name") or ""),
             _norm_mode_key(entry.get("label") or ""),
-        ) or canonical_key == _norm_mode_key(entry.get("id") or ""):
+        ):
             return entry
+    canonical_key = LEGACY_MODEL_ALIASES.get(key, key)
+    if canonical_key != key:
+        for entry in catalog:
+            if canonical_key == _norm_mode_key(entry.get("id") or ""):
+                return entry
     return None
 
 
@@ -292,6 +300,21 @@ def task_mode_enabled(account: str | None = None) -> bool:
     if isinstance(entry.get("task_mode"), bool):
         return entry["task_mode"]
     return True
+
+
+def cached_task_modes_catalog(account: str | None = None) -> list[dict]:
+    """Return cached live Gemini Task-mode picker entries for ``account``."""
+    raw = _pick_account_entry(account).get("task_modes_catalog")
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for item in raw:
+        norm = _normalize_catalog_entry(item)
+        if norm and norm["id"] != "auto" and norm["id"] not in seen:
+            seen.add(norm["id"])
+            out.append(norm)
+    return out
 
 
 def cached_task_mode_ids(account: str | None = None) -> list[str]:
@@ -350,6 +373,16 @@ def valid_mode(raw: str | None, account: str | None = None) -> str:
 def available_models_for_mode(mode: str, account: str | None = None, *, include_quota: bool = True) -> list[dict[str, str]]:
     """Return unlocked model choices for ``mode`` ('chat' or 'task') in Gemini Web order."""
     norm_mode = "task" if str(mode or "").strip().lower() == "task" else "chat"
+    if norm_mode == "task":
+        task_catalog = cached_task_modes_catalog(account)
+        if task_catalog:
+            choices = [
+                m for m in task_catalog
+                if str(m["id"]) != "auto" and (not m.get("locked") or (include_quota and mode_quota_message(m)))
+            ]
+            if not choices:
+                return [{"modelId": "helium", "name": MODEL_DESCRIPTIONS["helium"]}]
+            return [{"modelId": str(m["id"]), "name": str(m["display_name"])} for m in choices]
     catalog = cached_modes_catalog(account)
     if not catalog:
         ids = ("helium", "neon", "carbon") if norm_mode == "task" else ("auto", "helium", "neon", "carbon")

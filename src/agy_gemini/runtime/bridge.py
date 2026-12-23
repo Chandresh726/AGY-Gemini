@@ -562,11 +562,18 @@ def _mark_mode_quota_limited(account: str, model: str, message: str) -> None:
             for entry in catalog:
                 if not isinstance(entry, dict):
                     continue
-                if key_norm in (
+                norm_entry = config._normalize_catalog_entry(entry)
+                candidates = {
                     config._norm_mode_key(entry.get("id") or ""),
                     config._norm_mode_key(entry.get("model_name") or ""),
                     config._norm_mode_key(entry.get("label") or ""),
-                ):
+                }
+                if norm_entry:
+                    candidates.update({
+                        config._norm_mode_key(norm_entry.get("id") or ""),
+                        config._norm_mode_key(norm_entry.get("legacy_id") or ""),
+                    })
+                if key_norm in candidates:
                     entry["locked"] = True
                     entry["quota_message"] = msg
                     updated = True
@@ -904,8 +911,8 @@ def _probe_account(account: str | None, connector: str | None) -> dict:
                 _enter_task_mode(br, task_btn)
                 task_catalog = read_picker_modes(br)
                 task_mode_ids = [str(e["id"]) for e in task_catalog if str(e.get("id") or "") != "auto"]
-                if task_mode_ids:
-                    _update_account_info(acct_key, task_mode_ids=task_mode_ids)
+                if task_catalog:
+                    _update_account_info(acct_key, task_mode_ids=task_mode_ids, task_modes_catalog=task_catalog)
             except Exception:
                 pass
         has_connector = False
@@ -1005,15 +1012,16 @@ def _open_or_reuse_chat(project: Path, qid: str, question: str, a: argparse.Name
         if reused_open:
             br.close(close_target=False)
             br = Browser(project, run_key=sess_key)
-            url, prev = start_chat(br, project, qid, question, a.window, a.model, a.task, a.account,
-                                   resume_chat=a.resume_chat, persistent_chat=a.persistent_chat, session_id=sid)
+            url, prev = start_chat(br, project, qid, question, a.window, a.model, use_task, a.account,
+                                   resume_chat=a.resume_chat, persistent_chat=a.persistent_chat,
+                                   session_id=sid, thought_level=thought_level)
         elif not used_warm:
             raise
         else:
             release_warm_tab(owner=run_owner, discard=True)
             used_warm, br = False, Browser(project, run_key=sess_key)
-            url, prev = start_chat(br, project, qid, question, a.window, a.model, a.task, a.account,
-                                   persistent_chat=a.persistent_chat, session_id=sid)
+            url, prev = start_chat(br, project, qid, question, a.window, a.model, use_task, a.account,
+                                   persistent_chat=a.persistent_chat, session_id=sid, thought_level=thought_level)
     _record_chat_url(project, qid, url, a.window)
     if a.persistent_chat and config.keep_session_tab_enabled() and br.target_id and chrome.conversation_id(url):
         chrome.record_session_tab(url, br.target_id)

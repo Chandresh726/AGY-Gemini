@@ -43,6 +43,7 @@ class TestACP(unittest.TestCase):
         self._patches = [
             mock.patch.object(config, "CACHE_DIR", self.cache_dir),
             mock.patch.object(config, "SESS_DIR", self.sess_dir),
+            mock.patch.object(config, "ACCOUNT_CACHE", self.cache_dir / "accounts.json"),
             mock.patch.object(config, "DELETE_QUEUE_FILE", self.cache_dir / "delete-queue.json"),
             mock.patch.object(config, "DELETE_FAILED_FILE", self.cache_dir / "delete-failed.json"),
             mock.patch("agy_gemini.browser.chrome.prewarm_tab", return_value=False),
@@ -476,21 +477,44 @@ class TestACP(unittest.TestCase):
             self.assertEqual([o["value"] for o in opts5["model"]["options"]], ["helium", "neon"])
             self.assertNotIn("thought_level", opts5)
 
-            # 5. Reject thought_level while in task mode.
+            # 5. Reject thought_level while in task mode and reject unavailable/locked model.
             await acp.handle({"id": 6, "method": "session/set_config_option",
                               "params": {"sessionId": sid, "configId": "thought_level", "value": "medium"}})
             err6 = next(m for m in sent if m.get("id") == 6)
             self.assertIn("error", err6)
+            await acp.handle({"id": 61, "method": "session/set_model",
+                              "params": {"sessionId": sid, "modelId": "carbon"}})
+            err61 = next(m for m in sent if m.get("id") == 61)
+            self.assertIn("error", err61)
 
-            # 6. Legacy session/set_mode switches back to chat and emits current_mode_update + config_option_update.
+            # 6. Switching mode clears & archives an active saved chat and persists the reset.
+            acp.sessions[sid].chat = "https://gemini.google.com/app/aaaabbbbccccdddd"
+            acp.sessions[sid].chat_account = "user@example.com"
+            acp.sessions[sid].chat_turns = 3
+            acp.sessions[sid].save()
             await acp.handle({"id": 7, "method": "session/set_mode",
                               "params": {"sessionId": sid, "modeId": "chat"}})
             updates = [m["params"]["update"] for m in sent if m.get("method") == "session/update"]
             self.assertTrue(any(u.get("sessionUpdate") == "current_mode_update" and u.get("currentModeId") == "chat" for u in updates))
             self.assertTrue(any(u.get("sessionUpdate") == "config_option_update" for u in updates))
-            # Persisted state retains mode=chat, model=helium, thought_level=high.
+            # Persisted state retains mode=chat, model=helium, thought_level=high and cleared chat.
             reloaded = runner.Session.load(sid)
             self.assertEqual((reloaded.mode, reloaded.model, reloaded.thought_level), ("chat", "helium", "high"))
+            self.assertIsNone(reloaded.chat)
+            self.assertIsNone(reloaded.chat_account)
+            self.assertEqual(reloaded.chat_turns, 0)
+            self.assertIn("https://gemini.google.com/app/aaaabbbbccccdddd", reloaded.prior_chats)
+
+            # 7. session/load persists normalized model when saved model is now plan-locked.
+            locked_s = runner.Session(id="agyg-locked1", cwd=str(self.ws), mode="chat", model="carbon")
+            locked_s.save()
+            await acp.handle({"id": 8, "method": "session/load",
+                              "params": {"sessionId": "agyg-locked1", "cwd": str(self.tmp)}})
+            res8 = next(m["result"] for m in sent if m.get("id") == 8)
+            self.assertEqual(res8["models"]["currentModelId"], "auto")
+            disk_locked = json.loads((self.sess_dir / "agyg-locked1.json").read_text(encoding="utf-8"))
+            self.assertEqual(disk_locked["model"], "auto")
+            self.assertEqual(disk_locked["cwd"], str(self.ws))
 
         with mock.patch.object(config, "ACCOUNT_CACHE", cache_file), \
              mock.patch.object(config, "effective_setting", return_value=("", "default")), \

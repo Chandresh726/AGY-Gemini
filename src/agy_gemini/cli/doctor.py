@@ -149,7 +149,7 @@ def run_checks(*, live: bool = False) -> list[Result]:
                 f"account={res.get('account')}, modes={json.dumps(modes)}, "
                 f"task_mode={res.get('task_mode')}, connector={res.get('connector')}")
             if res.get("account"):
-                bridge.remember_plan(str(res["account"]), bool(modes.get("deep")))
+                bridge.remember_plan(str(res["account"]), bool(modes.get("neon") or modes.get("deep")))
         except Exception as e:
             add("Live Gemini probe", False, f"{type(e).__name__}: {e}")
 

@@ -120,7 +120,7 @@ def _session_config_payload(s: Session) -> dict:
     }
 
 
-def _persist_session_config(s: Session) -> None:
+def _persist_session_config(s: Session, *, reset_chat: bool = False) -> None:
     """Persist mode/model/thought_level on disk without replacing the live Session or clobbering saved cwd."""
     with config.file_lock(config.SESS_DIR / f"{s.id}.meta.lock", timeout=5):
         disk = config.read_json(config.SESS_DIR / f"{s.id}.json", None)
@@ -128,6 +128,11 @@ def _persist_session_config(s: Session) -> None:
             disk["mode"] = s.mode
             disk["model"] = s.model
             disk["thought_level"] = s.thought_level
+            if reset_chat:
+                disk["chat"] = s.chat
+                disk["chat_account"] = s.chat_account
+                disk["chat_turns"] = s.chat_turns
+                disk["prior_chats"] = list(s.prior_chats)
             config.write_private(config.SESS_DIR / f"{s.id}.json", json.dumps(disk), fsync=False)
         else:
             s.save()
@@ -136,11 +141,17 @@ def _persist_session_config(s: Session) -> None:
 def _apply_config_option(s: Session, config_id: str, raw_value: object) -> list[dict]:
     cid = str(config_id or "").strip()
     val = str(raw_value or "").strip()
+    reset_chat = False
     if cid == "mode":
         allowed_modes = {m["value"] for m in config.available_modes_for_account()}
         norm = val.lower()
         if norm not in allowed_modes:
             raise ValueError(f"unknown mode {raw_value!r}")
+        if norm != s.mode:
+            runner._archive_chat(s, s.chat)
+            s.chat = s.chat_account = None
+            s.chat_turns = 0
+            reset_chat = True
         s.mode = norm
         s.task = norm == "task"
         mode_models = available_models(s.mode)
@@ -150,9 +161,7 @@ def _apply_config_option(s: Session, config_id: str, raw_value: object) -> list[
     elif cid == "model":
         norm = config.normalize_model_id(val)
         mode_models = available_models(s.mode)
-        allowed_models = {m["modelId"] for m in mode_models} | (
-            set(config.VALID_MODELS) - ({"auto"} if s.mode == "task" else set())
-        )
+        allowed_models = {m["modelId"] for m in mode_models}
         if not norm or norm not in allowed_models:
             raise ValueError(f"unknown model {raw_value!r}")
         s.model = norm
@@ -168,7 +177,7 @@ def _apply_config_option(s: Session, config_id: str, raw_value: object) -> list[
     else:
         raise ValueError(f"unknown configId {config_id!r}")
     opts = _build_config_options(s)
-    _persist_session_config(s)
+    _persist_session_config(s, reset_chat=reset_chat)
     return opts
 
 
@@ -573,7 +582,11 @@ async def handle(msg: dict) -> None:
             _sync_bridge(s)
             if method == "session/load" and not s.proc:
                 await _replay_session_history(s, cwd=saved_cwd if saved_cwd is not None else s.cwd)
-            await reply(_session_config_payload(s))
+            before_cfg = (s.mode, s.model, s.thought_level)
+            payload = _session_config_payload(s)
+            if (s.mode, s.model, s.thought_level) != before_cfg and Session.exists(s.id):
+                _persist_session_config(s)
+            await reply(payload)
             await _emit_available_commands(s.id)
         elif method == "session/list":
             want_cwd = os.path.normcase(os.path.normpath(str(p.get("cwd") or ""))) if p.get("cwd") else ""

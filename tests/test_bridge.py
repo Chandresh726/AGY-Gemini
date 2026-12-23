@@ -1013,6 +1013,56 @@ class TestBridge(unittest.TestCase):
             url = bridge._submit_prompt(br_ok, qid="q2", resume_chat=True, timeout_s=10)
         self.assertEqual(url, chat_url)
 
+    def test_mark_mode_quota_limited_matches_legacy_id_and_retries_preserve_settings(self) -> None:
+        import argparse
+
+        tmp = Path(tempfile.mkdtemp(prefix="agyg-quota-"))
+        try:
+            cache = tmp / "accounts.json"
+            cache.write_text(json.dumps({
+                "me@example.com": {
+                    "modes_catalog": [
+                        {"id": "deep", "label": "Deeper analysis", "model_name": "", "locked": False},
+                    ]
+                }
+            }), encoding="utf-8")
+            with mock.patch.object(config, "ACCOUNT_CACHE", cache):
+                bridge._mark_mode_quota_limited("me@example.com", "neon", "Limit resets tomorrow")
+            saved = json.loads(cache.read_text(encoding="utf-8"))
+            entry = saved["me@example.com"]["modes_catalog"][0]
+            self.assertTrue(entry["locked"])
+            self.assertEqual(entry["quota_message"], "Limit resets tomorrow")
+
+            # Retry on warm-tab failure preserves resolved use_task and thought_level.
+            args = argparse.Namespace(
+                resume_chat=None, account="me@example.com", session_id="agyg-1",
+                mode="chat", task=False, model="helium", thought_level="high",
+                window=0.0, persistent_chat=True,
+            )
+            calls: list[tuple[tuple, dict]] = []
+
+            def fake_start_chat(*c_args, **c_kwargs):
+                calls.append((c_args, c_kwargs))
+                if len(calls) == 1:
+                    raise RuntimeError("warm tab hiccup")
+                return "https://gemini.google.com/app/1111222233334444", {}
+
+            fake_br = mock.Mock(target_id="t1")
+            fake_br.attach_target.return_value = True
+            with mock.patch.object(bridge, "claim_warm_tab", return_value=True), \
+                 mock.patch.object(bridge.chrome, "claimed_warm_target_id", return_value="w1"), \
+                 mock.patch.object(bridge, "release_warm_tab"), \
+                 mock.patch.object(bridge, "Browser", return_value=fake_br), \
+                 mock.patch.object(bridge, "start_chat", side_effect=fake_start_chat), \
+                 mock.patch.object(bridge, "_record_chat_url"), \
+                 mock.patch.object(bridge.chrome, "record_session_tab"):
+                bridge._open_or_reuse_chat(tmp, "q1", "hi", args, "owner1", "agyg-1")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1][1].get("thought_level"), "high")
+            self.assertFalse(calls[1][0][6])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

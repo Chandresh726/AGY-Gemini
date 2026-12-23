@@ -122,7 +122,7 @@ class Session:
         if not isinstance(data, dict):
             mode = config.current_default_mode()
             data = {"cwd": cwd, "mode": mode, "model": config.current_default_model(mode=mode), "started": True}
-        mode = str(data.get("mode") or "").strip().lower()
+        mode = str(data.get("mode") or "").strip().lower() or ("task" if "mode" not in data else "")
         return cls(
             id=sid, cwd=cwd or data.get("cwd") or os.getcwd(),
             mode=mode,
@@ -386,7 +386,7 @@ def _archive_chat(session: Session, url: str | None) -> None:
 
 
 def _build_bridge_argv(session: Session, window: str, timeout: str, *, persistent_chat: bool, resume: str | None) -> list[str]:
-    mode = "task" if (session.mode == "task" or session.task is True) else "chat"
+    mode = "task" if session.mode == "task" else "chat"
     argv = [*config.BRIDGE_CMD, "-C", session.cwd, "--model", session.model, "--mode", mode]
     if session.id:
         argv.extend(["--session-id", session.id])

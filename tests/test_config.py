@@ -274,6 +274,24 @@ class TestConfigAndWinplat(unittest.TestCase):
             self.assertEqual([m["value"] for m in config.available_modes_for_account()], ["chat"])
             self.assertEqual(config.valid_mode("task"), "chat")
 
+            # Legacy cached ID with custom model_name resolves via cache before fixed aliases.
+            data["user@example.com"]["task_mode"] = True
+            data["user@example.com"]["modes_catalog"] = [
+                {"id": "auto", "label": "Auto", "model_name": "", "display_name": "Auto", "locked": False},
+                {"id": "deep", "label": "Thinking", "model_name": "Pro", "display_name": "Pro", "locked": False},
+            ]
+            # Task-specific catalog preserves Task lock status and Task-only models.
+            data["user@example.com"]["task_modes_catalog"] = [
+                {"id": "pro", "label": "Thinking", "model_name": "Pro", "display_name": "Pro", "locked": True, "has_lock": True},
+                {"id": "task-only", "label": "Task Only", "model_name": "TaskOnly", "display_name": "TaskOnly", "locked": False},
+            ]
+            cache_file.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual(config.normalize_model_id("deep"), "pro")
+            self.assertEqual(
+                config.available_models_for_mode("task"),
+                [{"modelId": "taskonly", "name": "TaskOnly"}],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
