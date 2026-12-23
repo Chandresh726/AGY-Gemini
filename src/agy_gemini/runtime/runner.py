@@ -501,6 +501,34 @@ def is_plumbing(rec: dict) -> bool:
     return rec.get("tool") in INBOX_TOOLS
 
 
+LIVE_USAGE_MIN_INTERVAL_S = 1.5
+
+
+def _build_live_pressure(live_usage: dict[str, int], stats: dict[str, int]) -> compaction.ContextPressure:
+    """Compute an ephemeral in-flight ContextPressure snapshot without mutating session state."""
+    turn_tc = max(0, int(stats.get("tool_calls", 0) or 0))
+    turn_chars = max(0, int(stats.get("tool_chars", 0) or 0))
+    delta_tokens = compaction.estimate_turn_tokens(
+        prompt_chars=live_usage["prompt_chars"],
+        answer_chars=0,
+        tool_calls=turn_tc,
+        tool_chars=turn_chars,
+        elapsed_s=0.0,
+        attachments=live_usage["attachments"],
+    )
+    return compaction.ContextPressure(
+        est_tokens=live_usage["base_tokens"] + delta_tokens,
+        max_tokens=config.compact_max_tokens(),
+        tool_calls=live_usage["base_tool_calls"] + turn_tc,
+        max_tool_calls=config.compact_max_tool_calls(),
+        dom_chars=live_usage["base_dom_chars"],
+        max_dom_chars=config.compact_max_dom_chars(),
+        turns=live_usage["turns"],
+        max_turns=config.max_turns_per_chat(),
+        soft_ratio=config.compact_soft_ratio(),
+    )
+
+
 async def tail_activity(
     session: Session,
     start: int,
@@ -508,10 +536,14 @@ async def tail_activity(
     sink: Sink,
     *,
     stats: dict[str, int] | None = None,
+    live_usage: dict[str, int] | None = None,
+    live_usage_interval: float = LIVE_USAGE_MIN_INTERVAL_S,
 ) -> None:
     pos, shown, me, cwd, log_path = start, set(), session.run_key, session.cwd, config.activity_path()
     cached_runs: dict[str, str] | None = None
     cached_runs_ts = 0.0
+    last_live_usage_ts = 0.0
+    usage_dirty = False
 
     def _get_runs() -> dict[str, str]:
         nonlocal cached_runs, cached_runs_ts
@@ -520,6 +552,10 @@ async def tail_activity(
             cached_runs = active_runs()
             cached_runs_ts = now
         return cached_runs
+
+    if live_usage is not None and stats is not None:
+        await sink.usage_update(_build_live_pressure(live_usage, stats))
+        last_live_usage_ts = time.monotonic()
 
     while True:
         try:
@@ -567,6 +603,7 @@ async def tail_activity(
                                     else len(json.dumps(rec.get("args") or {}, ensure_ascii=False))
                                 )
                                 stats["tool_chars"] = stats.get("tool_chars", 0) + ac
+                                usage_dirty = True
                             await sink.tool_start(rec)
                     elif phase == "progress" and rid in shown:
                         await sink.tool_progress(rec)
@@ -579,11 +616,21 @@ async def tail_activity(
                                 else len(str(rec.get("preview") or ""))
                             )
                             stats["tool_chars"] = stats.get("tool_chars", 0) + rc
+                            usage_dirty = True
                         await sink.tool_end(rec)
         except (FileNotFoundError, OSError):
             pass
         if stop.is_set():
             return
+        if (
+            usage_dirty
+            and live_usage is not None
+            and stats is not None
+            and (time.monotonic() - last_live_usage_ts) >= max(0.0, live_usage_interval)
+        ):
+            await sink.usage_update(_build_live_pressure(live_usage, stats))
+            last_live_usage_ts = time.monotonic()
+            usage_dirty = False
         try:
             await asyncio.wait_for(stop.wait(), 0.15)
         except asyncio.TimeoutError:
@@ -835,6 +882,9 @@ async def run_turn(
                     await sink.usage_update(compaction.compute_pressure(session))
                     resume = None
             elif should_trigger and trigger_reason.startswith("hard_"):
+                config.debug(
+                    f"rollover sid={session.id} reason={trigger_reason} {compaction.format_pressure_log(pressure)}"
+                )
                 await sink.progress(
                     f"[agy-gemini] rolling over to a fresh Gemini thread ({trigger_reason}, pressure {pressure.percent}%)"
                 )
@@ -896,12 +946,37 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     session.proc, session._stop_sent = proc, False
     stop = asyncio.Event()
     turn_stats: dict[str, int] = {"tool_calls": 0, "tool_chars": 0}
-    tailer = asyncio.create_task(tail_activity(session, start, stop, sink, stats=None if internal else turn_stats))
     saved_chat = session.chat
     prior_cid = chrome.conversation_id(saved_chat or "")
     session.chat = None if (window == "0" or internal) else session.chat
     need_lead = session.started and not resume and not skip_history and (window == "0" or (not saved_chat and bool(session.compacted_at)))
     lead = "" if internal else (history_note(session) if need_lead else "")
+    attachments = 0 if internal else len(re.findall(r'\[Attached (?:image|audio|media|file) "', text))
+    live_usage_ctx: dict[str, int] | None = None
+    if not internal:
+        base_tokens = (
+            max(0, int(session.chat_est_tokens or 0))
+            if resume
+            else compaction.baseline_tokens(session.chat_mode or session.mode)
+        )
+        live_usage_ctx = {
+            "base_tokens": base_tokens,
+            "base_tool_calls": max(0, int(session.chat_tool_calls or 0)) if resume else 0,
+            "base_dom_chars": max(0, int(session.chat_dom_chars or 0)) if resume else 0,
+            "turns": (max(0, int(session.chat_turns or 0)) + 1) if resume else 1,
+            "prompt_chars": len(lead) + len(text),
+            "attachments": attachments,
+        }
+    tailer = asyncio.create_task(
+        tail_activity(
+            session,
+            start,
+            stop,
+            sink,
+            stats=None if internal else turn_stats,
+            live_usage=live_usage_ctx,
+        )
+    )
     assert proc.stdin is not None
     proc.stdin.write((lead + text).encode("utf-8"))
     await proc.stdin.drain()
@@ -964,7 +1039,6 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     leaked_chat = session.chat if (not resume and new_cid and new_cid != prior_cid) else None
 
     def _record_usage(*, include_elapsed: bool = True) -> None:
-        attachments = len(re.findall(r'\[Attached (?:image|audio|media|file) "', text))
         turn_tokens = compaction.estimate_turn_tokens(
             prompt_chars=len(lead) + len(text),
             answer_chars=len(answer),

@@ -743,7 +743,7 @@ class TestACP(unittest.TestCase):
             self.assertIn("Context pressure:", status_text)
             self.assertIn("81%", status_text)
             self.assertIn("365k/450k", status_text)
-            self.assertIn("72/120", status_text)
+            self.assertIn("72/200", status_text)
 
             # When max_tokens == 0, usage_update is omitted per ACP spec.
             sent.clear()

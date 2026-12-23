@@ -181,6 +181,17 @@ def _fmt_compact_num(val: int) -> str:
     return str(val)
 
 
+def format_pressure_log(pressure: ContextPressure) -> str:
+    """Format a compact key=value pressure snapshot for debug logs."""
+    return (
+        f"pressure={pressure.percent}%({pressure.dominant or '-'}) "
+        f"tok={pressure.est_tokens}/{pressure.max_tokens} "
+        f"tools={pressure.tool_calls}/{pressure.max_tool_calls} "
+        f"dom={pressure.dom_chars}/{pressure.max_dom_chars} "
+        f"turns={pressure.turns}/{pressure.max_turns}"
+    )
+
+
 def format_pressure_line(pressure: ContextPressure) -> str:
     """Format a concise human-readable pressure summary for ``/status`` and notices."""
     parts: list[str] = []
@@ -475,6 +486,7 @@ async def run_compaction(
 
     active = active_qids_fn(session)
     through_qid = active[-1] if active else ""
+    pre_pressure = compute_pressure(session)
     timeout_s = str(timeout if timeout is not None else (session.timeout if session.timeout is not None else config.TIMEOUT))
     quiet: Any = CompactionSink()
     attempted = False
@@ -513,7 +525,10 @@ async def run_compaction(
                 record_compact_failure(session)
                 await _emit_end("failed", error="Failed to write compaction checkpoint to disk.")
                 return "failed", ""
-            config.debug(f"compacted sid={session.id} tier={tier} reason={reason} through={through_qid or '-'} chars={len(summary)}")
+            config.debug(
+                f"compacted sid={session.id} tier={tier} reason={reason} "
+                f"through={through_qid or '-'} chars={len(summary)} {format_pressure_log(pre_pressure)}"
+            )
             await _emit_end("completed", summary=summary)
             return "compacted", summary
         return None

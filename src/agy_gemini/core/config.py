@@ -561,11 +561,11 @@ def compact_max_tokens() -> int:
 
 
 def compact_max_tool_calls() -> int:
-    return _int_setting("AGY_GEMINI_COMPACT_MAX_TOOL_CALLS", 120, minimum=0)
+    return _int_setting("AGY_GEMINI_COMPACT_MAX_TOOL_CALLS", 200, minimum=0)
 
 
 def compact_max_dom_chars() -> int:
-    return _int_setting("AGY_GEMINI_COMPACT_MAX_DOM_CHARS", 300_000, minimum=0)
+    return _int_setting("AGY_GEMINI_COMPACT_MAX_DOM_CHARS", 180_000, minimum=0)
 
 
 def compact_soft_ratio() -> float:
@@ -914,8 +914,8 @@ def documented_keys() -> tuple[tuple[str, str], ...]:
         ("AGY_GEMINI_COMPACT_MODEL", "auto"),
         ("AGY_GEMINI_COMPACT_MIN_TURNS", "4"),
         ("AGY_GEMINI_COMPACT_MAX_TOKENS", "450000"),
-        ("AGY_GEMINI_COMPACT_MAX_TOOL_CALLS", "120"),
-        ("AGY_GEMINI_COMPACT_MAX_DOM_CHARS", "300000"),
+        ("AGY_GEMINI_COMPACT_MAX_TOOL_CALLS", "200"),
+        ("AGY_GEMINI_COMPACT_MAX_DOM_CHARS", "180000"),
         ("AGY_GEMINI_COMPACT_SOFT_RATIO", "0.80"),
         ("AGY_GEMINI_COMPACT_IDLE_MINUTES", "15"),
         ("AGY_GEMINI_KEEP_SESSION_TAB", "1"),

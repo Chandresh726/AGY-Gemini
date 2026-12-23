@@ -469,10 +469,10 @@ class TestCompaction(unittest.TestCase):
         self.assertIn("FINAL_REQUIREMENT_MARKER", transcript)
 
     def test_hybrid_pressure_estimation_soft_hard_watermarks_and_rollover(self) -> None:
-        # 1. Default thresholds match 450k tokens, 120 tools, 300k DOM, 30 turns, 80% soft, 15m idle.
+        # 1. Default thresholds match 450k tokens, 200 tools, 180k DOM, 30 turns, 80% soft, 15m idle.
         self.assertEqual(config.compact_max_tokens(), 450_000)
-        self.assertEqual(config.compact_max_tool_calls(), 120)
-        self.assertEqual(config.compact_max_dom_chars(), 300_000)
+        self.assertEqual(config.compact_max_tool_calls(), 200)
+        self.assertEqual(config.compact_max_dom_chars(), 180_000)
         self.assertAlmostEqual(config.compact_soft_ratio(), 0.80)
         self.assertAlmostEqual(config.compact_idle_minutes(), 15.0)
 
@@ -528,7 +528,7 @@ class TestCompaction(unittest.TestCase):
 
         # 4. Hard cap (>=100%) triggers unconditionally even with active plan and delegate callback.
         s.plan = [{"content": "Debug parser", "status": "in_progress", "priority": "high"}]
-        s.chat_tool_calls = 125  # 104% > 84% tokens
+        s.chat_tool_calls = 208  # 104% > 84% tokens
         trig, reason, p = compaction.should_auto_compact(
             s, incoming_text='Delegated task "review" finished.', now=now, is_delegate_fn=runner.is_delegate_callback,
         )
@@ -536,7 +536,8 @@ class TestCompaction(unittest.TestCase):
         self.assertEqual(reason, "hard_tool_calls")
         self.assertEqual(p.zone, "red")
         self.assertIn("104%", compaction.format_pressure_line(p))
-        self.assertIn("125/120", compaction.format_pressure_line(p))
+        self.assertIn("208/200", compaction.format_pressure_line(p))
+        self.assertIn("tools=208/200", compaction.format_pressure_log(p))
 
         # 5. End-to-end run_turn triggers compaction on hard_tokens, resets counters, and emits usage_update.
         self._write_turn("q1", "Build hybrid compaction", "Implemented phase 1")
@@ -752,6 +753,71 @@ class TestCompaction(unittest.TestCase):
         self.assertGreater(start_ev["args_chars"], 6000)
         self.assertEqual(len(end_ev["preview"]), 2000)
         self.assertEqual(end_ev["result_chars"], 5000)
+
+    def test_tail_activity_emits_throttled_live_usage_without_mutating_session(self) -> None:
+        sid = "comp-live-usage"
+        s = runner.Session(
+            id=sid, cwd=str(self.ws), mode="task",
+            chat_turns=1, chat_est_tokens=50_000, chat_tool_calls=4, chat_dom_chars=12_000,
+        )
+        usage_events: list[compaction.ContextPressure] = []
+
+        class LiveUsageSink(RecordingSink):
+            async def usage_update(self, pressure: compaction.ContextPressure) -> None:
+                usage_events.append(pressure)
+
+        stats = {"tool_calls": 0, "tool_chars": 0}
+        live_ctx = {
+            "base_tokens": 50_000,
+            "base_tool_calls": 4,
+            "base_dom_chars": 12_000,
+            "turns": 2,
+            "prompt_chars": 4_000,
+            "attachments": 0,
+        }
+        self.activity.write_text("", encoding="utf-8")
+
+        async def scenario() -> None:
+            stop = asyncio.Event()
+            task = asyncio.create_task(
+                runner.tail_activity(
+                    s, 0, stop, LiveUsageSink(),
+                    stats=stats, live_usage=live_ctx, live_usage_interval=0.05,
+                )
+            )
+            await asyncio.sleep(0.03)
+            # Initial turn-start emission: 50_000 + 4_000/4 = 51_000, tool_calls=4, turns=2.
+            self.assertEqual(len(usage_events), 1)
+            self.assertEqual(usage_events[0].est_tokens, 51_000)
+            self.assertEqual(usage_events[0].tool_calls, 4)
+            self.assertEqual(usage_events[0].turns, 2)
+
+            # Write a burst of 2 tool calls; throttled flush emits updated total without mutating session.
+            burst = [
+                {"id": "t1", "tool": "read_file", "phase": "start", "args": {"session_id": sid}, "args_chars": 700},
+                {"id": "t1", "tool": "read_file", "phase": "end", "ok": True, "result_chars": 6300},
+                {"id": "t2", "tool": "edit_file", "phase": "start", "args": {"session_id": sid}, "args_chars": 1400},
+                {"id": "t2", "tool": "edit_file", "phase": "end", "ok": True, "result_chars": 2100},
+            ]
+            with self.activity.open("a", encoding="utf-8") as f:
+                for rec in burst:
+                    f.write(json.dumps(rec) + "\n")
+            await asyncio.sleep(0.25)
+            stop.set()
+            await task
+
+        with mock.patch.object(config, "activity_path", return_value=self.activity):
+            asyncio.run(scenario())
+
+        # Expected: 50_000 base + 1_000 prompt + (10_500 / 3.5 = 3_000) + (2 * 1_200 = 2_400) = 56_400.
+        self.assertGreaterEqual(len(usage_events), 2)
+        self.assertEqual(usage_events[-1].est_tokens, 56_400)
+        self.assertEqual(usage_events[-1].tool_calls, 6)
+        self.assertEqual(usage_events[-1].dom_chars, 12_000)
+        # Session persisted fields remain untouched mid-turn.
+        self.assertEqual(s.chat_est_tokens, 50_000)
+        self.assertEqual(s.chat_tool_calls, 4)
+        self.assertEqual(s.chat_turns, 1)
 
 
 if __name__ == "__main__":
