@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import tests  # noqa: F401
 from agy_gemini.runtime import inbox
@@ -103,6 +104,13 @@ class TestInbox(unittest.TestCase):
         self.assertNotIn("q30", st["sessions"])
         self.assertIn("q31", st["sessions"])
         self.assertIn("q80", st["sessions"])
+
+    def test_read_answer_returns_none_on_permission_error(self) -> None:
+        self._open_session(delivered=["q1"])
+        inbox.write_question(self.project, "q1", "Q1")
+        inbox.submit_answer(self.project, "q1", "Done")
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("WinError 5")):
+            self.assertIsNone(inbox.read_answer(self.project, "q1"))
 
 
 if __name__ == "__main__":

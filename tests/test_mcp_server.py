@@ -284,8 +284,10 @@ class TestServerMCP(unittest.TestCase):
     def test_oauth_and_mcp_tools_end_to_end(self) -> None:
         _, access, _ = self._oauth_tokens()
 
-        # Garbage bearer rejected
+        # Garbage bearer rejected, and unauthenticated Google DELETE teardown still returns 401
         st, _, _ = self._req("POST", "/mcp", headers={"Authorization": "Bearer not-real"})
+        self.assertEqual(st, 401)
+        st, _, _ = self._req("DELETE", "/mcp", headers={"User-Agent": "Google-HTTP-Java-Client"})
         self.assertEqual(st, 401)
 
         sid, init = self._mcp_init(access)

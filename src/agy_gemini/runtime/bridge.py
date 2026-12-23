@@ -1045,7 +1045,10 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
     state_file = inbox.state_dir(project) / "bridge.json"
     last_check = last_hb = 0.0
     restarted, idle_checks, off_chat_checks, poll_interval = False, 0, 0, 3.0
-    thought_cursor = reply_cursor = ""
+    thought_cursor = reply_cursor = last_status = ""
+    chat_stall_notified = False
+    poll_t0 = time.time()
+    use_task = (getattr(a, "mode", None) == "task") if getattr(a, "mode", None) else bool(getattr(a, "task", False))
     cached_st: dict | None = None
     cached_st_mtime = -1
     seen_mcp_activity = False
@@ -1104,9 +1107,9 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
             st = _read_bridge_state()
             s, delivered = _turn_session(st, qid), qid in st.get("delivered", [])
             state = br.poll_state()
-            for f, count_k in (("thought", "thoughtCount"), ("reply", "replyCount")):
+            for f, count_k in (("thought", "thoughtCount"), ("reply", "replyCount"), ("status", "responseCount")):
                 prev_cnt, cur_cnt = previous_response.get(count_k), state.get(count_k)
-                if (prev_cnt is not None and cur_cnt is not None and cur_cnt <= prev_cnt) or state[f] == previous_response.get(f):
+                if (prev_cnt is not None and cur_cnt is not None and cur_cnt <= prev_cnt) or state.get(f) == previous_response.get(f):
                     state[f] = ""
             url = state["url"]
             _check_google_verification(url)
@@ -1138,6 +1141,22 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                         reply_cursor, r_chunk = _emit_progress_delta(reply_cursor, state["reply"])
                         if r_chunk:
                             _log_progress(r_chunk)
+                        elif not thought_cursor and not reply_cursor and not state["thought"].strip() and not state["reply"].strip():
+                            status_txt = (state.get("status") or "").strip()
+                            if status_txt and status_txt != last_status:
+                                last_status = status_txt
+                                _log_progress(status_txt)
+                    if (
+                        not use_task and not getattr(a, "resume_chat", None) and not chat_stall_notified
+                        and not seen_mcp_activity and not delivered
+                        and not chrome.conversation_id(url) and (now - poll_t0) >= 60.0
+                    ):
+                        chat_stall_notified = True
+                        alt_hint = "task/*" if getattr(a, "model", None) == "auto" else "chat/auto or task/*"
+                        _log_progress(
+                            "Gemini Chat mode is still connecting to AGY-Gemini (60s+, no tool calls yet). "
+                            f"Note: {alt_hint} models typically connect much faster."
+                        )
                     if now - last_hb > 8:
                         inbox.touch_heartbeat(project, s.get("id"), qid=qid)
                         last_hb = now
@@ -1169,7 +1188,7 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                 no_tools = bool(no_tools_re().search(reply[:600]))
                 if no_tools:
                     log(f"{qid}: model says it has no tools in that chat: {reply[:160]!r}")
-                if reply and not no_tools and "Let Gemini use" not in reply and (delivered or a.resume_chat):
+                if reply and not no_tools and "Let Gemini use" not in reply and (delivered or getattr(a, "resume_chat", None) or getattr(a, "persistent_chat", False)):
                     log(f"{qid}: turn ended without submitting an answer; using its chat reply")
                     inbox.write_answer(project, qid, reply + "\n")
                     continue
@@ -1206,7 +1225,9 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                     log(f"chat: {url}")
                     idle_checks = off_chat_checks = 0
                     last_hb = last_check = 0.0
-                    thought_cursor = reply_cursor = ""
+                    thought_cursor = reply_cursor = last_status = ""
+                    chat_stall_notified = False
+                    poll_t0 = time.time()
         time.sleep(0.12)
 
     if used_warm:

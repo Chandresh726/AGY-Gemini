@@ -1191,9 +1191,11 @@ def create_app():
                             break
                 if status in (401, 403, 404):
                     auth = h.get("authorization", "")
-                    known = (auth.split(" ", 1)[-1] if auth else "") in provider.access
-                    print(f"[auth] {scope['method']} /mcp -> {status}: authorization={'present' if auth else 'none'} "
-                          f"known={known} session={mcp_sid_full[:8] or '-'} ua={h.get('user-agent', '-')[:40]}", flush=True)
+                    ua = h.get("user-agent", "-")
+                    if not (method == "DELETE" and status == 401 and not auth and ua.startswith("Google")):
+                        known = (auth.split(" ", 1)[-1] if auth else "") in provider.access
+                        print(f"[auth] {scope['method']} /mcp -> {status}: authorization={'present' if auth else 'none'} "
+                              f"known={known} session={mcp_sid_full[:8] or '-'} ua={ua[:40]}", flush=True)
             await send(msg)
 
         try:

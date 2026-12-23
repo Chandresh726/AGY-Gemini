@@ -173,6 +173,12 @@ def _apply_config_option(s: Session, config_id: str, raw_value: object) -> list[
         norm = config.normalize_model_id(parsed_model, mode=target_mode)
         mode_models = available_models(target_mode)
         allowed_models = {m["modelId"] for m in mode_models}
+        if (not norm or norm not in allowed_models) and parsed_mode is None:
+            for alt_mode in (m["value"] for m in config.available_modes_for_account() if m["value"] != target_mode):
+                alt_norm = config.normalize_model_id(parsed_model, mode=alt_mode)
+                if alt_norm and alt_norm in {m["modelId"] for m in available_models(alt_mode)}:
+                    target_mode, norm, allowed_models = alt_mode, alt_norm, {alt_norm}
+                    break
         if not norm or norm not in allowed_models:
             raise ValueError(f"unknown model {raw_value!r}")
         if target_mode != s.mode:

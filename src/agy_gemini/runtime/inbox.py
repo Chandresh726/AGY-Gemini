@@ -70,7 +70,7 @@ def write_state(project: Path | str, st: dict) -> None:
 def _read_md(project: Path | str, folder: str, qid: str) -> str | None:
     try:
         return _file(project, folder, f"{qid}.md").read_text(encoding="utf-8", errors="replace")
-    except FileNotFoundError:
+    except (FileNotFoundError, PermissionError):
         return None
 
 

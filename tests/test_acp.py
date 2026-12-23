@@ -495,6 +495,20 @@ class TestACP(unittest.TestCase):
             err61 = next(m for m in sent if m.get("id") == 61)
             self.assertIn("error", err61)
 
+            # 5b. Bare legacy model ID unavailable in current mode falls back across modes; explicit mode/model stays strict.
+            await acp.handle({"id": 611, "method": "session/set_config_option",
+                              "params": {"sessionId": sid, "configId": "model", "value": "task/auto"}})
+            self.assertIn("error", next(m for m in sent if m.get("id") == 611))
+            await acp.handle({"id": 62, "method": "session/set_config_option",
+                              "params": {"sessionId": sid, "configId": "model", "value": "auto"}})
+            opts62 = {o["id"]: o for o in next(m["result"]["configOptions"] for m in sent if m.get("id") == 62)}
+            self.assertEqual(opts62["model"]["currentValue"], "chat/auto")
+            self.assertEqual(acp.sessions[sid].mode, "chat")
+            self.assertFalse(acp.sessions[sid].task)
+            await acp.handle({"id": 63, "method": "session/set_config_option",
+                              "params": {"sessionId": sid, "configId": "model", "value": "task/helium"}})
+            self.assertEqual(acp.sessions[sid].mode, "task")
+
             # 6. Switching mode clears & archives an active saved chat and persists the reset.
             acp.sessions[sid].chat = "https://gemini.google.com/app/aaaabbbbccccdddd"
             acp.sessions[sid].chat_account = "user@example.com"

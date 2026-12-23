@@ -1063,6 +1063,76 @@ class TestBridge(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_poll_status_stall_notice_and_fresh_persistent_inline_reply(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agyg-status-") as td:
+            tmp = Path(td)
+            app_url = "https://gemini.google.com/app"
+            qdir = inbox.state_dir(tmp) / "questions"
+            qdir.mkdir(parents=True, exist_ok=True)
+            (qdir / "q1.md").write_text("hi", encoding="utf-8")
+            with inbox.lock(tmp):
+                inbox.write_state(tmp, {
+                    "delivered": [],
+                    "session": {"id": "s1", "chat": app_url, "started": 900.0, "hb": 900.0},
+                })
+            t_now = [1000.0]
+            polls = [
+                {"url": app_url, "allowed": "", "generating": True, "thought": "", "reply": "",
+                 "status": "Connecting to AGY-Gemini", "thoughtCount": 0, "replyCount": 0, "responseCount": 1, "banners": []},
+                {"url": app_url, "allowed": "", "generating": True, "thought": "short", "reply": "",
+                 "status": "short", "thoughtCount": 1, "replyCount": 0, "responseCount": 1, "banners": []},
+                {"url": app_url, "allowed": "", "generating": True, "thought": "", "reply": "",
+                 "status": "Connecting to AGY-Gemini", "thoughtCount": 0, "replyCount": 0, "responseCount": 1, "banners": []},
+                {"url": app_url, "allowed": "", "generating": False, "thought": "", "reply": "Hello from inline chat",
+                 "status": "", "thoughtCount": 0, "replyCount": 1, "responseCount": 1, "banners": []},
+            ]
+            br = mock.Mock(target_id="T1")
+            br.run.return_value = app_url
+            br.poll_state.side_effect = lambda: polls.pop(0) if len(polls) > 1 else polls[0]
+            args = SimpleNamespace(
+                queue_only=False, timeout=300.0, window=0.0, session_id="agyg-st1",
+                persistent_chat=True, resume_chat=None, mode="chat", task=False, model="helium", account="",
+            )
+            progress_lines: list[str] = []
+
+            def _fake_sleep(_s):
+                t_now[0] += 35.0
+
+            with mock.patch.object(bridge, "_log_progress", side_effect=progress_lines.append), \
+                 mock.patch.object(bridge, "_recent_mcp_activity", return_value=False), \
+                 mock.patch.object(bridge.time, "time", side_effect=lambda: t_now[0]), \
+                 mock.patch.object(bridge.time, "sleep", side_effect=_fake_sleep):
+                code = bridge._poll_until_done(tmp, "q1", "hi", args, br, False, "own1", "s1", 1000.0, {})
+
+            self.assertEqual(code, 0)
+            self.assertEqual(inbox.read_answer(tmp, "q1"), "Hello from inline chat\n")
+            self.assertEqual(progress_lines.count("Connecting to AGY-Gemini"), 1)
+            self.assertNotIn("short", progress_lines)
+            stall_msgs = [p for p in progress_lines if "still connecting to AGY-Gemini" in p]
+            self.assertEqual(len(stall_msgs), 1)
+            self.assertIn("chat/auto", stall_msgs[0])
+
+            # Inline fallback still rejects "no tools" replies on fresh persistent_chat turns.
+            (qdir / "q2.md").write_text("hi", encoding="utf-8")
+            with inbox.lock(tmp):
+                inbox.write_state(tmp, {
+                    "delivered": [],
+                    "session": {"id": "s2", "chat": app_url, "started": 900.0, "hb": 900.0},
+                })
+            br_nt = mock.Mock(target_id="T2")
+            br_nt.run.return_value = app_url
+            br_nt.poll_state.return_value = {
+                "url": app_url, "allowed": "", "generating": False, "thought": "",
+                "reply": "I don't have access to tools in this chat.",
+                "status": "", "thoughtCount": 0, "replyCount": 1, "responseCount": 1, "banners": [],
+            }
+            t_now2 = [1000.0]
+            with mock.patch.object(bridge, "_recent_mcp_activity", return_value=False), \
+                 mock.patch.object(bridge.time, "time", side_effect=lambda: t_now2[0]), \
+                 mock.patch.object(bridge.time, "sleep", side_effect=lambda _s: t_now2.__setitem__(0, t_now2[0] + 10.0)):
+                with self.assertRaises(bridge.BridgeError):
+                    bridge._poll_until_done(tmp, "q2", "hi", args, br_nt, False, "own1", "s2", 1000.0, {})
+
 
 if __name__ == "__main__":
     unittest.main()
