@@ -659,6 +659,109 @@ class TestBridge(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_verification_interactive_confirm_restores_headless_and_handles_reprompt(self) -> None:
+        from agy_gemini.mcp import client_proxy
+
+        tmp = Path(tempfile.mkdtemp(prefix="agyg-ver-int-"))
+        try:
+            br = mock.Mock()
+            br.run.side_effect = [
+                "https://www.google.com/sorry/index",  # initial re-check inside lock
+                "",  # tab new target_url in visible Chrome
+                "https://www.google.com/sorry/index",  # first Yes clicked too early
+                "https://gemini.google.com/app",  # second Yes after completing check
+                "",  # tab new target_url in restored headless Chrome
+                "https://gemini.google.com/app",  # _wait_for_gemini_editor url check
+            ]
+            br.eval.return_value = True
+            running_states = iter([True, True, False])
+            with mock.patch.object(config, "CACHE_DIR", tmp), \
+                 mock.patch.object(config, "auto_open_verify_enabled", return_value=True), \
+                 mock.patch.object(config, "verify_wait_seconds", return_value=30), \
+                 mock.patch.object(config, "headless_browser_enabled", return_value=True), \
+                 mock.patch.object(client_proxy, "resolve_bridge", return_value={"sid": "agyg-1", "rpc_url": "http://127.0.0.1:9999"}), \
+                 mock.patch.object(client_proxy, "confirm_with_client", side_effect=[True, True]) as m_confirm, \
+                 mock.patch.object(bridge, "_log_progress") as m_prog, \
+                 mock.patch.object(browser, "running_headless", side_effect=lambda: next(running_states, False)), \
+                 mock.patch.object(browser, "stop_browser") as m_stop, \
+                 mock.patch.object(browser, "ensure_browser") as m_ensure, \
+                 mock.patch.object(bridge.runner, "active_runs", return_value={"123-agyg-1": str(tmp)}):
+                ok = bridge._recover_google_verification(
+                    br, "https://gemini.google.com/app", project=tmp, session_id="agyg-1", run_owner="123-agyg-1",
+                )
+            self.assertTrue(ok)
+            self.assertEqual(m_confirm.call_count, 2)
+            m_prog.assert_not_called()
+            self.assertEqual(m_stop.call_count, 2)
+            self.assertEqual(m_ensure.call_args_list, [mock.call(visible=True), mock.call()])
+            self.assertFalse((tmp / "verify-visible.flag").exists())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_verification_interactive_skips_headless_restart_when_other_run_active(self) -> None:
+        from agy_gemini.mcp import client_proxy
+
+        tmp = Path(tempfile.mkdtemp(prefix="agyg-ver-busy-"))
+        try:
+            br = mock.Mock()
+            br.run.side_effect = [
+                "https://www.google.com/sorry/index",  # initial re-check inside lock
+                "",  # tab new target_url in visible Chrome
+                "https://gemini.google.com/app",  # verified check on Yes
+            ]
+            br.eval.return_value = True
+            running_states = iter([True, True, False])
+            with mock.patch.object(config, "CACHE_DIR", tmp), \
+                 mock.patch.object(config, "auto_open_verify_enabled", return_value=True), \
+                 mock.patch.object(config, "verify_wait_seconds", return_value=30), \
+                 mock.patch.object(config, "headless_browser_enabled", return_value=True), \
+                 mock.patch.object(client_proxy, "resolve_bridge", return_value={"sid": "agyg-1", "rpc_url": "http://127.0.0.1:9999"}), \
+                 mock.patch.object(client_proxy, "confirm_with_client", return_value=True), \
+                 mock.patch.object(browser, "running_headless", side_effect=lambda: next(running_states, False)), \
+                 mock.patch.object(browser, "stop_browser") as m_stop, \
+                 mock.patch.object(browser, "ensure_browser") as m_ensure, \
+                 mock.patch.object(bridge.runner, "active_runs", return_value={"123-agyg-1": str(tmp), "456-agyg-2": str(tmp)}):
+                ok = bridge._recover_google_verification(
+                    br, "https://gemini.google.com/app", project=tmp, session_id="agyg-1", run_owner="123-agyg-1",
+                )
+            self.assertTrue(ok)
+            m_stop.assert_called_once()
+            m_ensure.assert_called_once_with(visible=True)
+            self.assertTrue((tmp / "verify-visible.flag").exists())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_verification_interactive_decline_and_session_cancel_raise(self) -> None:
+        from agy_gemini.mcp import client_proxy
+
+        for effect in (False, client_proxy.SessionCancelledError("cancelled")):
+            with self.subTest(effect=effect):
+                tmp = Path(tempfile.mkdtemp(prefix="agyg-ver-no-"))
+                try:
+                    br = mock.Mock()
+                    br.run.side_effect = ["https://www.google.com/sorry/index", ""]
+                    running_states = iter([True, True, False])
+                    confirm_kw = {"side_effect": effect} if isinstance(effect, BaseException) else {"return_value": effect}
+                    with mock.patch.object(config, "CACHE_DIR", tmp), \
+                         mock.patch.object(config, "auto_open_verify_enabled", return_value=True), \
+                         mock.patch.object(config, "verify_wait_seconds", return_value=30), \
+                         mock.patch.object(config, "headless_browser_enabled", return_value=True), \
+                         mock.patch.object(client_proxy, "resolve_bridge", return_value={"sid": "agyg-1", "rpc_url": "http://127.0.0.1:9999"}), \
+                         mock.patch.object(client_proxy, "confirm_with_client", **confirm_kw), \
+                         mock.patch.object(browser, "running_headless", side_effect=lambda: next(running_states, False)), \
+                         mock.patch.object(browser, "stop_browser") as m_stop, \
+                         mock.patch.object(browser, "ensure_browser") as m_ensure, \
+                         mock.patch.object(bridge.runner, "active_runs", return_value={"123-agyg-1": str(tmp)}):
+                        with self.assertRaisesRegex(bridge.GoogleVerificationError, "cancelled"):
+                            bridge._recover_google_verification(
+                                br, "https://gemini.google.com/app", project=tmp, session_id="agyg-1", run_owner="123-agyg-1",
+                            )
+                    self.assertEqual(m_stop.call_count, 2)
+                    m_ensure.assert_called_once_with(visible=True)
+                    self.assertFalse((tmp / "verify-visible.flag").exists())
+                finally:
+                    shutil.rmtree(tmp, ignore_errors=True)
+
     def test_recent_mcp_activity_detects_active_tools(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="agyg-act-"))
         try:

@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import queue
+import secrets
 import subprocess
 import threading
 import time
@@ -542,3 +543,95 @@ def call_acp_client(bridge: dict[str, Any], method: str, params: dict[str, Any],
             raise SessionCancelledError(f"ACP client RPC {method} cancelled: {msg}")
         raise RuntimeError(f"ACP client RPC {method} failed: {msg}")
     return data.get("result") if isinstance(data, dict) else data
+
+
+def confirm_with_client(
+    project_or_cwd: str = "",
+    *,
+    sid: str = "",
+    title: str,
+    message: str,
+    confirm_label: str = "Yes, continue",
+    cancel_label: str = "No, stop",
+    timeout: float = 300.0,
+) -> bool | None:
+    """Prompt the connected ACP client with a yes/no confirmation modal.
+
+    Uses ``elicitation/create`` (form mode) when advertised, falling back to
+    core ACP ``session/request_permission``. Returns ``True`` if confirmed,
+    ``False`` if declined/dismissed, or ``None`` if no interactive ACP client
+    handled the prompt (caller should fall back to non-interactive behavior).
+    Propagates ``SessionCancelledError`` if the session was cancelled.
+    """
+    br = resolve_bridge(project_or_cwd, sid=sid, allow_ambiguous=False)
+    if not br or not br.get("rpc_url"):
+        return None
+    bridge_sid = str(br.get("sid") or sid or "").strip()
+    if not bridge_sid:
+        return None
+
+    clean_msg = message.strip()
+    elicit = (br.get("client_capabilities") or {}).get("elicitation")
+    if isinstance(elicit, dict) and elicit.get("form") is not None:
+        t0 = time.monotonic()
+        try:
+            res = call_acp_client(
+                br,
+                "elicitation/create",
+                {
+                    "sessionId": bridge_sid,
+                    "mode": "form",
+                    "message": clean_msg,
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {
+                            "answer": {"type": "string", "enum": [confirm_label, cancel_label]},
+                        },
+                        "required": ["answer"],
+                    },
+                },
+                timeout=timeout,
+            )
+        except SessionCancelledError:
+            raise
+        except RuntimeError:
+            if (time.monotonic() - t0) >= max(0.0, timeout - 1.0):
+                return None
+        else:
+            if isinstance(res, dict):
+                action = str(res.get("action") or "").strip().lower()
+                if action in ("decline", "cancel"):
+                    return False
+                content = res.get("content")
+                if action == "accept" and isinstance(content, dict):
+                    return str(content.get("answer") or "").strip() == confirm_label
+            return False
+
+    try:
+        res = call_acp_client(
+            br,
+            "session/request_permission",
+            {
+                "sessionId": bridge_sid,
+                "toolCall": {
+                    "toolCallId": f"agyg-confirm-{secrets.token_hex(4)}",
+                    "title": title[:200],
+                    "kind": "other",
+                    "status": "pending",
+                    "content": [{"type": "content", "content": {"type": "text", "text": clean_msg}}],
+                },
+                "options": [
+                    {"optionId": "confirm", "name": confirm_label, "kind": "allow_once"},
+                    {"optionId": "cancel", "name": cancel_label, "kind": "reject_once"},
+                ],
+            },
+            timeout=timeout,
+        )
+    except SessionCancelledError:
+        raise
+    except RuntimeError:
+        return None
+    outcome = (res or {}).get("outcome") if isinstance(res, dict) else None
+    if isinstance(outcome, dict) and outcome.get("outcome") == "selected":
+        return str(outcome.get("optionId") or "") == "confirm"
+    return False
