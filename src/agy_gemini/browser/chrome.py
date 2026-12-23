@@ -380,18 +380,16 @@ class Browser:
             'const thought=(thoughtEls[thoughtEls.length-1]?.innerText||"").trim();'
             'const replyEls=[...document.querySelectorAll("message-content")];'
             'const reply=(replyEls[replyEls.length-1]?.innerText||"");'
-            'const uqEls=[...document.querySelectorAll("user-query")];'
             'const mrEls=[...document.querySelectorAll("model-response")];'
-            'const domChars=uqEls.reduce((s,e)=>s+(e.textContent||"").length,0)+mrEls.reduce((s,e)=>s+(e.textContent||"").length,0);'
             'const status=(mrEls[mrEls.length-1]?.innerText||"").trim().split(/\\n+/)[0].slice(0,120);'
             + BANNERS_JS +
             'return {url:location.href,allowed,generating,thought,reply,status,'
-            'thoughtCount:thoughtEls.length,replyCount:replyEls.length,responseCount:mrEls.length,domChars,banners};})()',
+            'thoughtCount:thoughtEls.length,replyCount:replyEls.length,responseCount:mrEls.length,banners};})()',
             retry=True,
         )
         if not isinstance(res, dict):
             return {"url": "", "allowed": "", "generating": False, "thought": "", "reply": "", "status": "",
-                    "thoughtCount": 0, "replyCount": 0, "responseCount": 0, "domChars": 0, "banners": []}
+                    "thoughtCount": 0, "replyCount": 0, "responseCount": 0, "banners": []}
         allowed_val = res.get("allowed")
         allowed_str = ("Allow once" if allowed_val else "") if isinstance(allowed_val, bool) else str(allowed_val or "")
         return {
@@ -401,9 +399,19 @@ class Browser:
             "thoughtCount": int(res.get("thoughtCount") or 0),
             "replyCount": int(res.get("replyCount") or 0),
             "responseCount": int(res.get("responseCount") or 0),
-            "domChars": int(res.get("domChars") or 0),
             "banners": [str(x) for x in res["banners"]] if isinstance(res.get("banners"), list) else [],
         }
+
+    def dom_chars(self) -> int:
+        """Measure total conversation text length once (avoids per-poll string allocations)."""
+        res = self.eval(
+            '(()=>{'
+            'let n=0;'
+            'for(const e of document.querySelectorAll("user-query,model-response"))n+=(e.textContent||"").length;'
+            'return n;})()',
+            retry=False,
+        )
+        return int(res) if isinstance(res, int) and not isinstance(res, bool) and res > 0 else 0
 
     def upload_files(self, paths: list[str]) -> bool:
         if not paths or self._cdp is None:

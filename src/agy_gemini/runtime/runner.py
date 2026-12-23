@@ -810,7 +810,8 @@ async def run_turn(
             should_trigger, trigger_reason, pressure = compaction.should_auto_compact(
                 session, incoming_text=text, is_delegate_fn=is_delegate_callback,
             )
-            if should_trigger and config.auto_compact_enabled():
+            can_compact = config.auto_compact_enabled() and session.compact_failures < compaction.MAX_CONSECUTIVE_FAILURES
+            if should_trigger and can_compact:
                 if not sink.supports_compaction_updates():
                     await sink.progress(
                         f"[agy-gemini] context pressure at {pressure.percent}% ({trigger_reason}); "

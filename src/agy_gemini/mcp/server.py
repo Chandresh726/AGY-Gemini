@@ -644,6 +644,18 @@ def _request_acp_permission(
     raise PermissionError(f"Permission denied by user for {tool_name}: {summary[:120]}")
 
 
+def _estimate_chars(obj: object, _depth: int = 0) -> int:
+    if isinstance(obj, str):
+        return len(obj)
+    if _depth >= 8:
+        return len(str(obj))
+    if isinstance(obj, dict):
+        return 2 + sum(_estimate_chars(k, _depth + 1) + _estimate_chars(v, _depth + 1) + 4 for k, v in obj.items())
+    if isinstance(obj, (list, tuple, set)):
+        return 2 + sum(_estimate_chars(v, _depth + 1) + 2 for v in obj)
+    return len(str(obj))
+
+
 def _tool_begin(name: str, kwargs: dict) -> str:
     try:
         print(f"[tool] {name} {str(kwargs)[:160]}", flush=True)
@@ -653,10 +665,7 @@ def _tool_begin(name: str, kwargs: dict) -> str:
     extra: dict[str, object] = {}
     if name == "write_file":
         extra.update(_capture_write_diff_extra(kwargs))
-    try:
-        args_chars = len(json.dumps(kwargs, ensure_ascii=False, default=str))
-    except Exception:
-        args_chars = len(str(kwargs))
+    args_chars = _estimate_chars(kwargs)
     activity(
         id=call_id, tool=name, phase="start",
         args={k: (v[:4000] if isinstance(v, str) else v) for k, v in kwargs.items()},
