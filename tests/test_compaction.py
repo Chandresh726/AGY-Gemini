@@ -320,6 +320,104 @@ class TestCompaction(unittest.TestCase):
         self.assertEqual(s_fail.chat, "https://gemini.google.com/app/9876987698769876")
         self.assertIn("keeping your current Gemini thread intact", sink_fail.answers[0][0])
 
+    def test_build_transcript_preserves_new_pinned_goals_after_prior_summary(self) -> None:
+        state_dir = self.ws / config.STATE_FOLDER
+        (state_dir / "questions").mkdir(parents=True, exist_ok=True)
+        (state_dir / "answers").mkdir(parents=True, exist_ok=True)
+        (state_dir / "questions" / "q1.md").write_text("Old already-compacted pinned goal", encoding="utf-8")
+        (state_dir / "questions" / "q5.md").write_text("NEW post-checkpoint requirement: keep OAuth backward compatible", encoding="utf-8")
+        (state_dir / "answers" / "q5.md").write_text("Noted.", encoding="utf-8")
+        (state_dir / "questions" / "q6.md").write_text("Big delegate reply follow-up", encoding="utf-8")
+        (state_dir / "answers" / "q6.md").write_text("Y" * 2400, encoding="utf-8")
+        s = runner.Session(
+            id="comp-pin-post-summary",
+            cwd=str(self.ws),
+            qids=["q1", "q5", "q6"],
+            pinned_qids=["q1", "q5"],
+            compacted_through_qid="q1",
+        )
+        prompt = compaction.build_transcript_prompt(
+            s,
+            prior_summary="## Primary Request, User Goals & Stopping Criteria\nOld summary",
+            plan_block="",
+            qids=["q5", "q6"],
+            budget=2000,
+        )
+        self.assertIn("[Pinned User Goals (from omitted earlier turns)]", prompt)
+        self.assertIn("NEW post-checkpoint requirement: keep OAuth backward compatible", prompt)
+        self.assertNotIn("Old already-compacted pinned goal", prompt)
+
+    def test_strip_injected_history_preserves_actual_user_prompt(self) -> None:
+        state_dir = self.ws / config.STATE_FOLDER
+        (state_dir / "questions").mkdir(parents=True, exist_ok=True)
+        (state_dir / "answers").mkdir(parents=True, exist_ok=True)
+        s = runner.Session(
+            id="comp-strip-lead",
+            cwd=str(self.ws),
+            qids=["q1"],
+            pinned_qids=["q1"],
+        )
+        compaction.write_summary(s, "## Completed Work, Files & Repo State\n" + ("context " * 400), through_qid="q1")
+        lead = runner.history_note(s)
+        self.assertGreater(len(lead), 2000)
+        self.assertTrue(lead.endswith(f"\n\n{compaction.USER_PROMPT_MARKER}\n"))
+
+        actual_prompt = "Fix the race condition in session rollover."
+        (state_dir / "questions" / "q2.md").write_text(lead + actual_prompt, encoding="utf-8")
+        (state_dir / "answers" / "q2.md").write_text("Done.", encoding="utf-8")
+        s.qids.append("q2")
+
+        transcript = compaction.build_transcript_prompt(
+            s,
+            prior_summary=runner.read_compaction_summary(s),
+            plan_block="",
+            qids=["q2"],
+        )
+        self.assertIn(f"User: {actual_prompt}", transcript)
+        self.assertEqual(compaction.strip_injected_history(lead + actual_prompt), actual_prompt)
+
+    def test_write_summary_oserror_fails_open_without_blocking_turn(self) -> None:
+        s = runner.Session(
+            id="comp-write-oserr",
+            cwd=str(self.ws),
+            mode="task",
+            model="neon",
+            started=True,
+            chat="https://gemini.google.com/app/5555666677778888",
+            chat_account="owner@example.com",
+            chat_mode="task",
+            chat_turns=30,
+            qids=["q1", "q2", "q3", "q4", "q5"],
+        )
+        s.save()
+        sink = RecordingSink()
+        calls: list[dict] = []
+
+        async def fake_run(session, argv, offset, text, window, sink_arg, **kwargs):
+            calls.append({"internal": kwargs.get("internal", False), "resume": kwargs.get("resume")})
+            if kwargs.get("internal"):
+                return (
+                    "end_turn",
+                    0,
+                    [],
+                    "<summary>## Primary Request, User Goals & Stopping Criteria\nKeep going cleanly.</summary>",
+                )
+            await sink_arg.answer("Turn completed despite unwritable compaction dir.", "https://gemini.google.com/app/newchat")
+            return "end_turn", 0, [], "Turn completed despite unwritable compaction dir."
+
+        with mock.patch.object(runner, "_run", side_effect=fake_run), \
+             mock.patch.object(compaction, "write_summary", side_effect=OSError("Permission denied")):
+            reason = asyncio.run(runner.run_turn(s, "Continue working", sink, persistent_chat=True))
+
+        self.assertEqual(reason, "end_turn")
+        # Tier 1 hit OSError on disk write, failed open immediately (no wasted Tier 2), and user turn still ran.
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0]["internal"])
+        self.assertFalse(calls[1]["internal"])
+        self.assertEqual(s.compact_failures, 1)
+        self.assertEqual(len(sink.answers), 1)
+        self.assertIn("Turn completed despite unwritable compaction dir.", sink.answers[0][0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,6 +23,25 @@ if TYPE_CHECKING:
 MAX_CONSECUTIVE_FAILURES = 2
 TRANSCRIPT_CHAR_BUDGET = 24_000
 MIN_SUMMARY_CHARS = 20
+USER_PROMPT_MARKER = "[Current User Request]"
+_INJECTED_HISTORY_PREFIXES = (
+    "This session is being continued in a fresh Gemini thread.",
+    "(Prior turns, oldest first:",
+)
+
+
+def strip_injected_history(text: str) -> str:
+    """Remove leading injected rollover context from a saved questions/{qid}.md payload."""
+    cleaned = (text or "").strip()
+    if not cleaned or not cleaned.startswith(_INJECTED_HISTORY_PREFIXES):
+        return cleaned
+    sep = f"\n\n{USER_PROMPT_MARKER}\n"
+    if sep in cleaned:
+        _, tail = cleaned.split(sep, 1)
+        return tail.strip()
+    if cleaned.endswith(f"\n\n{USER_PROMPT_MARKER}"):
+        return ""
+    return cleaned
 
 _ANALYSIS_RE = re.compile(r"<analysis\b[^>]*>.*?</analysis>", re.I | re.S)
 _SUMMARY_RE = re.compile(r"<summary\b[^>]*>(.*?)</summary>", re.I | re.S)
@@ -91,13 +110,14 @@ def build_transcript_prompt(
     remaining = max(2000, budget)
     turn_blocks: list[str] = []
     included_qids: set[str] = set()
+    uncompacted_set = set(qids)
     omitted_count = 0
     rev_qids = list(reversed(qids))
     for idx, qid in enumerate(rev_qids):
         qp = d / "questions" / f"{qid}.md"
         ap = d / "answers" / f"{qid}.md"
         try:
-            q_text = qp.read_text(encoding="utf-8", errors="replace").strip() if qp.is_file() else ""
+            q_text = strip_injected_history(qp.read_text(encoding="utf-8", errors="replace")) if qp.is_file() else ""
             a_text = ap.read_text(encoding="utf-8", errors="replace").strip() if ap.is_file() else ""
         except OSError:
             q_text = a_text = ""
@@ -119,15 +139,15 @@ def build_transcript_prompt(
         turn_blocks.append(block)
         included_qids.add(qid)
 
-    # Preserve pinned human user goals (e.g. initial multi-phase prompt) if older turns were omitted.
-    if omitted_count and not prior_summary and session.pinned_qids:
+    # Preserve pinned human user goals from the uncompacted window if older turns were omitted.
+    if omitted_count and session.pinned_qids:
         pin_lines: list[str] = []
         for qid in session.pinned_qids:
-            if qid in included_qids:
+            if qid not in uncompacted_set or qid in included_qids:
                 continue
             qp = d / "questions" / f"{qid}.md"
             try:
-                q_text = qp.read_text(encoding="utf-8", errors="replace").strip() if qp.is_file() else ""
+                q_text = strip_injected_history(qp.read_text(encoding="utf-8", errors="replace")) if qp.is_file() else ""
             except OSError:
                 q_text = ""
             if not q_text:

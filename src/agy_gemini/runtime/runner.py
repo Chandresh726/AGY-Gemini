@@ -311,7 +311,7 @@ def _format_plan_section(plan: list[dict[str, str]]) -> str:
 def _read_turn_texts(d: Path, qid: str) -> tuple[str, str]:
     qp, ap = d / "questions" / f"{qid}.md", d / "answers" / f"{qid}.md"
     try:
-        q_text = qp.read_text(encoding="utf-8", errors="replace").strip() if qp.is_file() else ""
+        q_text = compaction.strip_injected_history(qp.read_text(encoding="utf-8", errors="replace")) if qp.is_file() else ""
         a_text = ap.read_text(encoding="utf-8", errors="replace").strip() if ap.is_file() else ""
     except OSError:
         return "", ""
@@ -330,7 +330,7 @@ def history_note(session: Session) -> str:
     d = Path(session.cwd) / config.STATE_FOLDER
     shown = (config.to_model_path(str(d)) or str(d)).replace("\\", "/").rstrip("/")
     budget = config.history_chars()
-    fallback = lambda qs: f"(Prior turns, oldest first: {', '.join(f'{shown}/questions/{q}.md + {shown}/answers/{q}.md' for q in qs)}. Use read_file if you need context.)\n\n"  # noqa: E731
+    fallback = lambda qs: f"(Prior turns, oldest first: {', '.join(f'{shown}/questions/{q}.md + {shown}/answers/{q}.md' for q in qs)}. Use read_file if you need context.)\n\n{compaction.USER_PROMPT_MARKER}\n"  # noqa: E731
     if budget <= 0 and not summary and not plan_block:
         return fallback(recent_qids or active_qids(session)[-HISTORY_KEEP:])
 
@@ -398,7 +398,7 @@ def history_note(session: Session) -> str:
 
     if len(sections) == 1:
         return ""
-    return "\n\n".join(sections) + "\n\n"
+    return "\n\n".join(sections) + f"\n\n{compaction.USER_PROMPT_MARKER}\n"
 
 
 def strip_progress(line: str) -> tuple[bool, str]:
@@ -716,7 +716,16 @@ async def compact_session(
         if code in (USAGE_LIMIT_EXIT, GOOGLE_VERIFICATION_EXIT):
             return "failed", ""
         if code == 0 and (summary := compaction.extract_summary(raw)):
-            compaction.write_summary(session, summary, through_qid=through_qid)
+            try:
+                compaction.write_summary(session, summary, through_qid=through_qid)
+            except OSError as exc:
+                config.debug(f"compaction write failed sid={session.id} tier=1 reason={reason}: {exc}")
+                session.compact_failures += 1
+                try:
+                    session.save()
+                except OSError:
+                    pass
+                return "failed", ""
             config.debug(f"compacted sid={session.id} tier=1 reason={reason} through={through_qid or '-'} chars={len(summary)}")
             return "compacted", summary
         if not allow_fallback:
@@ -787,7 +796,16 @@ async def compact_session(
         if code in (USAGE_LIMIT_EXIT, GOOGLE_VERIFICATION_EXIT):
             return "failed", ""
         if code == 0 and (summary := compaction.extract_summary(raw)):
-            compaction.write_summary(session, summary, through_qid=through_qid)
+            try:
+                compaction.write_summary(session, summary, through_qid=through_qid)
+            except OSError as exc:
+                config.debug(f"compaction write failed sid={session.id} tier=2 reason={reason}: {exc}")
+                session.compact_failures += 1
+                try:
+                    session.save()
+                except OSError:
+                    pass
+                return "failed", ""
             config.debug(f"compacted sid={session.id} tier=2 reason={reason} through={through_qid or '-'} chars={len(summary)}")
             return "compacted", summary
 
