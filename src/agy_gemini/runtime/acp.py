@@ -421,11 +421,40 @@ def tool_content(rec: dict) -> list:
     return []
 
 
+def _client_supports_compaction() -> bool:
+    sess_caps = _client_capabilities.get("session")
+    return isinstance(sess_caps, dict) and isinstance(sess_caps.get("compaction"), dict)
+
+
 class ACPSink(Sink):
     def __init__(self, sid: str) -> None:
         self.sid, self.error_message = sid, None
         self._plan_only_ids: set = set()
         self._terminal_ids: set = set()
+
+    def supports_compaction_updates(self) -> bool:
+        return _client_supports_compaction()
+
+    async def compaction_update(
+        self,
+        compaction_id: str,
+        status: str,
+        *,
+        summary: str = "",
+        error: str = "",
+    ) -> None:
+        if not _client_supports_compaction():
+            return
+        payload: dict[str, object] = {
+            "sessionUpdate": "compaction_update",
+            "compactionId": compaction_id,
+            "status": status,
+        }
+        if summary:
+            payload["summary"] = [{"type": "text", "text": summary}]
+        if error:
+            payload["error"] = error
+        await notify(self.sid, payload)
 
     async def progress(self, line: str) -> None:
         is_prog, body = runner.strip_progress(line)
@@ -516,9 +545,35 @@ class ACPSink(Sink):
 
 
 async def _replay_session_history(s: Session, *, cwd: str | None = None) -> None:
-    """Replay persisted Q&A turns on session/load so generic ACP clients restore transcript."""
+    """Replay persisted Q&A turns (and compaction boundary if supported) on session/load."""
     hist_cwd = cwd if cwd is not None else s.cwd
-    if not s.qids or not hist_cwd:
+    if not hist_cwd:
+        return
+    replay_summary = ""
+    if _client_supports_compaction() and s.id:
+        cpath = Path(hist_cwd) / config.STATE_FOLDER / "compactions" / f"{s.id}.md"
+        try:
+            if cpath.is_file():
+                replay_summary = cpath.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            replay_summary = ""
+
+    async def _emit_replay_compaction() -> None:
+        if not replay_summary:
+            return
+        await notify(s.id, {
+            "sessionUpdate": "compaction_update",
+            "compactionId": f"cmp_replay_{s.compacted_through_qid or 'latest'}",
+            "status": "completed",
+            "summary": [{"type": "text", "text": replay_summary}],
+        })
+
+    compaction_emitted = False
+    target_qid = s.compacted_through_qid or ""
+    if replay_summary and (not s.qids or not target_qid or target_qid not in s.qids):
+        await _emit_replay_compaction()
+        compaction_emitted = True
+    if not s.qids:
         return
     for qid in s.qids:
         if not isinstance(qid, str) or not re.fullmatch(r"q\d+", qid):
@@ -532,6 +587,9 @@ async def _replay_session_history(s: Session, *, cwd: str | None = None) -> None
             await text_update(s.id, "user_message_chunk", q_text)
         if a_text:
             await text_update(s.id, "agent_message_chunk", a_text)
+        if replay_summary and not compaction_emitted and qid == target_qid:
+            await _emit_replay_compaction()
+            compaction_emitted = True
 
 
 def _ensure_server_running() -> bool:

@@ -8,6 +8,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -274,6 +275,19 @@ class Sink:
     async def tool_end(self, rec: dict) -> None: ...
     async def answer(self, text: str, chat: str | None) -> None: ...
     async def failed(self, code: int, hint: str, stderr_tail: list[str], partial: str) -> None: ...
+
+    def supports_compaction_updates(self) -> bool:
+        return False
+
+    async def compaction_update(
+        self,
+        compaction_id: str,
+        status: str,
+        *,
+        summary: str = "",
+        error: str = "",
+    ) -> None:
+        return None
 
 
 class _CompactionSink(Sink):
@@ -682,138 +696,178 @@ async def compact_session(
     timeout_s = str(timeout if timeout is not None else (session.timeout if session.timeout is not None else config.TIMEOUT))
     quiet = _CompactionSink()
     attempted = False
+    compaction_id = ""
+    terminal_sent = False
 
-    # Tier 1: Healthy in-place compaction on the live Gemini conversation.
-    if allow_in_place and session.chat and session.chat_account and session.started:
-        attempted = True
-        in_place_prompt = compaction.build_in_place_prompt(focus=focus)
-        in_place_argv = _build_bridge_argv(
-            session,
-            window,
-            timeout_s,
-            persistent_chat=True,
-            resume=session.chat,
-            mode_override=(session.chat_mode or session.mode),
-            skip_model=True,
-        )
-        status, code, _err, raw = await _run(
-            session,
-            in_place_argv,
-            _activity_offset(),
-            in_place_prompt,
-            window,
-            quiet,
-            persistent_chat=True,
-            resume=session.chat,
-            skip_history=True,
-            defer_failure=True,
-            defer_housekeeping=defer_housekeeping,
-            skip_local_health=skip_local_health,
-            internal=True,
-        )
-        if status == "cancelled":
-            return "cancelled", ""
-        if code in (USAGE_LIMIT_EXIT, GOOGLE_VERIFICATION_EXIT):
-            return "failed", ""
-        if code == 0 and (summary := compaction.extract_summary(raw)):
-            try:
-                compaction.write_summary(session, summary, through_qid=through_qid)
-            except OSError as exc:
-                config.debug(f"compaction write failed sid={session.id} tier=1 reason={reason}: {exc}")
-                session.compact_failures += 1
-                try:
-                    session.save()
-                except OSError:
-                    pass
+    async def _emit_start() -> None:
+        nonlocal compaction_id
+        if not compaction_id:
+            compaction_id = f"cmp_{uuid.uuid4().hex[:12]}"
+            await sink.compaction_update(compaction_id, "in_progress")
+
+    async def _emit_end(status: str, *, summary: str = "", error: str = "") -> None:
+        nonlocal terminal_sent
+        if compaction_id and not terminal_sent:
+            terminal_sent = True
+            await sink.compaction_update(compaction_id, status, summary=summary, error=error)
+
+    try:
+        # Tier 1: Healthy in-place compaction on the live Gemini conversation.
+        if allow_in_place and session.chat and session.chat_account and session.started:
+            attempted = True
+            await _emit_start()
+            in_place_prompt = compaction.build_in_place_prompt(focus=focus)
+            in_place_argv = _build_bridge_argv(
+                session,
+                window,
+                timeout_s,
+                persistent_chat=True,
+                resume=session.chat,
+                mode_override=(session.chat_mode or session.mode),
+                skip_model=True,
+            )
+            status, code, _err, raw = await _run(
+                session,
+                in_place_argv,
+                _activity_offset(),
+                in_place_prompt,
+                window,
+                quiet,
+                persistent_chat=True,
+                resume=session.chat,
+                skip_history=True,
+                defer_failure=True,
+                defer_housekeeping=defer_housekeeping,
+                skip_local_health=skip_local_health,
+                internal=True,
+            )
+            if status == "cancelled":
+                await _emit_end("cancelled")
+                return "cancelled", ""
+            if code in (USAGE_LIMIT_EXIT, GOOGLE_VERIFICATION_EXIT):
+                err_msg = "Gemini usage limit reached during compaction." if code == USAGE_LIMIT_EXIT else "Google verification required during compaction."
+                await _emit_end("failed", error=err_msg)
                 return "failed", ""
-            config.debug(f"compacted sid={session.id} tier=1 reason={reason} through={through_qid or '-'} chars={len(summary)}")
-            return "compacted", summary
-        if not allow_fallback:
+            if code == 0 and (summary := compaction.extract_summary(raw)):
+                try:
+                    compaction.write_summary(session, summary, through_qid=through_qid)
+                except OSError as exc:
+                    config.debug(f"compaction write failed sid={session.id} tier=1 reason={reason}: {exc}")
+                    session.compact_failures += 1
+                    try:
+                        session.save()
+                    except OSError:
+                        pass
+                    await _emit_end("failed", error="Failed to write compaction checkpoint to disk.")
+                    return "failed", ""
+                config.debug(f"compacted sid={session.id} tier=1 reason={reason} through={through_qid or '-'} chars={len(summary)}")
+                await _emit_end("completed", summary=summary)
+                return "compacted", summary
+            if not allow_fallback:
+                session.compact_failures += 1
+                session.save()
+                await _emit_end("failed", error="Compaction did not return a valid summary.")
+                return "failed", ""
+
+        # Tier 2: Dead-chat / fallback compactor in a fresh auto-chat thread.
+        if allow_fallback:
+            prior_summary = read_compaction_summary(session)
+            uncomp = uncompacted_qids(session, has_summary=bool(prior_summary))
+            min_turns = (
+                min(config.compact_min_uncompacted_turns(), COMPACTED_RECENT_KEEP)
+                if prior_summary
+                else config.compact_min_uncompacted_turns()
+            )
+            if not force and len(uncomp) <= min_turns:
+                if attempted:
+                    session.compact_failures += 1
+                    session.save()
+                    await _emit_end("failed", error="Compaction did not return a valid summary.")
+                    return "failed", ""
+                return "skipped", ""
+            if not uncomp and not prior_summary and not session.plan:
+                if attempted:
+                    session.compact_failures += 1
+                    session.save()
+                    await _emit_end("failed", error="Compaction did not return a valid summary.")
+                    return "failed", ""
+                return "skipped", ""
+            attempted = True
+            await _emit_start()
+            c_mode = config.compact_mode()
+            c_model = config.compact_model()
+            if c_mode == "task" and c_model.lower() == "auto":
+                c_model = config.current_default_model(mode="task", account=session.account)
+            if not sink.supports_compaction_updates():
+                await sink.progress(f"[agy-gemini] compacting prior context in a fresh {c_mode}/{c_model} thread...")
+            transcript_prompt = compaction.build_transcript_prompt(
+                session,
+                prior_summary=prior_summary,
+                plan_block=_format_plan_section(session.plan),
+                qids=uncomp,
+                focus=focus,
+            )
+            fallback_argv = _build_bridge_argv(
+                session,
+                "0",
+                timeout_s,
+                persistent_chat=False,
+                resume=None,
+                mode_override=c_mode,
+                model_override=c_model,
+            )
+            status, code, _err, raw = await _run(
+                session,
+                fallback_argv,
+                _activity_offset(),
+                transcript_prompt,
+                "0",
+                quiet,
+                persistent_chat=False,
+                resume=None,
+                skip_history=True,
+                defer_failure=True,
+                defer_housekeeping=defer_housekeeping,
+                skip_local_health=skip_local_health,
+                internal=True,
+            )
+            if status == "cancelled":
+                await _emit_end("cancelled")
+                return "cancelled", ""
+            if code in (USAGE_LIMIT_EXIT, GOOGLE_VERIFICATION_EXIT):
+                err_msg = "Gemini usage limit reached during compaction." if code == USAGE_LIMIT_EXIT else "Google verification required during compaction."
+                await _emit_end("failed", error=err_msg)
+                return "failed", ""
+            if code == 0 and (summary := compaction.extract_summary(raw)):
+                try:
+                    compaction.write_summary(session, summary, through_qid=through_qid)
+                except OSError as exc:
+                    config.debug(f"compaction write failed sid={session.id} tier=2 reason={reason}: {exc}")
+                    session.compact_failures += 1
+                    try:
+                        session.save()
+                    except OSError:
+                        pass
+                    await _emit_end("failed", error="Failed to write compaction checkpoint to disk.")
+                    return "failed", ""
+                config.debug(f"compacted sid={session.id} tier=2 reason={reason} through={through_qid or '-'} chars={len(summary)}")
+                await _emit_end("completed", summary=summary)
+                return "compacted", summary
+
+        if attempted:
             session.compact_failures += 1
             session.save()
+            await _emit_end("failed", error="Compaction did not return a valid summary.")
             return "failed", ""
-
-    # Tier 2: Dead-chat / fallback compactor in a fresh auto-chat thread.
-    if allow_fallback:
-        prior_summary = read_compaction_summary(session)
-        uncomp = uncompacted_qids(session, has_summary=bool(prior_summary))
-        min_turns = (
-            min(config.compact_min_uncompacted_turns(), COMPACTED_RECENT_KEEP)
-            if prior_summary
-            else config.compact_min_uncompacted_turns()
-        )
-        if not force and len(uncomp) <= min_turns:
-            if attempted:
-                session.compact_failures += 1
-                session.save()
-                return "failed", ""
-            return "skipped", ""
-        if not uncomp and not prior_summary and not session.plan:
-            if attempted:
-                session.compact_failures += 1
-                session.save()
-                return "failed", ""
-            return "skipped", ""
-        attempted = True
-        c_mode = config.compact_mode()
-        c_model = config.compact_model()
-        if c_mode == "task" and c_model.lower() == "auto":
-            c_model = config.current_default_model(mode="task", account=session.account)
-        await sink.progress(f"[agy-gemini] compacting prior context in a fresh {c_mode}/{c_model} thread...")
-        transcript_prompt = compaction.build_transcript_prompt(
-            session,
-            prior_summary=prior_summary,
-            plan_block=_format_plan_section(session.plan),
-            qids=uncomp,
-            focus=focus,
-        )
-        fallback_argv = _build_bridge_argv(
-            session,
-            "0",
-            timeout_s,
-            persistent_chat=False,
-            resume=None,
-            mode_override=c_mode,
-            model_override=c_model,
-        )
-        status, code, _err, raw = await _run(
-            session,
-            fallback_argv,
-            _activity_offset(),
-            transcript_prompt,
-            "0",
-            quiet,
-            persistent_chat=False,
-            resume=None,
-            skip_history=True,
-            defer_failure=True,
-            defer_housekeeping=defer_housekeeping,
-            skip_local_health=skip_local_health,
-            internal=True,
-        )
-        if status == "cancelled":
-            return "cancelled", ""
-        if code in (USAGE_LIMIT_EXIT, GOOGLE_VERIFICATION_EXIT):
-            return "failed", ""
-        if code == 0 and (summary := compaction.extract_summary(raw)):
-            try:
-                compaction.write_summary(session, summary, through_qid=through_qid)
-            except OSError as exc:
-                config.debug(f"compaction write failed sid={session.id} tier=2 reason={reason}: {exc}")
-                session.compact_failures += 1
-                try:
-                    session.save()
-                except OSError:
-                    pass
-                return "failed", ""
-            config.debug(f"compacted sid={session.id} tier=2 reason={reason} through={through_qid or '-'} chars={len(summary)}")
-            return "compacted", summary
-
-    if attempted:
-        session.compact_failures += 1
-        session.save()
-        return "failed", ""
-    return "skipped", ""
+        return "skipped", ""
+    finally:
+        if compaction_id and not terminal_sent:
+            terminal_sent = True
+            await sink.compaction_update(
+                compaction_id,
+                "cancelled" if session.cancelled else "failed",
+                error="" if session.cancelled else "Compaction interrupted unexpectedly.",
+            )
 
 
 async def _post_turn_housekeeping(session: Session, *, cancelled: bool, account: str | None) -> None:
@@ -858,7 +912,8 @@ async def run_turn(
             if not session.chat and not active_qids(session) and not read_compaction_summary(session) and not session.plan:
                 await sink.answer("Nothing to compact yet — this session has no conversation history.", None)
                 return "end_turn"
-            await sink.progress("[agy-gemini] compacting thread context (/compact)...")
+            if not sink.supports_compaction_updates():
+                await sink.progress("[agy-gemini] compacting thread context (/compact)...")
             outcome, summary = await compact_session(
                 session, sink, reason="manual", focus=compact_focus,
                 allow_in_place=True, allow_fallback=True, force=True,
@@ -874,17 +929,21 @@ async def run_turn(
                 session.chat_mode, session.chat_turns = "", 0
                 session.started = True
                 session.save()
-                await sink.answer(
-                    f"**Context compacted.** Your next turn will start in a fresh Gemini thread with this checkpoint.\n\n{summary}",
-                    None,
-                )
+                if sink.supports_compaction_updates():
+                    await sink.answer("Context compacted. Your next turn will start in a fresh Gemini thread with this checkpoint.", None)
+                else:
+                    await sink.answer(
+                        f"**Context compacted.** Your next turn will start in a fresh Gemini thread with this checkpoint.\n\n{summary}",
+                        None,
+                    )
                 return "end_turn"
             await sink.answer("Could not compact context right now — keeping your current Gemini thread intact.", None)
             return "end_turn"
         if mode_mismatch:
             old_mode = session.chat_mode
             if config.auto_compact_enabled():
-                await sink.progress(f"[agy-gemini] switching Gemini mode ({old_mode} -> {session.mode}); compacting context before rolling over...")
+                if not sink.supports_compaction_updates():
+                    await sink.progress(f"[agy-gemini] switching Gemini mode ({old_mode} -> {session.mode}); compacting context before rolling over...")
                 outcome, _ = await compact_session(
                     session, sink, reason="mode_switch", allow_in_place=True, allow_fallback=True,
                     window=window, timeout=timeout, defer_housekeeping=defer_housekeeping,
@@ -900,7 +959,8 @@ async def run_turn(
             session.save()
         elif persistent_chat and resume and max_turns > 0 and session.chat_turns >= max_turns:
             if config.auto_compact_enabled():
-                await sink.progress(f"[agy-gemini] compacting thread context before rolling over after {max_turns} turns...")
+                if not sink.supports_compaction_updates():
+                    await sink.progress(f"[agy-gemini] compacting thread context before rolling over after {max_turns} turns...")
                 outcome, _ = await compact_session(
                     session, sink, reason="max_turns", allow_in_place=True, allow_fallback=True,
                     window=window, timeout=timeout, defer_housekeeping=defer_housekeeping,
