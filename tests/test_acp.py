@@ -330,10 +330,11 @@ class TestACP(unittest.TestCase):
     def test_acp_slash_commands_registry_status_and_usage_interception(self) -> None:
         advertised = commands.available_commands_payload()
         names = [c["name"] for c in advertised]
-        for expected in ("new", "usage", "status"):
+        for expected in ("new", "compact", "usage", "status"):
             self.assertIn(expected, names)
 
         self.assertIsNone(commands.match_local_command("/new hello"))
+        self.assertIsNone(commands.match_local_command("/compact focus on tests"))
         self.assertIsNone(commands.match_local_command("hello /usage"))
         self.assertIsNone(commands.match_local_command("/unknown"))
         m = commands.match_local_command("  /USAGE refresh  ")
@@ -357,6 +358,8 @@ class TestACP(unittest.TestCase):
         self.assertIn("agyg-stat1", status_out)
         self.assertIn("0 / 30", status_out)
         self.assertIn("(none", status_out)
+        self.assertIn("Compaction:", status_out)
+        self.assertIn("fallback `chat/auto`", status_out)
         self.assertIn("127.0.0.1:8791", status_out)
         health_mock.assert_called_once_with("http://127.0.0.1:8791/health", 1.5, expect_app="agy-gemini")
 

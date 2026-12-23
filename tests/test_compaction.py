@@ -247,6 +247,78 @@ class TestCompaction(unittest.TestCase):
         self.assertEqual((outcome, summary), ("failed", ""))
         self.assertEqual(call_count, 1)
 
+    def test_manual_compact_command_with_focus_empty_and_failure(self) -> None:
+        self.assertEqual(runner.extract_compact_command("/compact"), (True, ""))
+        self.assertEqual(runner.extract_compact_command("  /compact focus on API diff  "), (True, "focus on API diff"))
+        self.assertEqual(runner.extract_compact_command("regular prompt"), (False, "regular prompt"))
+
+        # 1. Empty session returns clean notice without invoking bridge.
+        empty_s = runner.Session(id="comp-man-empty", cwd=str(self.ws))
+        sink_empty = RecordingSink()
+        with mock.patch.object(runner, "_run") as m_run:
+            reason = asyncio.run(runner.run_turn(empty_s, "/compact", sink_empty, persistent_chat=True))
+        self.assertEqual(reason, "end_turn")
+        m_run.assert_not_called()
+        self.assertIn("Nothing to compact", sink_empty.answers[0][0])
+
+        # 2. Manual /compact [focus] compacts in-place, archives old chat, and prints summary.
+        self._write_turn("q1", "Build compaction", "Phase 1 done")
+        s = runner.Session(
+            id="comp-man-ok",
+            cwd=str(self.ws),
+            mode="task",
+            model="neon",
+            started=True,
+            chat="https://gemini.google.com/app/1234123412341234",
+            chat_account="owner@example.com",
+            chat_mode="task",
+            chat_turns=8,
+            qids=["q1"],
+        )
+        s.save()
+        seen_prompts: list[str] = []
+
+        async def fake_run(session, argv, start, text, window, sink, **kwargs):
+            seen_prompts.append(text)
+            return "end_turn", 0, [], "<summary>## Primary Request\nPreserve DB schema decisions.</summary>"
+
+        sink_ok = RecordingSink()
+        with mock.patch.object(runner, "_run", side_effect=fake_run), \
+             mock.patch.object(runner, "_archive_chat") as m_archive:
+            reason = asyncio.run(runner.run_turn(s, "/compact Preserve DB schema decisions", sink_ok, persistent_chat=True))
+        self.assertEqual(reason, "end_turn")
+        self.assertIn("Preserve DB schema decisions", seen_prompts[0])
+        self.assertIn("Context compacted.", sink_ok.answers[0][0])
+        self.assertIn("Preserve DB schema decisions.", sink_ok.answers[0][0])
+        self.assertIsNone(s.chat)
+        self.assertEqual(s.chat_turns, 0)
+        m_archive.assert_called_once_with(s, "https://gemini.google.com/app/1234123412341234")
+
+        # 3. Failed manual /compact keeps the live Gemini chat intact.
+        s_fail = runner.Session(
+            id="comp-man-fail",
+            cwd=str(self.ws),
+            mode="task",
+            model="neon",
+            started=True,
+            chat="https://gemini.google.com/app/9876987698769876",
+            chat_account="owner@example.com",
+            chat_mode="task",
+            chat_turns=8,
+            qids=["q1"],
+        )
+        s_fail.save()
+        sink_fail = RecordingSink()
+
+        async def fake_fail(*args, **kwargs):
+            return "end_turn", 1, ["boom"], ""
+
+        with mock.patch.object(runner, "_run", side_effect=fake_fail):
+            reason = asyncio.run(runner.run_turn(s_fail, "/compact", sink_fail, persistent_chat=True))
+        self.assertEqual(reason, "end_turn")
+        self.assertEqual(s_fail.chat, "https://gemini.google.com/app/9876987698769876")
+        self.assertIn("keeping your current Gemini thread intact", sink_fail.answers[0][0])
+
 
 if __name__ == "__main__":
     unittest.main()

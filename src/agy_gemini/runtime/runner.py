@@ -43,6 +43,7 @@ MAX_PINNED_QIDS = 4
 ABS_PATH = re.compile(r"(?<![\w.~-])(/[\w.@+-]+(?:/[\w.@+-]+)*)")
 INBOX_TOOLS = ("submit_answer", "report_progress")
 _NEW_CMD_PREFIX_RE = re.compile(r"^(?P<prefix>\s*)/new(?:\s+|$)", re.I)
+_COMPACT_CMD_PREFIX_RE = re.compile(r"^\s*/compact(?:\s+(?P<focus>.*))?$", re.I | re.S)
 _DELEGATE_CALLBACK_RE = re.compile(
     r"^\s*(?:Delegated task\s+[\"']|Subagent\s+[\"']|<delegate_result>|\[delegate\b)",
     re.I,
@@ -595,6 +596,11 @@ def extract_new_chat_command(text: str) -> tuple[bool, str]:
     return (True, (m.group("prefix") + (text or "")[m.end():]).strip()) if m else (False, text)
 
 
+def extract_compact_command(text: str) -> tuple[bool, str]:
+    m = _COMPACT_CMD_PREFIX_RE.match(text or "")
+    return (True, (m.group("focus") or "").strip()) if m else (False, text)
+
+
 def _archive_chat(session: Session, url: str | None) -> None:
     if url and chrome.conversation_id(url) and url not in session.prior_chats:
         session.prior_chats = (session.prior_chats + [url])[-10:]
@@ -813,7 +819,8 @@ async def run_turn(
 ) -> str:
     window = "0" if persistent_chat else (str(session.window) if session.window is not None else config.WINDOW)
     timeout = str(session.timeout) if session.timeout is not None else config.TIMEOUT
-    forced_new, text = extract_new_chat_command(text)
+    forced_compact, compact_focus = extract_compact_command(text)
+    forced_new, text = (False, text) if forced_compact else extract_new_chat_command(text)
     if forced_new:
         _archive_chat(session, session.chat)
         reset_session_context(session, persist=True)
@@ -829,6 +836,33 @@ async def run_turn(
     with config.file_lock(config.CACHE_DIR / "browser-tabs.lock"):
         config.write_private(marker, session.cwd, fsync=False)
     try:
+        if forced_compact:
+            if not session.chat and not active_qids(session) and not read_compaction_summary(session) and not session.plan:
+                await sink.answer("Nothing to compact yet — this session has no conversation history.", None)
+                return "end_turn"
+            await sink.progress("[agy-gemini] compacting thread context (/compact)...")
+            outcome, summary = await compact_session(
+                session, sink, reason="manual", focus=compact_focus,
+                allow_in_place=True, allow_fallback=True, force=True,
+                window=window, timeout=timeout, defer_housekeeping=defer_housekeeping,
+                skip_local_health=skip_local_health,
+            )
+            if outcome == "cancelled":
+                return "cancelled"
+            if outcome == "compacted":
+                if session.chat:
+                    _archive_chat(session, session.chat)
+                session.chat = session.chat_account = None
+                session.chat_mode, session.chat_turns = "", 0
+                session.started = True
+                session.save()
+                await sink.answer(
+                    f"**Context compacted.** Your next turn will start in a fresh Gemini thread with this checkpoint.\n\n{summary}",
+                    None,
+                )
+                return "end_turn"
+            await sink.answer("Could not compact context right now — keeping your current Gemini thread intact.", None)
+            return "end_turn"
         if mode_mismatch:
             old_mode = session.chat_mode
             if config.auto_compact_enabled():
