@@ -27,7 +27,7 @@ MIN_SUMMARY_CHARS = 20
 _ANALYSIS_RE = re.compile(r"<analysis\b[^>]*>.*?</analysis>", re.I | re.S)
 _SUMMARY_RE = re.compile(r"<summary\b[^>]*>(.*?)</summary>", re.I | re.S)
 _SCHEMA_HEADING_RE = re.compile(
-    r"(?m)^##\s+(?:Primary Request|Key Technical|Completed Work|Errors,|Active Plan|Active Delegates|User Preferences|Immediate Next Action)\b",
+    r"(?m)^##\s+(?:Primary Request|Key Technical|Completed Work|Errors|Active Plan|Active Delegates|User Preferences|Immediate Next Action)\b",
     re.I,
 )
 

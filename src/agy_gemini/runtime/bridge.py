@@ -1156,8 +1156,9 @@ def _open_or_reuse_chat(project: Path, qid: str, question: str, a: argparse.Name
             release_warm_tab(owner=run_owner, discard=True)
         raise
     except Exception as exc:
+        close_on_err = os.environ.get("AGY_GEMINI_INTERNAL_COMPACT") == "1"
         if isinstance(exc, (PlanError, ConnectorError, UsageLimitError, SignedOutError, OutsideSandboxError)):
-            br.close(close_target=False)
+            br.close(close_target=close_on_err)
             if used_warm:
                 release_warm_tab(owner=run_owner, discard=True)
             raise
@@ -1168,6 +1169,8 @@ def _open_or_reuse_chat(project: Path, qid: str, question: str, a: argparse.Name
                                    resume_chat=a.resume_chat, persistent_chat=a.persistent_chat,
                                    session_id=sid, thought_level=thought_level)
         elif not used_warm:
+            if close_on_err:
+                br.close(close_target=True)
             raise
         else:
             release_warm_tab(owner=run_owner, discard=True)
@@ -1337,10 +1340,11 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                     if a.model:
                         _mark_mode_quota_limited(a.account or "", a.model, limit_msg)
                     raise UsageLimitError(f'Gemini usage limit reached: "{limit_msg}"')
-                is_compact_reply = (
-                    os.environ.get("AGY_GEMINI_INTERNAL_COMPACT") == "1"
-                    and ("<summary>" in reply.lower() or "<analysis>" in reply.lower())
-                )
+                is_compact_reply = False
+                if os.environ.get("AGY_GEMINI_INTERNAL_COMPACT") == "1":
+                    from agy_gemini.runtime import compaction
+
+                    is_compact_reply = bool(compaction.extract_summary(reply))
                 no_tools = False if is_compact_reply else bool(no_tools_re().search(reply[:600]))
                 if no_tools:
                     log(f"{qid}: model says it has no tools in that chat: {reply[:160]!r}")
@@ -1473,7 +1477,7 @@ def _main(argv: list[str] | None = None) -> int:
         return _poll_until_done(project, qid, question, a, br, used_warm, run_owner, sess_key, t0, prev)
     finally:
         config.unregister_active_tab(run_owner)
-        br.close(close_target=False)
+        br.close(close_target=(os.environ.get("AGY_GEMINI_INTERNAL_COMPACT") == "1"))
 
 
 def main(argv: list[str] | None = None) -> int:

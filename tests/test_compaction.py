@@ -75,6 +75,7 @@ class TestCompaction(unittest.TestCase):
 
         # Plain-text fallback requires a known schema heading; refusals/errors are rejected.
         self.assertIn("Finished Phase 1 and Phase 2", compaction.extract_summary("## Completed Work, Files & Repo State\nFinished Phase 1 and Phase 2."))
+        self.assertIn("Fixed KeyError in parser", compaction.extract_summary("## Errors, Fixes & Rejected Approaches\nFixed KeyError in parser."))
         self.assertEqual(compaction.extract_summary("I am sorry, I cannot complete this request right now."), "")
         self.assertEqual(compaction.extract_summary("too short"), "")
         self.assertEqual(compaction.extract_summary("<analysis>only analysis</analysis>"), "")
