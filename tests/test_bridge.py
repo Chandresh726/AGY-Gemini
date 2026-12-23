@@ -769,6 +769,7 @@ class TestBridge(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="agyg-ver-guard-"))
         try:
             br = mock.Mock()
+            br.target_id = "tab-1"
             flag = tmp / "verify-visible.flag"
             with mock.patch.object(config, "CACHE_DIR", tmp), \
                  mock.patch.object(config, "ACTIVE_TABS_DIR", tmp / "active-tabs"), \
@@ -795,10 +796,11 @@ class TestBridge(unittest.TestCase):
                 m_stop.assert_not_called()
                 self.assertTrue(flag.exists())
 
-                # 4. If stop_browser leaves Chrome running, preserve flag and report incomplete.
+                # 4. If stop_browser leaves Chrome running, preserve flag, reattach tab, and report incomplete.
                 self.assertFalse(bridge._restore_headless_if_safe(br, "https://gemini.google.com/app", run_owner="run-1"))
                 m_stop.assert_called_once()
                 m_ensure.assert_not_called()
+                br.attach_target.assert_called_once_with("tab-1")
                 self.assertTrue(flag.exists())
         finally:
             shutil.rmtree(tmp, ignore_errors=True)

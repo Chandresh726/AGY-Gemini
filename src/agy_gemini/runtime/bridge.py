@@ -469,6 +469,7 @@ def _restore_headless_if_safe(
         return False
     restarted = False
     stopped = False
+    reattach_target = ""
     try:
         with config.file_lock(config.CACHE_DIR / "browser-tabs.lock", timeout=30):
             others = {k: v for k, v in runner.active_runs().items() if k != run_owner}
@@ -477,18 +478,24 @@ def _restore_headless_if_safe(
             with config.file_lock(config.CACHE_DIR / "browser-probe.lock", blocking=False):
                 if config.active_tab_targets(exclude_run_key=run_owner):
                     return False
+                prev_target = br.target_id
                 br.close(close_target=False)
                 chrome.stop_browser()
                 if chrome.running_headless() is not None:
-                    return False
-                stopped = True
-                verify_flag.unlink(missing_ok=True)
-                if open_target:
-                    chrome.ensure_browser()
-                restarted = True
+                    reattach_target = prev_target
+                else:
+                    stopped = True
+                    verify_flag.unlink(missing_ok=True)
+                    if open_target:
+                        chrome.ensure_browser()
+                    restarted = True
     except (OSError, TimeoutError, RuntimeError, subprocess.SubprocessError):
         if stopped and open_target:
             raise
+        return False
+    if reattach_target:
+        if open_target:
+            br.attach_target(reattach_target)
         return False
     if restarted and open_target:
         br.run("tab", "new", target_url)
