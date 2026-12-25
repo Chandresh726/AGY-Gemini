@@ -9,9 +9,11 @@ import shutil
 import socket
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import tests  # noqa: F401
@@ -271,6 +273,133 @@ class TestCDPClient(unittest.TestCase):
                 capture_output=True, text=True, timeout=10,
             )
             self.assertEqual(r.returncode, 0, f"JS syntax error in {name}:\n{r.stderr}\nJS:\n{js}")
+
+    def test_wait_fn_timeout_includes_label(self) -> None:
+        sess = cdp.CDPSession.__new__(cdp.CDPSession)
+        sess.eval = mock.Mock(return_value=False)
+        with self.assertRaisesRegex(RuntimeError, r"CDP wait_fn timed out after 0s \(task_mode_selected\)"):
+            sess.wait_fn("false", 10, interval_s=0.005, label="task_mode_selected")
+
+    def test_cdp_session_restore_window(self) -> None:
+        # Minimized -> restores to normal bounds + brings to front.
+        sess = cdp.CDPSession.__new__(cdp.CDPSession)
+        sess.send = mock.Mock(side_effect=[
+            {"windowId": 7, "bounds": {"windowState": "minimized"}},
+            {},
+        ])
+        sess.bring_to_front = mock.Mock()
+        self.assertTrue(sess.restore_window())
+        self.assertEqual(
+            sess.send.call_args_list,
+            [
+                mock.call("Browser.getWindowForTarget", timeout=5.0, retry=False),
+                mock.call("Browser.setWindowBounds", {"windowId": 7, "bounds": {"windowState": "normal"}}, timeout=5.0, retry=False),
+            ],
+        )
+        sess.bring_to_front.assert_called_once_with()
+
+        # Non-minimized -> does not call setWindowBounds, still brings to front.
+        sess2 = cdp.CDPSession.__new__(cdp.CDPSession)
+        sess2.send = mock.Mock(return_value={"windowId": 7, "bounds": {"windowState": "normal"}})
+        sess2.bring_to_front = mock.Mock()
+        self.assertTrue(sess2.restore_window())
+        sess2.send.assert_called_once_with("Browser.getWindowForTarget", timeout=5.0, retry=False)
+        sess2.bring_to_front.assert_called_once_with()
+
+        # CDPError -> returns False and still attempts bring_to_front.
+        sess3 = cdp.CDPSession.__new__(cdp.CDPSession)
+        sess3.send = mock.Mock(side_effect=cdp.CDPError("no window"))
+        sess3.bring_to_front = mock.Mock()
+        self.assertFalse(sess3.restore_window())
+        sess3.bring_to_front.assert_called_once_with()
+
+    def test_chrome_restore_window_and_ensure_browser_visible(self) -> None:
+        pages = [
+            {"id": "T1", "webSocketDebuggerUrl": "ws://127.0.0.1:9333/devtools/page/T1"},
+            {"id": "T2", "webSocketDebuggerUrl": "ws://127.0.0.1:9333/devtools/page/T2"},
+        ]
+
+        def handler(conn: socket.socket, msg: dict) -> None:
+            mid = msg["id"]
+            if msg["method"] == "Browser.getWindowForTarget":
+                res = {"windowId": 11, "bounds": {"windowState": "minimized"}}
+            else:
+                res = {}
+            _send_server_frame(conn, 0x1, json.dumps({"id": mid, "result": res}).encode("utf-8"))
+
+        srv = _FakeCDPServer(handler)
+        try:
+            real_pages = [{"id": "T1", "webSocketDebuggerUrl": srv.ws_url}]
+            with mock.patch.object(browser, "cdp_pages", return_value=real_pages), \
+                 mock.patch.object(browser.config, "cdp_port", return_value=srv.port), \
+                 mock.patch.object(browser, "cdp_up", return_value=True):
+                browser.ensure_browser(visible=True)
+            methods = [m["method"] for m in srv.received]
+            self.assertEqual(methods, ["Browser.getWindowForTarget", "Browser.setWindowBounds", "Page.bringToFront"])
+        finally:
+            srv.close()
+
+        # Construction error (OSError/TimeoutError/CDPError) returns False cleanly.
+        for exc in (OSError("refused"), TimeoutError("timed out"), cdp.CDPError("gone")):
+            with mock.patch.object(browser, "cdp_pages", return_value=pages), \
+                 mock.patch.object(browser.config, "cdp_port", return_value=9333), \
+                 mock.patch.object(cdp, "CDPSession", side_effect=exc) as m_cls:
+                self.assertFalse(browser.restore_window("T2"))
+                m_cls.assert_called_once_with(9333, "T2", "ws://127.0.0.1:9333/devtools/page/T2")
+
+    def test_cdp_session_minimize_window_and_focus_emulation(self) -> None:
+        # Normal -> minimizes via Browser.setWindowBounds.
+        sess = cdp.CDPSession.__new__(cdp.CDPSession)
+        sess.send = mock.Mock(side_effect=[
+            {"windowId": 9, "bounds": {"windowState": "normal"}},
+            {},
+        ])
+        self.assertTrue(sess.minimize_window())
+        self.assertEqual(
+            sess.send.call_args_list,
+            [
+                mock.call("Browser.getWindowForTarget", timeout=5.0, retry=False),
+                mock.call("Browser.setWindowBounds", {"windowId": 9, "bounds": {"windowState": "minimized"}}, timeout=5.0, retry=False),
+            ],
+        )
+
+        # Already minimized -> does not call setWindowBounds.
+        sess2 = cdp.CDPSession.__new__(cdp.CDPSession)
+        sess2.send = mock.Mock(return_value={"windowId": 9, "bounds": {"windowState": "minimized"}})
+        self.assertTrue(sess2.minimize_window())
+        sess2.send.assert_called_once_with("Browser.getWindowForTarget", timeout=5.0, retry=False)
+
+        # Focus emulation sends Emulation.setFocusEmulationEnabled without bringToFront.
+        sess3 = cdp.CDPSession.__new__(cdp.CDPSession)
+        sess3.send = mock.Mock(return_value={})
+        self.assertTrue(sess3.set_focus_emulation(True))
+        sess3.send.assert_called_once_with("Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=5.0, retry=False)
+
+        # Browser.activate_composer uses focus emulation instead of Page.bringToFront.
+        br = browser.Browser()
+        fake_cdp = mock.Mock()
+        br._cdp = fake_cdp
+        br.activate_composer()
+        fake_cdp.set_focus_emulation.assert_called_once_with(True)
+        fake_cdp.bring_to_front.assert_not_called()
+        fake_cdp.eval.assert_called_once()
+
+    def test_ensure_browser_minimizes_unless_verifying(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cache_dir = Path(td)
+            with mock.patch.object(browser.config, "CACHE_DIR", cache_dir), \
+                 mock.patch.object(browser.config, "headless_browser_enabled", return_value=False), \
+                 mock.patch.object(browser, "browser_args", return_value=[]), \
+                 mock.patch.object(browser, "cdp_up", return_value=True), \
+                 mock.patch.object(browser, "minimize_window", return_value=True) as m_min:
+                browser.ensure_browser()
+                m_min.assert_called_once_with()
+
+                # While verify-visible.flag exists, ensure_browser must NOT re-minimize Chrome.
+                m_min.reset_mock()
+                (cache_dir / "verify-visible.flag").write_text("1\n", encoding="utf-8")
+                browser.ensure_browser()
+                m_min.assert_not_called()
 
 
 if __name__ == "__main__":

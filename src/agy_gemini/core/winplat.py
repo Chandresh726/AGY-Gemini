@@ -14,6 +14,9 @@ IS_WINDOWS = os.name == "nt"
 CREATE_NO_WINDOW = 0x08000000
 DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
+SW_HIDE = 0
+SW_MINIMIZE = 6
+SW_SHOWMINNOACTIVE = 7
 
 if IS_WINDOWS:
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -25,8 +28,21 @@ if IS_WINDOWS:
     ):
         getattr(_kernel32, _fn).argtypes = _args
         getattr(_kernel32, _fn).restype = _res
+    _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    for _fn, _args, _res in (
+        ("EnumWindows", [_WNDENUMPROC, wt.LPARAM], wt.BOOL),
+        ("GetWindowThreadProcessId", [wt.HWND, ctypes.POINTER(wt.DWORD)], wt.DWORD),
+        ("IsWindowVisible", [wt.HWND], wt.BOOL),
+        ("IsIconic", [wt.HWND], wt.BOOL),
+        ("ShowWindow", [wt.HWND, ctypes.c_int], wt.BOOL),
+    ):
+        getattr(_user32, _fn).argtypes = _args
+        getattr(_user32, _fn).restype = _res
 else:  # pragma: no cover - Windows-first target
     _kernel32 = None
+    _user32 = None
+    _WNDENUMPROC = None
 
 
 def utf8_stdio() -> None:
@@ -136,15 +152,18 @@ def pythonw_executable(exe: str | None = None) -> str:
 
 
 def popen_detached(argv: list[str] | str, *, stdout=None, stderr=None, stdin=None, cwd: str | None = None,
-                   env: dict | None = None, new_group: bool = False) -> subprocess.Popen:
+                   env: dict | None = None, new_group: bool = False, hide_window: bool = True,
+                   show_window: int | None = None) -> subprocess.Popen:
     """Start a background process in its own process group without a console window."""
     del new_group  # kept for caller compatibility; always use CREATE_NO_WINDOW on Windows
     flags = (CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP) if IS_WINDOWS else 0
     startupinfo = None
-    if IS_WINDOWS and hasattr(subprocess, "STARTUPINFO"):
+    if IS_WINDOWS and (show_window is not None or hide_window) and hasattr(subprocess, "STARTUPINFO"):
         startupinfo = subprocess.STARTUPINFO()
         startupinfo.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001)
-        startupinfo.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+        startupinfo.wShowWindow = (
+            int(show_window) if show_window is not None else getattr(subprocess, "SW_HIDE", SW_HIDE)
+        )
     return subprocess.Popen(
         argv,
         stdin=stdin if stdin is not None else subprocess.DEVNULL,
@@ -156,6 +175,30 @@ def popen_detached(argv: list[str] | str, *, stdout=None, stderr=None, stdin=Non
         creationflags=flags,
         startupinfo=startupinfo,
     )
+
+
+def minimize_pid_windows(pid: int) -> int:
+    """Minimize visible, non-minimized top-level windows owned by ``pid`` without stealing focus."""
+    if not IS_WINDOWS or not pid or pid <= 0 or _user32 is None or _WNDENUMPROC is None:
+        return 0
+    target_pid = int(pid)
+    minimized = 0
+
+    def _cb(hwnd, _lparam):
+        nonlocal minimized
+        if _user32.IsWindowVisible(hwnd) and not _user32.IsIconic(hwnd):
+            owner = wt.DWORD()
+            _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value == target_pid:
+                _user32.ShowWindow(hwnd, SW_SHOWMINNOACTIVE)
+                minimized += 1
+        return True
+
+    try:
+        _user32.EnumWindows(_WNDENUMPROC(_cb), 0)
+    except OSError:
+        return minimized
+    return minimized
 
 
 def final_path_by_handle(fd: int) -> str | None:

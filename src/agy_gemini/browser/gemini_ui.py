@@ -318,7 +318,7 @@ _UPLOAD_READY_JS = (
 
 
 def _is_google_verification_url(url: str) -> bool:
-    return bool(re.match(_GOOGLE_VERIFICATION_URL, url or ""))
+    return isinstance(url, str) and bool(re.match(_GOOGLE_VERIFICATION_URL, url))
 
 
 def _find_connector_item(br, connector: str, tries: int = 12, delay: float = 0.25) -> tuple[str | None, list[str]]:
@@ -341,16 +341,23 @@ def _find_connector_item(br, connector: str, tries: int = 12, delay: float = 0.2
 
 def _type_connector(br, box: str, connector: str, *, tries: int = 12, delay: float = 0.25) -> tuple[str | None, list[str]]:
     typed = "@" + (connector.split()[0] if connector.split() else connector)
-    for attempt in range(2):
+    last_seen: list[str] = []
+    for attempt in range(3):
         br.run("click", box)
         br.run("press", "Control+a")
         br.run("press", "Backspace")
         br.run("type", box, typed)
         conn_ref, seen = _find_connector_item(br, connector, tries=tries, delay=delay)
-        if conn_ref or seen or attempt == 1:
+        if conn_ref:
             return conn_ref, seen
-        time.sleep(0.8)
-    return None, []
+        if seen:
+            last_seen = seen
+        if seen and attempt >= 1:
+            return None, seen
+        if attempt < 2:
+            br.run("press", "Escape", check=False)
+            time.sleep(1.2 if not seen else 0.8)
+    return None, last_seen
 
 
 def _submit_state(br) -> dict:

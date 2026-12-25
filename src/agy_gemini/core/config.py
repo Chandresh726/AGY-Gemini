@@ -527,7 +527,7 @@ def warm_tab_enabled() -> bool:
 
 
 def headless_browser_enabled() -> bool:
-    return _bool_setting("AGY_GEMINI_HEADLESS", True)
+    return _bool_setting("AGY_GEMINI_HEADLESS", False)
 
 
 def auto_allow_all() -> bool:
@@ -585,7 +585,11 @@ def session_tab_ttl() -> int:
 
 
 def new_tab_cooldown() -> float:
-    return _float_setting("AGY_GEMINI_NEW_TAB_COOLDOWN", 2.0)
+    return _float_setting("AGY_GEMINI_NEW_TAB_COOLDOWN", 6.0)
+
+
+def max_concurrent_turns() -> int:
+    return _int_setting("AGY_GEMINI_MAX_CONCURRENT", 5, minimum=0)
 
 
 def auto_open_verify_enabled() -> bool:
@@ -895,7 +899,7 @@ def documented_keys() -> tuple[tuple[str, str], ...]:
         ("AGY_GEMINI_UI_LANG", ""),
         ("AGY_GEMINI_CDP_PORT", str(DEFAULT_CDP_PORT)),
         ("AGY_GEMINI_BROWSER_ARGS", ""),
-        ("AGY_GEMINI_HEADLESS", "1"),
+        ("AGY_GEMINI_HEADLESS", "0"),
         ("AGY_GEMINI_STRIP_PROXY", ""),
         ("AGY_GEMINI_SKIP_SERVER_CHECK", ""),
         ("AGY_GEMINI_MODE", current_default_mode()),
@@ -920,7 +924,8 @@ def documented_keys() -> tuple[tuple[str, str], ...]:
         ("AGY_GEMINI_COMPACT_IDLE_MINUTES", "15"),
         ("AGY_GEMINI_KEEP_SESSION_TAB", "1"),
         ("AGY_GEMINI_SESSION_TAB_TTL", "300"),
-        ("AGY_GEMINI_NEW_TAB_COOLDOWN", "2.0"),
+        ("AGY_GEMINI_MAX_CONCURRENT", "5"),
+        ("AGY_GEMINI_NEW_TAB_COOLDOWN", "6.0"),
         ("AGY_GEMINI_AUTO_OPEN_VERIFY", "1"),
         ("AGY_GEMINI_VERIFY_WAIT", "180"),
         ("AGY_GEMINI_AUTO_DELETE_CHATS", "1"),

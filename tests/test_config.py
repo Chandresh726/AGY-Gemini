@@ -294,6 +294,52 @@ class TestConfigAndWinplat(unittest.TestCase):
             self.assertIsNotNone(config.cached_mode_entry("taskonly", mode="task"))
             self.assertIsNone(config.cached_mode_entry("taskonly", mode="chat"))
 
+    def test_headed_minimized_and_concurrency_defaults(self) -> None:
+        from agy_gemini.browser import chrome
+
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("AGY_GEMINI_HEADLESS", "AGY_GEMINI_MAX_CONCURRENT", "AGY_GEMINI_NEW_TAB_COOLDOWN")
+        }
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+             mock.patch.object(config, "CONFIG", self.tmp / "nonexistent.env"):
+            self.assertFalse(config.headless_browser_enabled())
+            self.assertEqual(config.max_concurrent_turns(), 5)
+            self.assertEqual(config.new_tab_cooldown(), 6.0)
+
+        # documented_keys() must not have duplicate keys and must reflect new defaults
+        doc_keys = [k for k, _ in config.documented_keys()]
+        self.assertEqual(len(doc_keys), len(set(doc_keys)))
+        doc_map = dict(config.documented_keys())
+        self.assertEqual(doc_map["AGY_GEMINI_HEADLESS"], "0")
+        self.assertEqual(doc_map["AGY_GEMINI_MAX_CONCURRENT"], "5")
+        self.assertEqual(doc_map["AGY_GEMINI_NEW_TAB_COOLDOWN"], "6.0")
+
+        # _launch_browser uses SW_SHOWMINNOACTIVE + CDP minimize_window() + anti-throttling flags by default,
+        # omits SW_SHOWMINNOACTIVE & minimize_window() when visible=True, and never passes bogus --start-minimized.
+        for vis, expect_min in ((None, True), (True, False)):
+            launched: list[tuple[list[str], dict]] = []
+            with mock.patch.object(chrome, "browser_binary", return_value="chrome.exe"), \
+                 mock.patch.object(chrome, "profile_dir", return_value=self.tmp / "prof"), \
+                 mock.patch.object(chrome, "browser_args", return_value=[]), \
+                 mock.patch.object(chrome.config, "headless_browser_enabled", return_value=False), \
+                 mock.patch.object(chrome.config, "BROWSER_LOG", self.tmp / "browser.log"), \
+                 mock.patch.object(chrome.config, "BROWSER_PID", self.tmp / "browser.pid"), \
+                 mock.patch.object(chrome, "cdp_up", return_value=True), \
+                 mock.patch.object(chrome, "minimize_window", return_value=True) as m_min, \
+                 mock.patch.object(chrome.winplat, "popen_detached", side_effect=lambda cmd, **kw: launched.append((cmd, kw)) or mock.Mock(pid=1234)):
+                chrome._launch_browser(visible=vis)
+            self.assertEqual(len(launched), 1)
+            cmd, kw = launched[0]
+            self.assertNotIn("--headless", cmd)
+            self.assertNotIn("--start-minimized", cmd)
+            self.assertIn("--disable-backgrounding-occluded-windows", cmd)
+            self.assertIn("--disable-renderer-backgrounding", cmd)
+            self.assertIn("--disable-background-timer-throttling", cmd)
+            self.assertIs(kw.get("hide_window"), False)
+            self.assertEqual(kw.get("show_window"), chrome.winplat.SW_SHOWMINNOACTIVE if expect_min else None)
+            self.assertEqual(m_min.call_count, 1 if expect_min else 0)
+
 
 if __name__ == "__main__":
     unittest.main()

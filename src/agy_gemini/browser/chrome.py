@@ -165,13 +165,66 @@ def open_tab(url: str, session: str = "agyg-open", timeout: int = 30) -> subproc
         return subprocess.CompletedProcess(["cdp", "tab", "new", url], 1, "", str(exc))
 
 
+_EXPLICIT_WINDOW_FLAGS = frozenset({"--start-maximized", "--start-fullscreen", "--kiosk"})
+
+
+def _window_should_stay_minimized() -> bool:
+    if config.headless_browser_enabled():
+        return False
+    if (config.CACHE_DIR / "verify-visible.flag").exists():
+        return False
+    arg_flags = {a.split("=", 1)[0] for a in browser_args()}
+    return not bool(arg_flags & _EXPLICIT_WINDOW_FLAGS)
+
+
+def _with_target_session(target_id: str, action) -> bool:
+    pages = [p for p in cdp_pages() if p.get("webSocketDebuggerUrl")]
+    if not pages:
+        return False
+    chosen = next((p for p in pages if target_id and str(p.get("id") or "") == target_id), pages[0])
+    ws_url = str(chosen.get("webSocketDebuggerUrl") or "")
+    tid = str(chosen.get("id") or "")
+    if not ws_url:
+        return False
+    sess: cdp.CDPSession | None = None
+    try:
+        sess = cdp.CDPSession(config.cdp_port(), tid, ws_url)
+        return bool(action(sess))
+    except (cdp.CDPError, OSError):
+        return False
+    finally:
+        if sess is not None:
+            sess.close(close_target=False)
+
+
+def restore_window(target_id: str = "") -> bool:
+    return _with_target_session(target_id, lambda sess: sess.restore_window())
+
+
+def minimize_window(target_id: str = "") -> bool:
+    ok = _with_target_session(target_id, lambda sess: sess.minimize_window())
+    pid = config.read_pid(config.BROWSER_PID) if config.BROWSER_PID.exists() else None
+    if pid and winplat.pid_alive(pid):
+        if winplat.minimize_pid_windows(pid) > 0:
+            ok = True
+    return ok
+
+
 # ---------------------------------------------------------------- Chromium lifecycle
 def ensure_browser(*, visible: bool | None = None) -> None:
     if cdp_up():
+        if visible is True:
+            restore_window()
+        elif visible is None and _window_should_stay_minimized():
+            minimize_window()
         return
     with config.file_lock(config.CACHE_DIR / "browser-start.lock"):
         if not cdp_up():
             _launch_browser(visible=visible)
+        elif visible is True:
+            restore_window()
+        elif visible is None and _window_should_stay_minimized():
+            minimize_window()
 
 
 def _launch_browser(*, visible: bool | None) -> None:
@@ -185,8 +238,19 @@ def _launch_browser(*, visible: bool | None) -> None:
     prof.mkdir(parents=True, exist_ok=True)
     headless = config.headless_browser_enabled() if visible is None else not visible
     args = [a for a in browser_args() if a.split("=", 1)[0] != "--headless"]
+    arg_flags = {a.split("=", 1)[0] for a in args}
+    start_minimized = False
     if headless:
         args.append("--headless")
+    else:
+        start_minimized = visible is None and not bool(arg_flags & _EXPLICIT_WINDOW_FLAGS)
+        for flag in (
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+            "--disable-background-timer-throttling",
+        ):
+            if flag not in arg_flags:
+                args.append(flag)
     profile_name = (os.environ.get("AGY_GEMINI_BROWSER_PROFILE_DIR") or "Default").strip() or "Default"
     log_fd = config.open_log_file(config.BROWSER_LOG, 2 * 1024 * 1024)
     try:
@@ -194,7 +258,9 @@ def _launch_browser(*, visible: bool | None) -> None:
             [binary, f"--user-data-dir={prof}", f"--profile-directory={profile_name}",
              "--remote-debugging-address=127.0.0.1", f"--remote-debugging-port={config.cdp_port()}",
              "--no-first-run", "--no-default-browser-check", *args, "about:blank"],
-            stdout=subprocess.DEVNULL, stderr=log_fd, stdin=subprocess.DEVNULL, env=browser_env())
+            stdout=subprocess.DEVNULL, stderr=log_fd, stdin=subprocess.DEVNULL, env=browser_env(),
+            hide_window=headless,
+            show_window=winplat.SW_SHOWMINNOACTIVE if start_minimized else None)
     finally:
         os.close(log_fd)
     try:
@@ -203,6 +269,8 @@ def _launch_browser(*, visible: bool | None) -> None:
         pass
     for _ in range(60):
         if cdp_up():
+            if start_minimized:
+                minimize_window()
             return
         time.sleep(0.5)
     raise RuntimeError(f"Browser didn't come up on debugging port {config.cdp_port()} (log: {config.BROWSER_LOG})")
@@ -263,7 +331,7 @@ class Browser:
     def activate_composer(self) -> None:
         if self._cdp is None:
             return
-        self._cdp.bring_to_front()
+        self._cdp.set_focus_emulation(True)
         try:
             self._cdp.eval(
                 'document.querySelector(".ql-editor,[role=\\"textbox\\"][aria-label=\\"Ask Gemini\\"],'
@@ -334,10 +402,10 @@ class Browser:
                 raise RuntimeError(str(exc)) from exc
             return ""
 
-    def wait_fn(self, js: str, timeout_ms: int) -> None:
+    def wait_fn(self, js: str, timeout_ms: int, *, label: str = "") -> None:
         if self._cdp is None:
             raise RuntimeError("CDP tab not attached")
-        self._cdp.wait_fn(js, timeout_ms)
+        self._cdp.wait_fn(js, timeout_ms, label=label)
 
     def eval(self, js: str, *, retry: bool = False):
         if self._cdp is None:

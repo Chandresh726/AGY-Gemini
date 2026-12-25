@@ -311,7 +311,7 @@ class CDPSession:
         obj = res.get("result")
         return obj.get("value") if isinstance(obj, dict) else None
 
-    def wait_fn(self, js: str, timeout_ms: int, interval_s: float = 0.15) -> None:
+    def wait_fn(self, js: str, timeout_ms: int, interval_s: float = 0.15, *, label: str = "") -> None:
         end = time.monotonic() + timeout_ms / 1000.0
         last_err = ""
         while True:
@@ -321,7 +321,8 @@ class CDPSession:
             except CDPError as exc:
                 last_err = str(exc)
             if time.monotonic() >= end:
-                raise RuntimeError(f"CDP wait_fn timed out after {timeout_ms / 1000:.0f}s" + (f" ({last_err})" if last_err else ""))
+                detail = ": ".join(p for p in (label, last_err) if p)
+                raise RuntimeError(f"CDP wait_fn timed out after {timeout_ms / 1000:.0f}s" + (f" ({detail})" if detail else ""))
             time.sleep(interval_s)
 
     def get_url(self) -> str:
@@ -332,6 +333,37 @@ class CDPSession:
             self.send("Page.bringToFront", timeout=5.0, retry=True)
         except CDPError:
             pass
+
+    def set_focus_emulation(self, enabled: bool = True) -> bool:
+        try:
+            self.send("Emulation.setFocusEmulationEnabled", {"enabled": bool(enabled)}, timeout=5.0, retry=False)
+            return True
+        except CDPError:
+            return False
+
+    def minimize_window(self) -> bool:
+        try:
+            info = self.send("Browser.getWindowForTarget", timeout=5.0, retry=False)
+            wid = info.get("windowId") if isinstance(info, dict) else None
+            bounds = info.get("bounds") if isinstance(info, dict) else None
+            if wid is not None and isinstance(bounds, dict) and bounds.get("windowState") != "minimized":
+                self.send("Browser.setWindowBounds", {"windowId": wid, "bounds": {"windowState": "minimized"}}, timeout=5.0, retry=False)
+            return True
+        except CDPError:
+            return False
+
+    def restore_window(self) -> bool:
+        try:
+            info = self.send("Browser.getWindowForTarget", timeout=5.0, retry=False)
+            wid = info.get("windowId") if isinstance(info, dict) else None
+            bounds = info.get("bounds") if isinstance(info, dict) else None
+            if wid is not None and isinstance(bounds, dict) and bounds.get("windowState") == "minimized":
+                self.send("Browser.setWindowBounds", {"windowId": wid, "bounds": {"windowState": "normal"}}, timeout=5.0, retry=False)
+            self.bring_to_front()
+            return True
+        except CDPError:
+            self.bring_to_front()
+            return False
 
     def snapshot(self) -> str:
         return str(self.eval(_SNAPSHOT_JS, timeout=15.0, await_promise=False, retry=True) or "")
