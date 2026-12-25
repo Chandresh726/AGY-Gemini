@@ -369,7 +369,7 @@ class CDPSession:
         return str(self.eval(_SNAPSHOT_JS, timeout=15.0, await_promise=False, retry=True) or "")
 
     def _click_element_center(self, js: str, err_msg: str) -> None:
-        pt = self.eval(js, timeout=10.0, await_promise=False)
+        pt = self.eval(js, timeout=10.0, await_promise=False, retry=True)
         if not isinstance(pt, dict):
             raise RuntimeError(err_msg)
         x, y = float(pt["x"]), float(pt["y"])

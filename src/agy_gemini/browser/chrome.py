@@ -310,6 +310,7 @@ class Browser:
         self.port = config.cdp_port()
         self._cdp: cdp.CDPSession | None = None
         self.target_id: str = ""
+        self.last_cdp_error: str = ""
 
     def attach_target(self, target_id: str) -> bool:
         ws = cdp.find_target_ws(self.port, target_id) if target_id else None
@@ -409,10 +410,14 @@ class Browser:
 
     def eval(self, js: str, *, retry: bool = False):
         if self._cdp is None:
+            self.last_cdp_error = "CDP tab not attached"
             return None
         try:
-            return self._cdp.eval(js, retry=retry)
-        except cdp.CDPError:
+            res = self._cdp.eval(js, retry=retry)
+            self.last_cdp_error = ""
+            return res
+        except cdp.CDPError as exc:
+            self.last_cdp_error = str(exc)
             return None
 
     def try_ref(self, pattern: str, tries: int = 2, delay: float = 0.5) -> str | None:
@@ -434,15 +439,22 @@ class Browser:
     def _allow_click_js_body(prefer_all: bool) -> str:
         if prefer_all:
             return (
-                'const btns=[...document.querySelectorAll("button")].filter(b=>!b.disabled);'
-                'const allow=btns.filter(b=>/^(always allow|allow all|allow for this chat)$/i'
-                '.test((b.innerText||"").trim())).pop()||'
-                'btns.filter(b=>/^allow once$/i.test((b.innerText||"").trim())).pop();'
-                'let allowed="";if(allow){allowed=(allow.innerText||"").trim();allow.click();}'
+                'const btns=[...document.querySelectorAll("button")]'
+                '.filter(b=>!b.disabled&&b.getAttribute("aria-disabled")!=="true");'
+                'const txt=b=>(b.innerText||"").replace(/\\s+/g," ").trim();'
+                'const allow=btns.filter(b=>/^(always allow|allow all|allow for this chat)$/i.test(txt(b))).pop()||'
+                'btns.filter(b=>/^allow once$/i.test(txt(b))).pop()||'
+                'btns.filter(b=>{'
+                'if(!/^allow$/i.test(txt(b)))return false;'
+                'let p=b.parentElement;'
+                'for(let i=0;i<5&&p&&p!==document.body&&p!==document.documentElement;i++,p=p.parentElement){'
+                'if([...p.querySelectorAll("button")].some(x=>x!==b&&/^don[\x27\u2019]t allow$/i.test(txt(x))))return true;'
+                '}return false;}).pop();'
+                'let allowed="";if(allow){allowed=txt(allow);allow.click();}'
             )
         return (
             'const allow=[...document.querySelectorAll("button")]'
-            '.filter(b=>/^allow once$/i.test((b.innerText||"").trim())&&!b.disabled).pop();'
+            '.filter(b=>/^allow once$/i.test((b.innerText||"").trim())&&!b.disabled&&b.getAttribute("aria-disabled")!=="true").pop();'
             'let allowed="";if(allow){allowed=(allow.innerText||"").trim();allow.click();}'
         )
 

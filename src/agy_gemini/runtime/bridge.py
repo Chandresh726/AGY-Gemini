@@ -49,6 +49,7 @@ from agy_gemini.browser.gemini_ui import (
     read_picker_thinking_levels,
 )
 from agy_gemini.core import config
+from agy_gemini.core import winplat
 from agy_gemini.core.winplat import utf8_stdio
 from agy_gemini.mcp import client_proxy
 from agy_gemini.runtime import chats, inbox, runner
@@ -110,6 +111,27 @@ TASK_TOGGLE_WAIT = _env_int("AGY_GEMINI_TASK_WAIT", 30)
 TASK_TOGGLE_KNOWN_ABSENT_WAIT = 3
 _norm_url = chrome.normalize_url
 _REPORTABLE_STATUS_RE = re.compile(r"^(?:connecting|reconnecting)\s+to\b", re.I)
+_PERMISSION_PROMPT_RE = re.compile(
+    r"let gemini (?:use|share info)\b"
+    r"|review actions and info you may consider sensitive.{0,120}don['\u2019]t allow\s+allow\s*$",
+    re.I | re.S,
+)
+
+
+def _is_permission_prompt_reply(text: str) -> bool:
+    return bool(_PERMISSION_PROMPT_RE.search(text or ""))
+
+
+def _is_transient_setup_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return "cdp wait_fn timed out" in msg or "cdp session is closed" in msg
+
+
+def _browser_pid_dead() -> bool:
+    if not config.BROWSER_PID.exists():
+        return False
+    pid = config.read_pid(config.BROWSER_PID)
+    return bool(pid) and not winplat.pid_alive(pid)
 
 
 def no_tools_re(name: str | None = None) -> re.Pattern:
@@ -262,7 +284,7 @@ def _dismiss_apps_promo(br: Browser) -> dict | None:
 
 
 def _select_mode(br: Browser, want: str, alias: str | None = None, account: str = "", model_id: str = "",
-                 *, update_cache: bool = True) -> tuple[bool, str, bool]:
+                 *, update_cache: bool = True, mode: str | None = None) -> tuple[bool, str, bool]:
     picker_ref, snap = None, ""
     for attempt in range(10):
         snap = br.run("snapshot", "-i")
@@ -275,9 +297,9 @@ def _select_mode(br: Browser, want: str, alias: str | None = None, account: str 
         raise RuntimeError(f"couldn't find {_PICKER_BTN_RE!r} on the page")
     current = _read_picker_mode(snap)
     already_selected = _mode_matches(current, want, alias)
+    prior = config.cached_mode_entry(model_id or want, account, mode=mode)
     if already_selected:
-        cached = config.cached_mode_entry(model_id or want, account)
-        if not (cached and config.mode_quota_message(cached)):
+        if not (prior and config.mode_quota_message(prior)):
             return True, current, False
 
     br.run("click", picker_ref)
@@ -286,21 +308,39 @@ def _select_mode(br: Browser, want: str, alias: str | None = None, account: str 
     except Exception:
         time.sleep(0.2)
     parsed_modes = []
-    try:
-        raw_modes = br.eval(_READ_PICKER_MODES_JS)
-        if (parsed_modes := parse_picker_modes(raw_modes if isinstance(raw_modes, list) else [])) and update_cache:
-            _remember_picker_catalog(account, parsed_modes)
-    except Exception:
-        pass
+    for read_try in range(2):
+        try:
+            raw_modes = br.eval(_READ_PICKER_MODES_JS, retry=True)
+            parsed_modes = parse_picker_modes(raw_modes if isinstance(raw_modes, list) else [])
+        except Exception:
+            parsed_modes = []
+        if parsed_modes or read_try == 1:
+            break
+        time.sleep(0.3)
+    if parsed_modes and update_cache:
+        _remember_picker_catalog(account, parsed_modes)
 
     want_id = (model_id or "").strip().lower()
     selected = next(
         (m for m in parsed_modes if (want_id and str(m.get("id") or "").lower() == want_id) or _norm_label(m["label"]) == _norm_label(want)),
         None,
     )
-    if selected and (quota := config.mode_quota_message(selected)):
-        br.run("press", "Escape", check=False)
-        raise UsageLimitError(f"{selected['display_name']} has reached its Gemini usage limit. {quota}")
+    if selected:
+        quota = config.mode_quota_message(selected)
+        if (not quota and prior and not prior.get("locked") and selected.get("locked")
+                and selected.get("disabled") and not config.mode_is_plan_locked(selected)):
+            sub = str(selected.get("sublabel") or "").strip()
+            ident = {
+                _norm_label(str(selected.get(k) or ""))
+                for k in ("display_name", "model_name", "label")
+                if selected.get(k)
+            }
+            quota = sub if (sub and _norm_label(sub) not in ident) else "Gemini usage limit reached."
+        if quota:
+            if model_id or want:
+                _mark_mode_quota_limited(account, model_id or want, quota)
+            br.run("press", "Escape", check=False)
+            raise UsageLimitError(f"{selected['display_name']} has reached its Gemini usage limit. {quota}")
     if already_selected and selected and not selected.get("locked"):
         br.run("press", "Escape", check=False)
         return True, current, False
@@ -314,6 +354,11 @@ def _select_mode(br: Browser, want: str, alias: str | None = None, account: str 
         br.run("click", "@" + item.group(2)) if item else br.run("find", "text", want, "click")
     except RuntimeError:
         br.run("press", "Escape", check=False)
+        if prior and not prior.get("locked") and not config.mode_is_plan_locked(selected or {}):
+            banners = br.eval("(()=>{" + chrome.BANNERS_JS + "return banners;})()", retry=True)
+            if isinstance(banners, list) and (limit_msg := extract_limit_message(*banners)):
+                _mark_mode_quota_limited(account, model_id or want, limit_msg)
+                raise UsageLimitError(f"{prior.get('display_name') or want} has reached its Gemini usage limit. {limit_msg}")
         return False, current, False
     try:
         br.wait_fn("!document.querySelector('[role=\"menuitemradio\"]') || !!document.querySelector('[role=\"dialog\"],[role=\"alertdialog\"]')", 2500)
@@ -332,7 +377,13 @@ def _select_mode(br: Browser, want: str, alias: str | None = None, account: str 
         if i < 7:
             time.sleep(0.25)
     picked = _read_picker_mode(snap)
-    return _mode_matches(picked, want, alias), picked or current, False
+    matched = _mode_matches(picked, want, alias)
+    if not matched and prior and not prior.get("locked") and not config.mode_is_plan_locked(selected or {}):
+        banners = br.eval("(()=>{" + chrome.BANNERS_JS + "return banners;})()", retry=True)
+        if isinstance(banners, list) and (limit_msg := extract_limit_message(*banners)):
+            _mark_mode_quota_limited(account, model_id or want, limit_msg)
+            raise UsageLimitError(f"{prior.get('display_name') or want} has reached its Gemini usage limit. {limit_msg}")
+    return matched, picked or current, False
 
 
 def _select_thought_level(br: Browser, level: str, account: str = "") -> tuple[bool, str]:
@@ -936,9 +987,18 @@ def _enter_task_mode(br: Browser, task_btn: str) -> None:
     except (RuntimeError, subprocess.TimeoutExpired):
         _check_google_verification(br.run("get", "url", check=False))
         _dismiss_apps_promo(br)
-        if not br.eval(_TASK_SELECTED_JS):
+        if not br.eval(_TASK_SELECTED_JS, retry=True):
             br.run("click", br.ref(_TASK_BTN_RE))
-        br.wait_fn(_TASK_SELECTED_JS, 15000, label="task_mode_selected")
+        try:
+            br.wait_fn(_TASK_SELECTED_JS, 15000, label="task_mode_selected")
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            diag = br.eval(
+                '(()=>{const el=[...document.querySelectorAll("button,[role=tab]")]'
+                '.find(b=>/^task$/i.test((b.innerText||"").trim()));'
+                'return el?`present=${el.tagName},selected=${el.getAttribute("aria-selected")||el.getAttribute("aria-pressed")||""}`:"absent";})()',
+                retry=True,
+            )
+            raise RuntimeError(f"{exc} ({diag or 'diag_unavailable'})") from exc
 
 
 def _resolve_mode_target(model: str, account: str, *, mode: str | None = None) -> tuple[str, str | None]:
@@ -1146,10 +1206,11 @@ def _start_chat_in_tab(br: Browser, project: Path, qid: str, question: str, wind
         else:
             log("this account has no Task mode; using Chat")
     if model:
-        want, alias = _resolve_mode_target(model, shown_email or account, mode=("task" if (in_task or task) else "chat"))
+        mode_name = "task" if (in_task or task) else "chat"
+        want, alias = _resolve_mode_target(model, shown_email or account, mode=mode_name)
         ok, current, asked_upgrade = _select_mode(
             br, want, alias=alias, account=shown_email or account, model_id=model,
-            update_cache=(not resume_chat and not in_task),
+            update_cache=(not resume_chat and not in_task), mode=mode_name,
         )
         if asked_upgrade:
             raise PlanError(f'This Google account can\'t use "{want}": Gemini asks to upgrade. Run `agy-gemini model refresh` to see available models.')
@@ -1346,9 +1407,17 @@ def _open_or_reuse_chat(project: Path, qid: str, question: str, a: argparse.Name
                                    resume_chat=a.resume_chat, persistent_chat=a.persistent_chat,
                                    session_id=sid, thought_level=thought_level)
         elif not used_warm:
-            if close_on_err:
+            if not close_on_err and not a.resume_chat and _is_transient_setup_error(exc):
+                log(f"{qid}: transient setup error ({exc}); retrying once on a fresh tab")
                 br.close(close_target=True)
-            raise
+                br = Browser(project, run_key=sess_key)
+                url, prev = start_chat(br, project, qid, question, a.window, a.model, use_task, a.account,
+                                       persistent_chat=a.persistent_chat, session_id=sid,
+                                       thought_level=thought_level)
+            else:
+                if close_on_err:
+                    br.close(close_target=True)
+                raise
         else:
             release_warm_tab(owner=run_owner, discard=True)
             used_warm, br = False, Browser(project, run_key=sess_key)
@@ -1388,6 +1457,9 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
     last_mcp_ts = 0.0
     lost_tab_since = 0.0
     lost_tab_logged = False
+    lost_tab_reattached = False
+    last_lost_err = ""
+    chrome_exited = False
     lost_tab_grace_s = float(_env_int("AGY_GEMINI_LOST_TAB_GRACE", 300))
 
     def _read_bridge_state() -> dict:
@@ -1469,6 +1541,9 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
             if chat_norm and url_norm == chat_norm:
                 off_chat_checks = 0
                 lost_tab_since = 0.0
+                lost_tab_reattached = False
+                last_lost_err = ""
+                chrome_exited = False
                 if state["allowed"]:
                     log(f'{qid}: clicked "{state["allowed"]}" on tool permission prompt')
                     idle_checks = 0
@@ -1510,16 +1585,34 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
             else:
                 poll_interval = 10.0
                 off_chat_checks = 0 if active_mcp else off_chat_checks + 1
+                if not url:
+                    raw_cdp_err = getattr(br, "last_cdp_error", "")
+                    cdp_err = raw_cdp_err.strip() if isinstance(raw_cdp_err, str) else ""
+                    if cdp_err and cdp_err != last_lost_err:
+                        last_lost_err = cdp_err
+                        log(f"{qid}: Gemini tab poll error: {cdp_err}")
+                    if not lost_tab_reattached and s.get("chat"):
+                        lost_tab_reattached = True
+                        try:
+                            re_tid = chrome.find_open_chat_target(str(s.get("chat") or ""))
+                            if re_tid and (re_tid != getattr(br, "target_id", "") or cdp_err) and br.attach_target(re_tid):
+                                log(f"{qid}: re-attached to Gemini tab target {re_tid}")
+                                poll_interval = 3.0
+                                continue
+                        except Exception as exc:
+                            log(f"{qid}: Gemini tab re-attach failed: {exc}")
+                    chrome_exited = _browser_pid_dead()
                 if not url and (delivered or seen_mcp_activity):
                     if not lost_tab_since:
                         lost_tab_since = now
                     if not lost_tab_logged and off_chat_checks >= 2:
                         lost_tab_logged = True
-                        log(f"{qid}: lost contact with the Gemini tab; continuing to wait for submit_answer over MCP")
+                        reason = f" ({last_lost_err})" if last_lost_err else ""
+                        log(f"{qid}: lost contact with the Gemini tab{reason}; continuing to wait for submit_answer over MCP")
                     quiet_for = now - max(last_mcp_ts, lost_tab_since)
-                    ended = quiet_for >= lost_tab_grace_s
+                    ended = (chrome_exited and (not seen_mcp_activity or quiet_for >= 15.0)) or quiet_for >= lost_tab_grace_s
                 else:
-                    ended = (not delivered and not inbox.alive(s, now)) or (off_chat_checks >= 6 and now - float(s.get("started", 0)) > 60)
+                    ended = (chrome_exited and not active_mcp) or (not delivered and not inbox.alive(s, now)) or (off_chat_checks >= 6 and now - float(s.get("started", 0)) > 60)
 
             if ended and inbox.read_answer(project, qid) is None:
                 thought_cursor, t_chunk = _emit_progress_delta(thought_cursor, state["thought"], flush=True)
@@ -1538,16 +1631,19 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                 no_tools = False if is_compact_reply else bool(no_tools_re().search(reply[:600]))
                 if no_tools:
                     log(f"{qid}: model says it has no tools in that chat: {reply[:160]!r}")
-                if reply and not no_tools and "Let Gemini use" not in reply and (delivered or getattr(a, "resume_chat", None) or getattr(a, "persistent_chat", False) or is_compact_reply):
+                if reply and not no_tools and not _is_permission_prompt_reply(reply) and (delivered or getattr(a, "resume_chat", None) or getattr(a, "persistent_chat", False) or is_compact_reply):
                     log(f"{qid}: turn ended without submitting an answer; using its chat reply")
                     inbox.write_answer(project, qid, reply + "\n")
                     continue
                 if internal_compact:
                     log(f"{qid}: internal compaction did not return a valid summary")
                     return 1
-                if off_chat_checks >= 6 and not url:
+                if (off_chat_checks >= 6 or chrome_exited) and not url:
                     if a.resume_chat or a.persistent_chat:
-                        raise BridgeError("Lost contact with the Gemini tab while waiting for a reply (poll failed or tab closed).")
+                        if chrome_exited:
+                            raise BridgeError("Dedicated Chrome exited while waiting for a reply.")
+                        detail = f" [{last_lost_err}]" if last_lost_err else ""
+                        raise BridgeError(f"Lost contact with the Gemini tab while waiting for a reply (poll failed or tab closed).{detail}")
                     log(f"{qid}: lost contact with the Gemini tab (poll_state returned empty URL)")
                 if a.resume_chat:
                     raise BridgeError("Gemini did not submit an answer in the saved conversation. Open that chat to inspect the turn.")

@@ -401,6 +401,109 @@ class TestCDPClient(unittest.TestCase):
                 browser.ensure_browser()
                 m_min.assert_not_called()
 
+    def test_allow_click_js_clicks_paired_bare_allow_only_when_prefer_all(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found on PATH")
+        harness = r"""
+const body = process.argv[1];
+const mode = process.argv[2];
+const clicked = [];
+function makeBtn(text, opts = {}) {
+  return {
+    innerText: text,
+    disabled: !!opts.disabled,
+    parentElement: null,
+    getAttribute(name) { return name === "aria-disabled" && opts.ariaDisabled ? "true" : null; },
+    click() { clicked.push(text); },
+    querySelectorAll() { return []; },
+  };
+}
+const bodyNode = { tag: "BODY", parentElement: null };
+const htmlNode = { tag: "HTML", parentElement: null };
+bodyNode.parentElement = htmlNode;
+function makeContainer(buttons, parent = bodyNode) {
+  const c = {
+    parentElement: parent,
+    querySelectorAll(sel) { return sel === "button" ? buttons : []; },
+  };
+  for (const b of buttons) b.parentElement = c;
+  return c;
+}
+let allBtns = [];
+if (mode === "paired_ascii") {
+  const b1 = makeBtn("Don't allow");
+  const b2 = makeBtn("Allow");
+  makeContainer([b1, b2]);
+  allBtns = [b1, b2];
+} else if (mode === "paired_curly") {
+  const b1 = makeBtn("Don\u2019t allow");
+  const b2 = makeBtn("Allow");
+  makeContainer([b1, b2]);
+  allBtns = [b1, b2];
+} else if (mode === "standalone") {
+  const b1 = makeBtn("Allow");
+  makeContainer([b1]);
+  allBtns = [b1];
+} else if (mode === "priority") {
+  const b1 = makeBtn("Don't allow");
+  const b2 = makeBtn("Allow");
+  const b3 = makeBtn("Allow once");
+  const b4 = makeBtn("Always allow");
+  makeContainer([b1, b2, b3, b4]);
+  allBtns = [b1, b2, b3, b4];
+} else if (mode === "disabled") {
+  const b1 = makeBtn("Don't allow");
+  const b2 = makeBtn("Allow", { ariaDisabled: true });
+  makeContainer([b1, b2]);
+  allBtns = [b1, b2];
+}
+const document = {
+  body: bodyNode,
+  documentElement: htmlNode,
+  querySelectorAll(sel) { return sel === "button" ? allBtns : []; },
+};
+const fn = new Function("document", body + "return allowed;");
+const allowed = fn(document);
+console.log(JSON.stringify({ allowed, clicked }));
+"""
+        cases = [
+            (True, "paired_ascii", "Allow", ["Allow"]),
+            (True, "paired_curly", "Allow", ["Allow"]),
+            (True, "standalone", "", []),
+            (True, "priority", "Always allow", ["Always allow"]),
+            (True, "disabled", "", []),
+            (False, "paired_ascii", "", []),
+            (False, "priority", "Allow once", ["Allow once"]),
+        ]
+        for prefer_all, mode, want_allowed, want_clicked in cases:
+            js_body = browser.Browser._allow_click_js_body(prefer_all)
+            r = subprocess.run([node, "-e", harness, js_body, mode], capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.returncode, 0, f"node failed for {prefer_all}/{mode}: {r.stderr}")
+            got = json.loads(r.stdout.strip())
+            self.assertEqual(got, {"allowed": want_allowed, "clicked": want_clicked}, f"case={prefer_all}/{mode}")
+
+    def test_browser_eval_records_and_clears_last_cdp_error(self) -> None:
+        br = browser.Browser()
+        fake = mock.Mock()
+        br._cdp = fake
+        fake.eval.side_effect = cdp.CDPError("CDP session is closed")
+        self.assertIsNone(br.eval("1+1", retry=True))
+        self.assertEqual(br.last_cdp_error, "CDP session is closed")
+        fake.eval.side_effect = None
+        fake.eval.return_value = 2
+        self.assertEqual(br.eval("1+1", retry=True), 2)
+        self.assertEqual(br.last_cdp_error, "")
+
+    def test_click_element_center_retries_read_only_lookup_only(self) -> None:
+        sess = cdp.CDPSession.__new__(cdp.CDPSession)
+        sess.eval = mock.Mock(return_value={"x": 10, "y": 20})
+        sess.send = mock.Mock(return_value={})
+        sess._click_element_center("({x:10,y:20})", "missing")
+        sess.eval.assert_called_once_with("({x:10,y:20})", timeout=10.0, await_promise=False, retry=True)
+        for call in sess.send.call_args_list:
+            self.assertNotIn("retry", call.kwargs)
+
 
 if __name__ == "__main__":
     unittest.main()

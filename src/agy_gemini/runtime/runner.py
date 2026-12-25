@@ -1088,8 +1088,9 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
             del err_tail[:-15]
             if (m := re.search(r"chat: (\S+)|open session \((\S+)\)", line)) and chrome.conversation_id(url := (m.group(1) or m.group(2))):
                 session.chat = url
-            if (q := re.search(r"\] (q\d+): ", line)) and q.group(1) not in run_qids:
-                run_qids.append(q.group(1))
+            if (q := re.search(r"\] (?:(q\d+): |resuming Gemini conversation for (q\d+)\b)", line)):
+                if (qid_hit := q.group(1) or q.group(2)) and qid_hit not in run_qids:
+                    run_qids.append(qid_hit)
             await sink.progress(line)
 
     err_task = asyncio.create_task(pump_err())

@@ -1530,6 +1530,161 @@ class TestBridge(unittest.TestCase):
                 with self.assertRaises(bridge.BridgeError):
                     bridge._poll_until_done(tmp, "q2", "hi", args, br_nt, False, "own1", "s2", 1000.0, {})
 
+    def test_permission_prompt_share_info_not_treated_as_reply(self) -> None:
+        card = (
+            "AGY-Gemini\n\n"
+            "Let Gemini share info to complete your task?\n\n"
+            "Tool: Mcp call\nName: agent_browser_press\n\n"
+            "Review actions and info you may consider sensitive. Review risks\n\n"
+            "Don't allow\nAllow"
+        )
+        self.assertTrue(bridge._is_permission_prompt_reply(card))
+        self.assertTrue(bridge._is_permission_prompt_reply("Let Gemini use AGY-Gemini?"))
+        self.assertFalse(bridge._is_permission_prompt_reply("Transfer completed and verified."))
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            qdir = inbox.state_dir(tmp) / "questions"
+            qdir.mkdir(parents=True, exist_ok=True)
+            (qdir / "q1.md").write_text("hi", encoding="utf-8")
+            app_url = "https://gemini.google.com/app/deadbeef1234"
+            with inbox.lock(tmp):
+                inbox.write_state(tmp, {
+                    "delivered": ["q1"],
+                    "session": {"id": "s1", "chat": app_url, "started": 900.0, "hb": 900.0},
+                })
+            br = mock.Mock(target_id="T1")
+            br.run.return_value = app_url
+            br.poll_state.return_value = {
+                "url": app_url, "allowed": "", "generating": False, "thought": "",
+                "reply": card, "status": "", "thoughtCount": 0, "replyCount": 1, "responseCount": 1, "banners": [],
+            }
+            args = SimpleNamespace(
+                queue_only=False, timeout=300.0, window=0.0, session_id="agyg-p1",
+                persistent_chat=True, resume_chat=None, mode="task", task=True, model="neon", account="",
+            )
+            t_now = [1000.0]
+            with mock.patch.object(bridge, "_recent_mcp_activity", return_value=False), \
+                 mock.patch.object(bridge.time, "time", side_effect=lambda: t_now[0]), \
+                 mock.patch.object(bridge.time, "sleep", side_effect=lambda _s: t_now.__setitem__(0, t_now[0] + 15.0)):
+                with self.assertRaises(bridge.BridgeError):
+                    bridge._poll_until_done(tmp, "q1", "hi", args, br, False, "own1", "s1", 1000.0, {})
+            self.assertIsNone(inbox.read_answer(tmp, "q1"))
+
+    def test_select_mode_resume_detects_quota_when_update_cache_false(self) -> None:
+        account = "me@example.com"
+        ready = {"label": "Deeper analysis", "sublabel": "Neon", "locked": False}
+        limited_no_text = {"label": "Deeper analysis", "sublabel": "Neon", "locked": True, "disabled": True, "has_lock": False}
+        snap_helium = 'button "Selected model: Gemini Helium" [ref=e1]'
+        br = mock.Mock()
+        br.run.side_effect = lambda command, *_args, **_kwargs: snap_helium if command == "snapshot" else ""
+        br.eval.return_value = [limited_no_text]
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "ACCOUNT_CACHE", Path(tmp) / "accounts.json"):
+            bridge._remember_picker_catalog(account, bridge.parse_picker_modes([ready]))
+            with self.assertRaisesRegex(bridge.UsageLimitError, r"Gemini usage limit reached\."):
+                bridge._select_mode(br, "Deeper analysis", alias="Neon", account=account, model_id="neon", update_cache=False)
+
+        # Also detects quota for a task-mode-only cached model when mode="task".
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "ACCOUNT_CACHE", Path(tmp) / "accounts.json"):
+            bridge._update_account_info(account, task_modes_catalog=bridge.parse_picker_modes([ready]))
+            with self.assertRaisesRegex(bridge.UsageLimitError, r"Gemini usage limit reached\."):
+                bridge._select_mode(br, "Deeper analysis", alias="Neon", account=account, model_id="neon", update_cache=False, mode="task")
+
+        # Also catches a quota banner when the mode stayed on Helium after click (even when update_cache=True).
+        snap_menu = 'button "Selected model: Gemini Helium" [ref=e1]\nmenuitemradio "Deeper analysis Neon" [ref=e2]'
+        br2 = mock.Mock()
+        br2.run.side_effect = lambda command, *_args, **_kwargs: snap_menu if command == "snapshot" else ""
+
+        def _br2_eval(js: str, **_kw):
+            if "menuitemradio" in js:
+                return [ready]
+            if "banners" in js:
+                return ["Deeper analysis has reached its usage limit. Limit resets 25 Dec, 9:38 pm"]
+            return None
+
+        br2.eval.side_effect = _br2_eval
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "ACCOUNT_CACHE", Path(tmp) / "accounts.json"):
+            bridge._remember_picker_catalog(account, bridge.parse_picker_modes([ready]))
+            with self.assertRaisesRegex(bridge.UsageLimitError, "usage limit"):
+                bridge._select_mode(br2, "Deeper analysis", alias="Neon", account=account, model_id="neon", update_cache=True)
+
+    def test_poll_until_done_reattaches_and_fails_fast_when_chrome_exits(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            app_url = "https://gemini.google.com/app/deadbeef5678"
+            with inbox.lock(tmp):
+                inbox.write_state(tmp, {
+                    "delivered": ["q1"],
+                    "session": {"id": "s1", "chat": app_url, "started": 900.0, "hb": 900.0},
+                })
+            args = SimpleNamespace(
+                queue_only=False, timeout=300.0, window=0.0, session_id="agyg-r1",
+                persistent_chat=True, resume_chat=None, mode="task", task=True, model="neon", account="",
+            )
+            br = mock.Mock(target_id="OLD", last_cdp_error="CDP recv timed out")
+            br.attach_target.return_value = True
+            lost_state = {
+                "url": "", "allowed": "", "generating": False, "thought": "", "reply": "", "status": "",
+                "thoughtCount": 0, "replyCount": 0, "responseCount": 0, "banners": [],
+            }
+            recovered_state = {
+                "url": app_url, "allowed": "", "generating": False, "thought": "", "reply": "Recovered",
+                "status": "", "thoughtCount": 0, "replyCount": 1, "responseCount": 1, "banners": [],
+            }
+            poll_seq = [lost_state]
+            br.poll_state.side_effect = lambda: poll_seq.pop(0) if poll_seq else recovered_state
+            t_now = [1000.0]
+            with mock.patch.object(bridge.chrome, "find_open_chat_target", return_value="NEW"), \
+                 mock.patch.object(bridge, "_browser_pid_dead", return_value=False), \
+                 mock.patch.object(bridge, "_recent_mcp_activity", return_value=False), \
+                 mock.patch.object(bridge.time, "time", side_effect=lambda: t_now[0]), \
+                 mock.patch.object(bridge.time, "sleep", side_effect=lambda _s: t_now.__setitem__(0, t_now[0] + 15.0)):
+                code = bridge._poll_until_done(tmp, "q1", "hi", args, br, False, "own1", "s1", 1000.0, {})
+            self.assertEqual(code, 0)
+            br.attach_target.assert_called_once_with("NEW")
+            self.assertEqual(inbox.read_answer(tmp, "q1"), "Recovered\n")
+
+            # Dead Chrome PID fails fast instead of waiting 300s.
+            with inbox.lock(tmp):
+                inbox.write_state(tmp, {
+                    "delivered": ["q2"],
+                    "session": {"id": "s2", "chat": app_url, "started": 900.0, "hb": 900.0},
+                })
+            br2 = mock.Mock(target_id="OLD", last_cdp_error="CDP session is closed")
+            br2.poll_state.return_value = {
+                "url": "", "allowed": "", "generating": False, "thought": "", "reply": "", "status": "",
+                "thoughtCount": 0, "replyCount": 0, "responseCount": 0, "banners": [],
+            }
+            t_now2 = [1000.0]
+            with mock.patch.object(bridge.chrome, "find_open_chat_target", return_value=None), \
+                 mock.patch.object(bridge, "_browser_pid_dead", return_value=True), \
+                 mock.patch.object(bridge, "_recent_mcp_activity", return_value=False), \
+                 mock.patch.object(bridge.time, "time", side_effect=lambda: t_now2[0]), \
+                 mock.patch.object(bridge.time, "sleep", side_effect=lambda _s: t_now2.__setitem__(0, t_now2[0] + 11.0)):
+                with self.assertRaisesRegex(bridge.BridgeError, "Dedicated Chrome exited"):
+                    bridge._poll_until_done(tmp, "q2", "hi", args, br2, False, "own1", "s2", 1000.0, {})
+
+    def test_fresh_tab_retries_once_on_transient_setup_error(self) -> None:
+        args = SimpleNamespace(
+            window=0, model="neon", task=True, mode="task", account="me@example.com",
+            resume_chat=None, persistent_chat=True, session_id="agyg-t1", thought_level="medium",
+        )
+        br1, br2 = mock.Mock(target_id="T1"), mock.Mock(target_id="T2")
+        with mock.patch.object(bridge, "claim_warm_tab", return_value=False), \
+             mock.patch.object(bridge, "Browser", side_effect=[br1, br2]), \
+             mock.patch.object(bridge, "_record_chat_url"), \
+             mock.patch.object(bridge.chrome, "record_session_tab"), \
+             mock.patch.object(bridge, "start_chat", side_effect=[
+                 RuntimeError("CDP wait_fn timed out after 15s (task_mode_selected)"),
+                 ("https://gemini.google.com/app/abcdef123456", {}),
+             ]) as m_start:
+            out_br, used_warm, _ = bridge._open_or_reuse_chat(Path("."), "q1", "hi", args, "own1", None)
+        self.assertIs(out_br, br2)
+        self.assertFalse(used_warm)
+        self.assertEqual(m_start.call_count, 2)
+        br1.close.assert_called_once_with(close_target=True)
+
 
 if __name__ == "__main__":
     unittest.main()

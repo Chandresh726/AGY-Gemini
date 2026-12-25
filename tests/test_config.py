@@ -340,6 +340,21 @@ class TestConfigAndWinplat(unittest.TestCase):
             self.assertEqual(kw.get("show_window"), chrome.winplat.SW_SHOWMINNOACTIVE if expect_min else None)
             self.assertEqual(m_min.call_count, 1 if expect_min else 0)
 
+    def test_mode_quota_message_detects_strong_quota_even_when_unlocked(self) -> None:
+        self.assertEqual(
+            config.mode_quota_message({"locked": False, "sublabel": "Limit resets 25 Dec, 9:38 pm"}),
+            "Limit resets 25 Dec, 9:38 pm",
+        )
+        # Weak quota keywords still require locked=True to avoid false positives.
+        self.assertEqual(
+            config.mode_quota_message({"locked": False, "sublabel": "Higher usage limits"}),
+            "",
+        )
+        self.assertEqual(
+            config.mode_quota_message({"locked": True, "sublabel": "Session limit"}),
+            "Session limit",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

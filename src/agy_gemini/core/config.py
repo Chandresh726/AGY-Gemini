@@ -289,14 +289,14 @@ def mode_is_plan_locked(entry: dict) -> bool:
 
 def mode_quota_message(entry: dict) -> str:
     """Read quota details, including from catalogs written before quota was tracked."""
-    if not entry.get("locked"):
-        return ""
     explicit = str(entry.get("quota_message") or "").strip()
-    if explicit:
+    if entry.get("locked") and explicit:
         return explicit
     message = str(entry.get("sublabel") or "").strip()
     if _MODE_QUOTA_STRONG.search(message):
         return message
+    if not entry.get("locked"):
+        return ""
     return message if _MODE_QUOTA_SOFT.search(message) and not _MODE_PLAN_LOCK.search(message) else ""
 
 
