@@ -332,12 +332,15 @@ class TestBridge(unittest.TestCase):
                     {"id": "TID-UNTRACKED-CHAT", "url": "https://gemini.google.com/app/ffff0000eeee"},
                 ]
                 closed: list[str] = []
-                with mock.patch.object(browser, "running_headless", return_value=False) as headless, \
-                     mock.patch.object(browser, "cdp_pages", return_value=pages), \
+                verify_flag = tmp / "verify-visible.flag"
+                verify_flag.write_text(str(time.time()), encoding="utf-8")
+                with mock.patch.object(browser, "cdp_pages", return_value=pages), \
                      mock.patch.object(browser, "close_cdp_target", side_effect=lambda tid: closed.append(tid) or True):
+                    # While verification is active, idle tabs are left untouched.
                     browser.prune_idle_tabs()
                     self.assertEqual(closed, [])
-                    headless.return_value = True
+                    verify_flag.unlink()
+                    # Once verification is inactive, idle tabs are pruned in headed mode too.
                     browser.prune_idle_tabs()
                 self.assertEqual(set(closed), {"TID-ORPHAN-BLANK", "TID-EMPTY", "TID-IDLE"})
                 remaining = browser.read_session_tabs()

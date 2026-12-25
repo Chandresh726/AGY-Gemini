@@ -504,6 +504,74 @@ console.log(JSON.stringify({ allowed, clicked }));
         for call in sess.send.call_args_list:
             self.assertNotIn("retry", call.kwargs)
 
+    def test_minimize_window_moves_top_left_to_bottom_left_before_minimizing(self) -> None:
+        calls: list[tuple[str, dict | None]] = []
+
+        def fake_send(method: str, params: dict | None = None, timeout: float = 30.0, *, retry: bool = False):
+            calls.append((method, params))
+            if method == "Browser.getWindowForTarget":
+                return {"windowId": 42, "bounds": {"left": 0, "top": 0, "width": 800, "height": 600, "windowState": "normal"}}
+            return {}
+
+        sess = cdp.CDPSession.__new__(cdp.CDPSession)
+        sess.send = fake_send
+        self.assertTrue(sess.minimize_window(work_area=(0, 0, 1920, 1040)))
+        self.assertEqual(
+            calls,
+            [
+                ("Browser.getWindowForTarget", None),
+                ("Browser.setWindowBounds", {"windowId": 42, "bounds": {"left": 0, "top": 440}}),
+                ("Browser.setWindowBounds", {"windowId": 42, "bounds": {"windowState": "minimized"}}),
+            ],
+        )
+
+        # Does not move a window the user already positioned elsewhere.
+        calls.clear()
+
+        def fake_send_moved(method: str, params: dict | None = None, timeout: float = 30.0, *, retry: bool = False):
+            calls.append((method, params))
+            if method == "Browser.getWindowForTarget":
+                return {"windowId": 42, "bounds": {"left": 300, "top": 200, "width": 800, "height": 600, "windowState": "normal"}}
+            return {}
+
+        sess.send = fake_send_moved
+        self.assertTrue(sess.minimize_window(work_area=(0, 0, 1920, 1040)))
+        self.assertEqual(
+            calls,
+            [
+                ("Browser.getWindowForTarget", None),
+                ("Browser.setWindowBounds", {"windowId": 42, "bounds": {"windowState": "minimized"}}),
+            ],
+        )
+
+    def test_tab_new_uses_background_and_reminimizes_in_headed_mode(self) -> None:
+        br = browser.Browser()
+        with mock.patch.object(browser, "_window_should_stay_minimized", return_value=True), \
+             mock.patch.object(cdp, "create_tab", return_value=("T-BG", "ws://127.0.0.1/t")) as m_create, \
+             mock.patch.object(cdp, "CDPSession", return_value=mock.Mock()), \
+             mock.patch.object(browser, "minimize_window", return_value=True) as m_min:
+            br.run("tab", "new", "https://gemini.google.com/app")
+        m_create.assert_called_once()
+        self.assertTrue(m_create.call_args.kwargs.get("background"))
+        m_min.assert_called_once_with("T-BG")
+
+    def test_close_chat_tabs_respects_skip_targets_and_forgets_session_tab(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agyg-close-tabs-") as td:
+            tmp = Path(td)
+            url = "https://gemini.google.com/app/deadbeef0001"
+            closed: list[str] = []
+            with mock.patch.object(browser.config, "SESSION_TABS_FILE", tmp / "session-tabs.json"), \
+                 mock.patch.object(browser, "cdp_pages", return_value=[{"id": "T1", "url": url}, {"id": "T2", "url": url}]), \
+                 mock.patch.object(browser, "close_cdp_target", side_effect=lambda tid: closed.append(tid)):
+                browser.write_session_tabs({"deadbeef0001": {"target_id": "T1", "url": url, "ts": 100.0}})
+                n = browser.close_chat_tabs(url, skip_targets={"T2"})
+                self.assertEqual(n, 1)
+                self.assertEqual(closed, ["T1"])
+                self.assertIn("deadbeef0001", browser.read_session_tabs())
+                n2 = browser.close_chat_tabs(url)
+                self.assertEqual(n2, 2)
+                self.assertNotIn("deadbeef0001", browser.read_session_tabs())
+
 
 if __name__ == "__main__":
     unittest.main()

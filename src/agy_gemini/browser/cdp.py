@@ -73,8 +73,55 @@ def cdp_http(port: int, path: str, *, method: str = "GET", timeout: float = 5.0)
     return json.loads(raw) if raw.strip().startswith(("{", "[")) else raw
 
 
-def create_tab(port: int, url: str, timeout: float = 15.0) -> tuple[str, str]:
-    """Open a new Chromium tab via CDP HTTP and return ``(target_id, ws_url)``."""
+def _create_background_tab(port: int, url: str, timeout: float) -> tuple[str, str] | None:
+    """Create a new Chromium tab in the background via browser-level CDP ``Target.createTarget``."""
+    try:
+        ver = cdp_http(port, "/json/version", timeout=min(timeout, 5.0))
+        browser_ws = str(ver.get("webSocketDebuggerUrl") or "") if isinstance(ver, dict) else ""
+        if not browser_ws:
+            return None
+        ws = _WebSocket(browser_ws, timeout=min(timeout, 10.0))
+        try:
+            ws.send_text(json.dumps({
+                "id": 1,
+                "method": "Target.createTarget",
+                "params": {"url": url, "background": True},
+            }))
+            deadline = time.monotonic() + min(timeout, 10.0)
+            target_id = ""
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                raw = ws.recv_text(timeout=remaining)
+                try:
+                    data = json.loads(raw)
+                except ValueError:
+                    continue
+                if data.get("id") != 1:
+                    continue
+                if "error" in data:
+                    return None
+                res = data.get("result")
+                target_id = str(res.get("targetId") or "") if isinstance(res, dict) else ""
+                break
+        finally:
+            ws.close()
+        if not target_id:
+            return None
+        for _ in range(10):
+            if (ws_url := find_target_ws(port, target_id, timeout=min(timeout, 5.0))):
+                return target_id, ws_url
+            time.sleep(0.1)
+    except (CDPError, OSError, ValueError):
+        return None
+    return None
+
+
+def create_tab(port: int, url: str, timeout: float = 15.0, *, background: bool = False) -> tuple[str, str]:
+    """Open a new Chromium tab via CDP and return ``(target_id, ws_url)``."""
+    if background and (hit := _create_background_tab(port, url, timeout)):
+        return hit
     quoted = urllib.parse.quote(url, safe=":/?&=%#+-,._~")
     last_err: Exception | None = None
     for method in ("PUT", "GET"):
@@ -341,24 +388,42 @@ class CDPSession:
         except CDPError:
             return False
 
-    def minimize_window(self) -> bool:
+    def _move_to_bottom_left_if_top_left(self, wid: int, bounds: dict, work_area: tuple[int, int, int, int] | None) -> None:
+        if not work_area or bounds.get("windowState") not in (None, "normal"):
+            return
+        wa_left, wa_top, _wa_right, wa_bottom = work_area
+        cur_left, cur_top = bounds.get("left"), bounds.get("top")
+        if cur_left is None or cur_top is None or cur_left > wa_left + 16 or cur_top > wa_top + 16:
+            return
+        height = int(bounds.get("height") or 600)
+        new_top = max(int(wa_top), int(wa_bottom) - max(1, height))
+        if int(cur_left) == int(wa_left) and int(cur_top) == new_top:
+            return
+        self.send("Browser.setWindowBounds", {"windowId": wid, "bounds": {"left": int(wa_left), "top": new_top}}, timeout=5.0, retry=False)
+
+    def minimize_window(self, *, work_area: tuple[int, int, int, int] | None = None) -> bool:
         try:
             info = self.send("Browser.getWindowForTarget", timeout=5.0, retry=False)
             wid = info.get("windowId") if isinstance(info, dict) else None
             bounds = info.get("bounds") if isinstance(info, dict) else None
-            if wid is not None and isinstance(bounds, dict) and bounds.get("windowState") != "minimized":
-                self.send("Browser.setWindowBounds", {"windowId": wid, "bounds": {"windowState": "minimized"}}, timeout=5.0, retry=False)
+            if wid is not None and isinstance(bounds, dict):
+                self._move_to_bottom_left_if_top_left(wid, bounds, work_area)
+                if bounds.get("windowState") != "minimized":
+                    self.send("Browser.setWindowBounds", {"windowId": wid, "bounds": {"windowState": "minimized"}}, timeout=5.0, retry=False)
             return True
         except CDPError:
             return False
 
-    def restore_window(self) -> bool:
+    def restore_window(self, *, work_area: tuple[int, int, int, int] | None = None) -> bool:
         try:
             info = self.send("Browser.getWindowForTarget", timeout=5.0, retry=False)
             wid = info.get("windowId") if isinstance(info, dict) else None
             bounds = info.get("bounds") if isinstance(info, dict) else None
-            if wid is not None and isinstance(bounds, dict) and bounds.get("windowState") == "minimized":
-                self.send("Browser.setWindowBounds", {"windowId": wid, "bounds": {"windowState": "normal"}}, timeout=5.0, retry=False)
+            if wid is not None and isinstance(bounds, dict):
+                if bounds.get("windowState") == "minimized":
+                    self.send("Browser.setWindowBounds", {"windowId": wid, "bounds": {"windowState": "normal"}}, timeout=5.0, retry=False)
+                    bounds = {**bounds, "windowState": "normal"}
+                self._move_to_bottom_left_if_top_left(wid, bounds, work_area)
             self.bring_to_front()
             return True
         except CDPError:

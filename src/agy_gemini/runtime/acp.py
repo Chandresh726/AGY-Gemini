@@ -14,6 +14,7 @@ import time
 import uuid
 
 from agy_gemini import VERSION
+from agy_gemini.browser import chrome
 from agy_gemini.core import config
 from agy_gemini.core.winplat import utf8_stdio
 from agy_gemini.mcp import client_proxy
@@ -842,6 +843,21 @@ def _ensure_server_running() -> bool:
     return commands.ensure_server_running()
 
 
+def _close_session_tabs(sid: str | None, session: Session | None) -> None:
+    """Close any idle Chrome tab(s) belonging to a closed, deleted, or settled ACP session."""
+    chat_url = (session.chat if session else "") or ""
+    if not chat_url and sid and valid_sid(str(sid)):
+        saved = config.read_json(config.SESS_DIR / f"{sid}.json", None)
+        if isinstance(saved, dict):
+            chat_url = str(saved.get("chat") or "")
+    if not chat_url:
+        return
+    try:
+        chrome.close_chat_tabs(chat_url, skip_targets=config.active_tab_targets())
+    except (OSError, ValueError):
+        pass
+
+
 async def handle(msg: dict) -> None:
     mid, method, p = msg.get("id"), msg.get("method"), msg.get("params") or {}
     if not isinstance(p, dict):
@@ -998,6 +1014,7 @@ async def handle(msg: dict) -> None:
             if (s := sessions.pop(sid, None)):
                 runner.cancel(s)
             client_proxy.unregister_bridge(str(sid or ""))
+            await asyncio.to_thread(_close_session_tabs, str(sid or ""), s)
             if method == "session/delete" and sid and valid_sid(sid):
                 if config.auto_delete_chats_enabled():
                     try:
@@ -1165,6 +1182,7 @@ async def _serve() -> None:
         for s in list(sessions.values()):
             runner.cancel(s)
             client_proxy.unregister_bridge(s.id)
+            _close_session_tabs(s.id, s)
         for fut in list(_pending_client_calls.values()):
             if not fut.done():
                 fut.cancel()

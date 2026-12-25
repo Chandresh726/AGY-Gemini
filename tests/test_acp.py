@@ -559,6 +559,22 @@ class TestACP(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_acp_session_close_and_delete_close_chrome_tabs(self) -> None:
+        chat_url = "https://gemini.google.com/app/abcdef1234567890"
+        s = runner.Session(id="agyg-close1", cwd=str(self.ws), chat=chat_url)
+        s.save()
+        acp.sessions[s.id] = s
+        with mock.patch.object(acp, "send", new=mock.AsyncMock()), \
+             mock.patch.object(config, "mark_session_cancelled"), \
+             mock.patch.object(config, "active_tab_targets", return_value={"T-ACTIVE"}), \
+             mock.patch.object(acp.chrome, "close_chat_tabs", return_value=1) as m_close:
+            asyncio.run(acp.handle({"id": 1, "method": "session/close", "params": {"sessionId": s.id}}))
+            m_close.assert_called_once_with(chat_url, skip_targets={"T-ACTIVE"})
+            m_close.reset_mock()
+            # session/delete also finds saved chat URL even after session was popped from memory.
+            asyncio.run(acp.handle({"id": 2, "method": "session/delete", "params": {"sessionId": s.id}}))
+            m_close.assert_called_once_with(chat_url, skip_targets={"T-ACTIVE"})
+
     def test_acp_slash_commands_registry_status_and_usage_interception(self) -> None:
         advertised = commands.available_commands_payload()
         names = [c["name"] for c in advertised]

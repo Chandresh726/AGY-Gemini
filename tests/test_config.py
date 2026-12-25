@@ -315,8 +315,9 @@ class TestConfigAndWinplat(unittest.TestCase):
         self.assertEqual(doc_map["AGY_GEMINI_MAX_CONCURRENT"], "5")
         self.assertEqual(doc_map["AGY_GEMINI_NEW_TAB_COOLDOWN"], "6.0")
 
-        # _launch_browser uses SW_SHOWMINNOACTIVE + CDP minimize_window() + anti-throttling flags by default,
+        # _launch_browser uses SW_SHOWMINNOACTIVE + CDP minimize_window() + bottom-left position + anti-throttling flags by default,
         # omits SW_SHOWMINNOACTIVE & minimize_window() when visible=True, and never passes bogus --start-minimized.
+        self.assertEqual(chrome.winplat.bottom_left_window_position(800, 600, area=(0, 0, 1920, 1040)), (0, 440))
         for vis, expect_min in ((None, True), (True, False)):
             launched: list[tuple[list[str], dict]] = []
             with mock.patch.object(chrome, "browser_binary", return_value="chrome.exe"), \
@@ -327,12 +328,15 @@ class TestConfigAndWinplat(unittest.TestCase):
                  mock.patch.object(chrome.config, "BROWSER_PID", self.tmp / "browser.pid"), \
                  mock.patch.object(chrome, "cdp_up", return_value=True), \
                  mock.patch.object(chrome, "minimize_window", return_value=True) as m_min, \
+                 mock.patch.object(chrome.winplat, "work_area", return_value=(0, 0, 1920, 1040)), \
                  mock.patch.object(chrome.winplat, "popen_detached", side_effect=lambda cmd, **kw: launched.append((cmd, kw)) or mock.Mock(pid=1234)):
                 chrome._launch_browser(visible=vis)
             self.assertEqual(len(launched), 1)
             cmd, kw = launched[0]
             self.assertNotIn("--headless", cmd)
             self.assertNotIn("--start-minimized", cmd)
+            self.assertIn("--window-position=0,440", cmd)
+            self.assertIn("--window-size=800,600", cmd)
             self.assertIn("--disable-backgrounding-occluded-windows", cmd)
             self.assertIn("--disable-renderer-backgrounding", cmd)
             self.assertIn("--disable-background-timer-throttling", cmd)

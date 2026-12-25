@@ -147,25 +147,54 @@ def close_cdp_target(target_id: str, port: int | None = None) -> None:
         cdp.close_tab(port if port is not None else config.cdp_port(), target_id, timeout=2.5)
 
 
-def close_chat_tabs(chat_url: str | None) -> int:
+def forget_session_tab(chat_url: str | None) -> None:
+    cid = conversation_id(chat_url or "") or (chat_url or "").strip()
+    if not cid:
+        return
+    try:
+        with config.file_lock(config.SESSION_TABS_FILE.with_suffix(".lock")):
+            tabs = read_session_tabs()
+            if cid in tabs:
+                tabs.pop(cid, None)
+                write_session_tabs(tabs)
+    except (OSError, TimeoutError, ValueError):
+        pass
+
+
+def close_chat_tabs(chat_url: str | None, *, skip_targets: set[str] | None = None) -> int:
     wanted = conversation_id(chat_url or "")
     if not wanted:
         return 0
+    skip = skip_targets or set()
     hits = [t for t in cdp_pages() if conversation_id(str(t.get("url") or "")) == wanted]
+    closed = 0
+    kept_protected = False
     for t in hits:
-        close_cdp_target(str(t.get("id") or ""))
-    return len(hits)
+        tid = str(t.get("id") or "")
+        if tid and tid in skip:
+            kept_protected = True
+            continue
+        close_cdp_target(tid)
+        closed += 1
+    if not kept_protected:
+        forget_session_tab(wanted)
+    return closed
 
 
 def open_tab(url: str, session: str = "agyg-open", timeout: int = 30) -> subprocess.CompletedProcess:
     try:
-        tid, _ = cdp.create_tab(config.cdp_port(), url, timeout=float(timeout))
+        stay_min = _window_should_stay_minimized()
+        tid, _ = cdp.create_tab(config.cdp_port(), url, timeout=float(timeout), background=stay_min)
+        if stay_min:
+            minimize_window(tid)
         return subprocess.CompletedProcess(["cdp", "tab", "new", url], 0, tid, "")
     except cdp.CDPError as exc:
         return subprocess.CompletedProcess(["cdp", "tab", "new", url], 1, "", str(exc))
 
 
 _EXPLICIT_WINDOW_FLAGS = frozenset({"--start-maximized", "--start-fullscreen", "--kiosk"})
+_DEFAULT_WINDOW_WIDTH = 800
+_DEFAULT_WINDOW_HEIGHT = 600
 
 
 def _window_should_stay_minimized() -> bool:
@@ -175,6 +204,13 @@ def _window_should_stay_minimized() -> bool:
         return False
     arg_flags = {a.split("=", 1)[0] for a in browser_args()}
     return not bool(arg_flags & _EXPLICIT_WINDOW_FLAGS)
+
+
+def _auto_window_work_area() -> tuple[int, int, int, int] | None:
+    arg_flags = {a.split("=", 1)[0] for a in browser_args()}
+    if "--window-position" in arg_flags or bool(arg_flags & _EXPLICIT_WINDOW_FLAGS):
+        return None
+    return winplat.work_area()
 
 
 def _with_target_session(target_id: str, action) -> bool:
@@ -198,11 +234,13 @@ def _with_target_session(target_id: str, action) -> bool:
 
 
 def restore_window(target_id: str = "") -> bool:
-    return _with_target_session(target_id, lambda sess: sess.restore_window())
+    wa = _auto_window_work_area()
+    return _with_target_session(target_id, lambda sess: sess.restore_window(work_area=wa))
 
 
 def minimize_window(target_id: str = "") -> bool:
-    ok = _with_target_session(target_id, lambda sess: sess.minimize_window())
+    wa = _auto_window_work_area()
+    ok = _with_target_session(target_id, lambda sess: sess.minimize_window(work_area=wa))
     pid = config.read_pid(config.BROWSER_PID) if config.BROWSER_PID.exists() else None
     if pid and winplat.pid_alive(pid):
         if winplat.minimize_pid_windows(pid) > 0:
@@ -244,6 +282,11 @@ def _launch_browser(*, visible: bool | None) -> None:
         args.append("--headless")
     else:
         start_minimized = visible is None and not bool(arg_flags & _EXPLICIT_WINDOW_FLAGS)
+        if "--window-position" not in arg_flags and not bool(arg_flags & _EXPLICIT_WINDOW_FLAGS):
+            if (pos := winplat.bottom_left_window_position(_DEFAULT_WINDOW_WIDTH, _DEFAULT_WINDOW_HEIGHT)):
+                args.append(f"--window-position={pos[0]},{pos[1]}")
+                if "--window-size" not in arg_flags:
+                    args.append(f"--window-size={_DEFAULT_WINDOW_WIDTH},{_DEFAULT_WINDOW_HEIGHT}")
         for flag in (
             "--disable-backgrounding-occluded-windows",
             "--disable-renderer-backgrounding",
@@ -354,13 +397,16 @@ class Browser:
                 url = args[2] if len(args) >= 3 else "about:blank"
                 if self._cdp is not None:
                     self._cdp.close(close_target=False)
-                tid, ws = cdp.create_tab(self.port, url, timeout=min(float(timeout), 20.0))
+                stay_min = _window_should_stay_minimized()
+                tid, ws = cdp.create_tab(self.port, url, timeout=min(float(timeout), 20.0), background=stay_min)
                 try:
                     self._cdp = cdp.CDPSession(self.port, tid, ws, timeout=min(float(timeout), 20.0))
                 except Exception:
                     cdp.close_tab(self.port, tid)
                     raise
                 self.target_id = tid
+                if stay_min:
+                    minimize_window(tid)
                 return ""
             if args[1] == "close":
                 self.close(close_target=True)
@@ -690,7 +736,9 @@ def record_session_tab(chat_url: str, target_id: str) -> None:
 
 def prune_idle_tabs() -> None:
     pid = config.read_pid(config.BROWSER_PID)
-    if not pid or not winplat.pid_alive(pid) or not running_headless():
+    if not pid or not winplat.pid_alive(pid):
+        return
+    if (config.CACHE_DIR / "verify-visible.flag").exists():
         return
     protected = config.active_tab_targets()
     try:

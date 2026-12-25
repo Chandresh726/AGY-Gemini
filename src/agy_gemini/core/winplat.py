@@ -177,6 +177,30 @@ def popen_detached(argv: list[str] | str, *, stdout=None, stderr=None, stdin=Non
     )
 
 
+def work_area() -> tuple[int, int, int, int] | None:
+    """Return the primary monitor work area ``(left, top, right, bottom)`` excluding the taskbar."""
+    if not IS_WINDOWS or _user32 is None:
+        return None
+    rect = wt.RECT()
+    try:
+        if not _user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):  # SPI_GETWORKAREA
+            return None
+    except OSError:
+        return None
+    return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+
+
+def bottom_left_window_position(width: int = 800, height: int = 600,
+                                area: tuple[int, int, int, int] | None = None) -> tuple[int, int] | None:
+    """Compute ``(left, top)`` placing a ``width x height`` window at the bottom-left of the work area."""
+    del width
+    wa = area if area is not None else work_area()
+    if not wa:
+        return None
+    left, top, _right, bottom = wa
+    return int(left), max(int(top), int(bottom) - max(1, int(height)))
+
+
 def minimize_pid_windows(pid: int) -> int:
     """Minimize visible, non-minimized top-level windows owned by ``pid`` without stealing focus."""
     if not IS_WINDOWS or not pid or pid <= 0 or _user32 is None or _WNDENUMPROC is None:
