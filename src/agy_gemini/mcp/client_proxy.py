@@ -452,6 +452,39 @@ def is_native_client_server(server_name: str, client_kind: str) -> bool:
     return srv == ck or srv.startswith(ck + "-") or ck.startswith(srv + "-")
 
 
+def parse_direct_servers(raw: str | None) -> tuple[str, set[str]]:
+    """Parse ``PROXY_DIRECT_SERVERS`` into ``(mode, normalized_names)``."""
+    val = str(raw or "").strip()
+    if not val or val.lower() == "auto":
+        return "auto", set()
+    low = val.lower()
+    if low in ("*", "all"):
+        return "all", set()
+    if low in ("none", "0", "false"):
+        return "none", set()
+    names = {_norm_id(part) for part in val.split(",") if part.strip()}
+    return ("list", names) if names else ("auto", set())
+
+
+def is_direct_server(
+    server_name: str, *, mode: str, direct_names: set[str],
+    client_kinds: set[str] | None = None, native: bool | None = None,
+) -> bool:
+    """Return True when ``server_name`` should be flattened onto top-level tools instead of deferred."""
+    if mode == "all":
+        return True
+    if mode == "none":
+        return False
+    srv = str(server_name or "").strip()
+    if mode == "list":
+        return _norm_id(srv) in direct_names
+    if isinstance(native, bool):
+        return native
+    if client_kinds:
+        return any(is_native_client_server(srv, ck) for ck in client_kinds)
+    return True
+
+
 def _server_transport(srv: dict[str, Any]) -> str:
     stype = str(srv.get("type") or "").strip().lower()
     if stype:

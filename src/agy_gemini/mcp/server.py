@@ -58,20 +58,7 @@ SCOPE = "workspace"
 ACCESS_TTL, REFRESH_TTL, MAX_OUTPUT = 7 * 24 * 3600, 30 * 24 * 3600, 30_000
 
 
-def _parse_direct_servers(raw: str | None) -> tuple[str, set[str]]:
-    val = str(raw or "").strip()
-    if not val or val.lower() == "auto":
-        return "auto", set()
-    low = val.lower()
-    if low in ("*", "all"):
-        return "all", set()
-    if low in ("none", "0", "false"):
-        return "none", set()
-    names = {client_proxy._norm_id(part) for part in val.split(",") if part.strip()}
-    return ("list", names) if names else ("auto", set())
-
-
-PROXY_DIRECT_MODE, PROXY_DIRECT_SERVERS = _parse_direct_servers(_EFFECTIVE_ENV.get("PROXY_DIRECT_SERVERS"))
+PROXY_DIRECT_MODE, PROXY_DIRECT_SERVERS = client_proxy.parse_direct_servers(_EFFECTIVE_ENV.get("PROXY_DIRECT_SERVERS"))
 
 client_proxy.BRIDGES_FILE = STATE_DIR / "client-bridges.json"
 client_proxy.BRIDGES_LOCK = STATE_DIR / "client-bridges.lock"
@@ -263,19 +250,14 @@ def _with_session_id_param(tool: MCPTool) -> MCPTool:
 
 
 def _should_expose_direct(item: dict, *, client_kinds: set[str]) -> bool:
-    if PROXY_DIRECT_MODE == "all":
-        return True
-    if PROXY_DIRECT_MODE == "none":
-        return False
-    srv = str(item.get("server") or "").strip()
-    if PROXY_DIRECT_MODE == "list":
-        return client_proxy._norm_id(srv) in PROXY_DIRECT_SERVERS
     native = item.get("native")
-    if isinstance(native, bool):
-        return native
-    if client_kinds:
-        return any(client_proxy.is_native_client_server(srv, ck) for ck in client_kinds)
-    return True
+    return client_proxy.is_direct_server(
+        str(item.get("server") or ""),
+        mode=PROXY_DIRECT_MODE,
+        direct_names=PROXY_DIRECT_SERVERS,
+        client_kinds=client_kinds,
+        native=native if isinstance(native, bool) else None,
+    )
 
 
 class ProxyMCPServer(MCPServer):

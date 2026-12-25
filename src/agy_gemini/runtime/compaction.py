@@ -35,7 +35,8 @@ _INJECTED_HISTORY_PREFIXES = (
     "This session is being continued in a fresh Gemini thread.",
     "(Prior turns, oldest first:",
 )
-_USER_REQUEST_BLOCK_RE = re.compile(r"<user_request\b[^>]*>(.*?)</user_request>", re.I | re.S)
+_USER_REQUEST_BLOCK_RE = re.compile(r"(?m)^[ \t]*<user_request\b[^>]*>(.*?)</user_request>[ \t]*$", re.I | re.S)
+_PAIRED_XML_TAG_RE = re.compile(r"<(?P<tag>[a-z][a-z0-9_-]*)\b[^>]*>.*?</(?P=tag)>", re.I | re.S)
 _LEADING_CLIENT_BLOCK_RE = re.compile(
     r"^\s*<(?P<tag>[a-z][a-z0-9_]*_instructions|runtime_info|pull_request_linking)\b[^>]*>.*?</(?P=tag)>\s*",
     re.I | re.S,
@@ -240,7 +241,7 @@ def split_client_instructions(text: str) -> tuple[str, str]:
         inner = m.group(1).strip()
         after = raw[m.end():].strip()
         wrapper = "\n\n".join(part for part in (before, after) if part)
-        if wrapper:
+        if wrapper and _PAIRED_XML_TAG_RE.search(wrapper):
             return wrapper, inner or raw
     blocks: list[str] = []
     rest = raw

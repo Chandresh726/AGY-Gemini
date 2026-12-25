@@ -571,6 +571,8 @@ class TestRunner(unittest.TestCase):
         self.assertIn("<pull_request_linking>", wrapper2)
         self.assertEqual(user_text2, "Fix bug")
         self.assertEqual(compaction.split_client_instructions("Plain prompt"), ("", "Plain prompt"))
+        prose_mention = "Please check how <user_request>foo</user_request> is parsed in compaction.py"
+        self.assertEqual(compaction.split_client_instructions(prose_mention), ("", prose_mention))
 
         # 3. strip_injected_history strips new preamble headers and read_turn_texts unwraps <user_request>.
         injected = (
@@ -607,6 +609,8 @@ class TestRunner(unittest.TestCase):
             self.assertEqual(runner._external_mcp_server_names(s), [])
         with mock.patch.dict(os.environ, {"PROXY_DIRECT_SERVERS": "none"}):
             self.assertEqual(runner._external_mcp_server_names(s), ["cloudflare", "neon", "t3-code"])
+        with mock.patch.dict(os.environ, {"PROXY_DIRECT_SERVERS": "t3_code,neon"}):
+            self.assertEqual(runner._external_mcp_server_names(s), ["cloudflare"])
 
         # 5. End-to-end _run stdin verification: Turn 1 captures client_instructions without duplicating,
         #    resumed turn skips preamble, and post-compaction fresh thread re-injects client_instructions + external MCPs.

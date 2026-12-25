@@ -964,15 +964,12 @@ def _external_mcp_server_names(session: Session) -> list[str]:
         return []
     from agy_gemini.mcp import client_proxy
 
-    raw_direct = str(os.environ.get("PROXY_DIRECT_SERVERS") or "auto").strip().lower()
-    if raw_direct in ("*", "all"):
+    raw_direct = config.effective_setting("PROXY_DIRECT_SERVERS", "auto")[0]
+    mode, direct_names = client_proxy.parse_direct_servers(raw_direct)
+    if mode == "all":
         return []
-    explicit_direct = (
-        set()
-        if raw_direct in ("", "auto", "none", "0", "false")
-        else {part.strip().lower() for part in raw_direct.split(",") if part.strip()}
-    )
-    use_auto = raw_direct in ("", "auto")
+    ck = str(session.client_kind or "").strip()
+    client_kinds = {ck} if ck else set()
     seen: set[str] = set()
     names: list[str] = []
     for entry in servers:
@@ -984,9 +981,7 @@ def _external_mcp_server_names(session: Session) -> list[str]:
         low = name.lower()
         if low in seen:
             continue
-        if use_auto and client_proxy.is_native_client_server(name, session.client_kind):
-            continue
-        if low in explicit_direct:
+        if client_proxy.is_direct_server(name, mode=mode, direct_names=direct_names, client_kinds=client_kinds):
             continue
         seen.add(low)
         names.append(name)
