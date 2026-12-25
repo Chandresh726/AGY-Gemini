@@ -545,6 +545,143 @@ class TestRunner(unittest.TestCase):
         self.assertFalse(acquired2)
         self.assertFalse(marker2.exists())
 
+    def test_client_instructions_external_mcp_preamble_and_server_instructions(self) -> None:
+        from agy_gemini.mcp import server as mcp_server
+        from agy_gemini.runtime import compaction
+
+        # 1. MCP _instructions() contains the lean coding-agent cues.
+        inst = mcp_server._instructions()
+        for token in ("report_progress", "update_plan", "ask_user", "mcp_search", "mcp_call", "submit_answer"):
+            self.assertIn(token, inst)
+
+        # 2. split_client_instructions handles <user_request>-wrapped and leading XML blocks.
+        wrapped = (
+            "<t3_code_instructions>\nMode: Default\n</t3_code_instructions>\n\n"
+            "<user_request>\nFix the build\n</user_request>\n\n"
+            "<runtime_info>T3 harness</runtime_info>"
+        )
+        wrapper, user_text = compaction.split_client_instructions(wrapped)
+        self.assertIn("<t3_code_instructions>", wrapper)
+        self.assertIn("<runtime_info>T3 harness</runtime_info>", wrapper)
+        self.assertEqual(user_text, "Fix the build")
+
+        lead_only = "<t3_code_instructions>Default</t3_code_instructions>\n<pull_request_linking>link</pull_request_linking>\nFix bug"
+        wrapper2, user_text2 = compaction.split_client_instructions(lead_only)
+        self.assertIn("<t3_code_instructions>", wrapper2)
+        self.assertIn("<pull_request_linking>", wrapper2)
+        self.assertEqual(user_text2, "Fix bug")
+        self.assertEqual(compaction.split_client_instructions("Plain prompt"), ("", "Plain prompt"))
+
+        # 3. strip_injected_history strips new preamble headers and read_turn_texts unwraps <user_request>.
+        injected = (
+            "[Client Instructions]\n<t3_code_instructions>Default</t3_code_instructions>\n\n"
+            "[Attached External MCP Servers]\nAvailable via mcp_search / mcp_call: cloudflare, neon\n\n"
+            "[Current User Request]\nActual follow-up"
+        )
+        self.assertEqual(compaction.strip_injected_history(injected), "Actual follow-up")
+        d = self.ws / config.STATE_FOLDER
+        (d / "questions").mkdir(parents=True, exist_ok=True)
+        (d / "answers").mkdir(parents=True, exist_ok=True)
+        (d / "questions" / "q1.md").write_text(
+            "[Attached External MCP Servers]\nAvailable via mcp_search / mcp_call: neon\n\n[Current User Request]\n" + wrapped,
+            encoding="utf-8",
+        )
+        (d / "answers" / "q1.md").write_text("Done.", encoding="utf-8")
+        self.assertEqual(compaction.read_turn_texts(d, "q1"), ("Fix the build", "Done."))
+
+        # 4. _external_mcp_server_names filters out native client servers and honors PROXY_DIRECT_SERVERS.
+        s = runner.Session(
+            id="agyg-inst-1",
+            cwd=str(self.ws),
+            client_kind="t3",
+            mcp_servers=[
+                {"name": "t3-code", "url": "http://127.0.0.1:9000/mcp"},
+                {"name": "neon", "url": "https://mcp.neon.tech/mcp"},
+                {"name": "cloudflare", "url": "https://docs.mcp.cloudflare.com/mcp"},
+            ],
+        )
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PROXY_DIRECT_SERVERS", None)
+            self.assertEqual(runner._external_mcp_server_names(s), ["cloudflare", "neon"])
+        with mock.patch.dict(os.environ, {"PROXY_DIRECT_SERVERS": "all"}):
+            self.assertEqual(runner._external_mcp_server_names(s), [])
+        with mock.patch.dict(os.environ, {"PROXY_DIRECT_SERVERS": "none"}):
+            self.assertEqual(runner._external_mcp_server_names(s), ["cloudflare", "neon", "t3-code"])
+
+        # 5. End-to-end _run stdin verification: Turn 1 captures client_instructions without duplicating,
+        #    resumed turn skips preamble, and post-compaction fresh thread re-injects client_instructions + external MCPs.
+        captured: list[str] = []
+
+        class _FakeStdin:
+            def __init__(self) -> None:
+                self.buf = bytearray()
+
+            def write(self, data: bytes) -> None:
+                self.buf.extend(data)
+
+            async def drain(self) -> None:
+                return None
+
+            def close(self) -> None:
+                captured.append(self.buf.decode("utf-8"))
+
+        class _FakeStream:
+            async def readline(self) -> bytes:
+                return b""
+
+            async def read(self) -> bytes:
+                return b"OK\n"
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.stdin = _FakeStdin()
+                self.stdout = _FakeStream()
+                self.stderr = _FakeStream()
+                self.returncode = 0
+                self.pid = 12345
+
+            async def wait(self) -> int:
+                return 0
+
+        async def _fake_exec(*_a, **_kw):
+            return _FakeProc()
+
+        async def _fake_tail(*_a, **_kw):
+            return None
+
+        with mock.patch.object(runner.asyncio, "create_subprocess_exec", side_effect=_fake_exec), \
+             mock.patch.object(runner, "tail_activity", side_effect=_fake_tail):
+            # Turn 1 (fresh thread with inline client instructions):
+            asyncio.run(runner._run(s, ["fake"], 0, wrapped, "0", RecordingSink(), persistent_chat=True, resume=None))
+            self.assertIn("<t3_code_instructions>", s.client_instructions)
+            self.assertIn("[Attached External MCP Servers]\nAvailable via mcp_search / mcp_call: cloudflare, neon", captured[-1])
+            self.assertNotIn("[Client Instructions]", captured[-1])
+            self.assertEqual(captured[-1].count("<t3_code_instructions>"), 1)
+
+            # Session save/load preserves client_instructions on disk.
+            s.save()
+            reloaded = runner.Session.load(s.id, str(self.ws))
+            self.assertEqual(reloaded.client_instructions, s.client_instructions)
+
+            # Resumed turn sends only raw prompt (no preamble).
+            asyncio.run(runner._run(s, ["fake"], 0, "Next step", "0", RecordingSink(), persistent_chat=True, resume="https://gemini.google.com/app/aaa"))
+            self.assertEqual(captured[-1], "Next step")
+
+            # Post-compaction fresh thread re-injects [Client Instructions] + [Attached External MCP Servers] + [Compacted Session Context].
+            compaction.checkpoint_path(str(self.ws), s.id).parent.mkdir(parents=True, exist_ok=True)
+            compaction.checkpoint_path(str(self.ws), s.id).write_text("## Completed Work\nDid step 1.", encoding="utf-8")
+            s.started = True
+            s.chat = None
+            s.compacted_at = "2026-12-25T12:00:00+00:00"
+            s.compacted_through_qid = "q1"
+            asyncio.run(runner._run(s, ["fake"], 0, "Continue after compact", "0", RecordingSink(), persistent_chat=True, resume=None))
+            post_compact = captured[-1]
+            self.assertIn("[Client Instructions]\n<t3_code_instructions>", post_compact)
+            self.assertIn("<runtime_info>T3 harness</runtime_info>", post_compact)
+            self.assertIn("[Attached External MCP Servers]\nAvailable via mcp_search / mcp_call: cloudflare, neon", post_compact)
+            self.assertIn("[Compacted Session Context]\n## Completed Work\nDid step 1.", post_compact)
+            self.assertTrue(post_compact.endswith("[Current User Request]\nContinue after compact"))
+
 
 if __name__ == "__main__":
     unittest.main()

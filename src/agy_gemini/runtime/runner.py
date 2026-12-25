@@ -35,7 +35,8 @@ SAVED = (
     "cwd", "mode", "model", "thought_level", "started", "chat", "chat_account", "chat_mode",
     "qids", "pinned_qids", "plan", "chat_turns", "chat_est_tokens", "chat_tool_calls",
     "chat_dom_chars", "last_turn_ts", "prior_chats", "title",
-    "reset_through_qid", "compacted_through_qid", "compacted_at", "compact_failures", "system_prompt",
+    "reset_through_qid", "compacted_through_qid", "compacted_at", "compact_failures",
+    "system_prompt", "client_instructions",
 )
 HISTORY_KEEP = 6
 COMPACTED_RECENT_KEEP = 3
@@ -190,6 +191,7 @@ class Session:
     compacted_at: str = ""
     compact_failures: int = 0
     system_prompt: str = ""
+    client_instructions: str = ""
     client_kind: str = "generic"
     mcp_servers: list[dict] = field(default_factory=list)
     proc: asyncio.subprocess.Process | None = field(default=None, init=False, repr=False)
@@ -237,6 +239,7 @@ class Session:
         self.compacted_at = str(self.compacted_at or "")
         self.compact_failures = max(0, int(self.compact_failures or 0))
         self.system_prompt = str(self.system_prompt or "")
+        self.client_instructions = str(self.client_instructions or "")
         self.client_kind = str(self.client_kind or "generic")
         self.mcp_servers = list(self.mcp_servers or [])
 
@@ -279,6 +282,7 @@ class Session:
             compacted_at=str(data.get("compacted_at") or ""),
             compact_failures=int(data.get("compact_failures") or 0),
             system_prompt=str(data.get("system_prompt") or ""),
+            client_instructions=str(data.get("client_instructions") or ""),
         )
 
 
@@ -953,6 +957,42 @@ async def run_turn(
             _spawn_bg(coro) if defer_housekeeping else await coro
 
 
+def _external_mcp_server_names(session: Session) -> list[str]:
+    """Return sorted external (deferred) MCP server names attached to ``session``."""
+    servers = session.mcp_servers or []
+    if not servers:
+        return []
+    from agy_gemini.mcp import client_proxy
+
+    raw_direct = str(os.environ.get("PROXY_DIRECT_SERVERS") or "auto").strip().lower()
+    if raw_direct in ("*", "all"):
+        return []
+    explicit_direct = (
+        set()
+        if raw_direct in ("", "auto", "none", "0", "false")
+        else {part.strip().lower() for part in raw_direct.split(",") if part.strip()}
+    )
+    use_auto = raw_direct in ("", "auto")
+    seen: set[str] = set()
+    names: list[str] = []
+    for entry in servers:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            continue
+        low = name.lower()
+        if low in seen:
+            continue
+        if use_auto and client_proxy.is_native_client_server(name, session.client_kind):
+            continue
+        if low in explicit_direct:
+            continue
+        seen.add(low)
+        names.append(name)
+    return sorted(names, key=str.lower)
+
+
 async def _run(session: Session, argv: list[str], start: int, text: str, window: str, sink: Sink, *,
                persistent_chat: bool, resume: str | None, skip_history: bool = False,
                defer_failure: bool = False, defer_housekeeping: bool = False, skip_local_health: bool = False,
@@ -974,11 +1014,27 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     saved_chat = session.chat
     prior_cid = chrome.conversation_id(saved_chat or "")
     session.chat = None if (window == "0" or internal) else session.chat
+    extracted_client_inst = ""
+    if not internal:
+        extracted_client_inst, _ = compaction.split_client_instructions(text)
+        if extracted_client_inst:
+            session.client_instructions = extracted_client_inst[:65536]
     need_lead = session.started and not resume and not skip_history and (window == "0" or (not saved_chat and bool(session.compacted_at)))
     lead = "" if internal else (history_note(session) if need_lead else "")
-    if not internal and not resume and session.system_prompt.strip():
-        sys_block = f"[System Instructions]\n{session.system_prompt.strip()}\n\n"
-        lead = f"{sys_block}{lead}" if lead else f"{sys_block}{compaction.USER_PROMPT_MARKER}\n"
+    if not internal and not resume:
+        preamble: list[str] = []
+        if session.system_prompt.strip():
+            preamble.append(f"[System Instructions]\n{session.system_prompt.strip()}")
+        if not extracted_client_inst and session.client_instructions.strip():
+            preamble.append(f"[Client Instructions]\n{session.client_instructions.strip()}")
+        if (ext_servers := _external_mcp_server_names(session)):
+            preamble.append(
+                "[Attached External MCP Servers]\n"
+                f"Available via mcp_search / mcp_call: {', '.join(ext_servers)}"
+            )
+        if preamble:
+            pre_block = "\n\n".join(preamble) + "\n\n"
+            lead = f"{pre_block}{lead}" if lead else f"{pre_block}{compaction.USER_PROMPT_MARKER}\n"
     attachments = 0 if internal else len(re.findall(r'\[Attached (?:image|audio|media|file) "', text))
     live_usage_ctx: dict[str, int] | None = None
     if not internal:

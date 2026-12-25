@@ -158,17 +158,22 @@ provider = oauth.Provider(STATE_DIR / "oauth.json", public_url=PUBLIC_URL, acces
 
 
 def _instructions() -> str:
-    bridge_help = (
-        'Deliver final answers for [qN | ...] prompts with submit_answer(project="<project>", question_id="<qN>", answer="<Markdown>"). '
-        "Pass session_id=<id> (or agy_session_id when a tool already defines session_id) when sid: <id> appears in the prompt header. "
-        "Use mcp_search and mcp_call to discover and invoke tools from attached external MCP servers. "
-        f"Leave {config.STATE_FOLDER} untouched."
-    )
     if FULL:
-        return "Full-access Windows workspace. Pass cwd=<project> or absolute paths (relative paths without cwd resolve against the user's home directory). " + bridge_help
-    extra_roots = [p for p, _ in _sandbox_roots()[1:]]
-    roots_note = f"{SANDBOX_PATH} (plus {', '.join(extra_roots)})" if extra_roots else SANDBOX_PATH
-    return f"Sandboxed Windows workspace at {roots_note} ({'network on' if ALLOW_NETWORK else 'no network'}). " + bridge_help
+        lead = "Coding agent connected to a full-access Windows workspace via AGY-Gemini."
+    else:
+        extra_roots = [p for p, _ in _sandbox_roots()[1:]]
+        roots_note = f"{SANDBOX_PATH} (plus {', '.join(extra_roots)})" if extra_roots else SANDBOX_PATH
+        lead = f"Coding agent connected to a sandboxed Windows workspace at {roots_note} ({'network on' if ALLOW_NETWORK else 'no network'}) via AGY-Gemini."
+    return (
+        f"{lead} "
+        "Pass cwd=<project> or absolute paths (relative paths without cwd resolve against the user's home directory), "
+        "and pass session_id=<id> (or agy_session_id when a tool already defines session_id) whenever sid: <id> appears in the prompt header. "
+        f"Leave {config.STATE_FOLDER} untouched.\n\n"
+        "Use workspace tools (read_file, edit_file, write_file, search, glob, run_command) to inspect, edit, and verify changes. "
+        "For multi-step work, call report_progress at key milestones, use update_plan to track steps, and use ask_user only when blocked on a user decision. "
+        "When a task involves an attached external MCP server listed in session context, use mcp_search and mcp_call.\n\n"
+        'Deliver final answers for [qN | ...] prompts with submit_answer(project="<project>", question_id="<qN>", answer="<Markdown>").'
+    )
 
 
 _RAW_OUTPUT_MAX = 16_000

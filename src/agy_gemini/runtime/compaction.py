@@ -29,8 +29,16 @@ TRANSCRIPT_CHAR_BUDGET = 24_000
 MIN_SUMMARY_CHARS = 20
 USER_PROMPT_MARKER = "[Current User Request]"
 _INJECTED_HISTORY_PREFIXES = (
+    "[System Instructions]",
+    "[Client Instructions]",
+    "[Attached External MCP Servers]",
     "This session is being continued in a fresh Gemini thread.",
     "(Prior turns, oldest first:",
+)
+_USER_REQUEST_BLOCK_RE = re.compile(r"<user_request\b[^>]*>(.*?)</user_request>", re.I | re.S)
+_LEADING_CLIENT_BLOCK_RE = re.compile(
+    r"^\s*<(?P<tag>[a-z][a-z0-9_]*_instructions|runtime_info|pull_request_linking)\b[^>]*>.*?</(?P=tag)>\s*",
+    re.I | re.S,
 )
 
 # Hybrid context-pressure estimation constants (calibrated to approximate actual Gemini context).
@@ -215,6 +223,35 @@ def format_pressure_line(pressure: ContextPressure) -> str:
     return f"`{pressure.percent}%` ({pressure.zone}{soft_note}) — " + " | ".join(parts)
 
 
+def split_client_instructions(text: str) -> tuple[str, str]:
+    """Extract inline ACP client instruction blocks from a user prompt.
+
+    Supports both ``<user_request>...</user_request>`` wrapped prompts (with surrounding
+    client instruction blocks) and leading XML instruction blocks (e.g.
+    ``<*_instructions>``, ``<runtime_info>``, ``<pull_request_linking>``).
+    Returns ``(client_instructions, user_text)``; returns ``("", text)`` when absent.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return "", ""
+    m = _USER_REQUEST_BLOCK_RE.search(raw)
+    if m:
+        before = raw[:m.start()].strip()
+        inner = m.group(1).strip()
+        after = raw[m.end():].strip()
+        wrapper = "\n\n".join(part for part in (before, after) if part)
+        if wrapper:
+            return wrapper, inner or raw
+    blocks: list[str] = []
+    rest = raw
+    while (lm := _LEADING_CLIENT_BLOCK_RE.match(rest)):
+        blocks.append(lm.group(0).strip())
+        rest = rest[lm.end():]
+    if blocks:
+        return "\n\n".join(blocks), rest.strip() or raw
+    return "", raw
+
+
 def strip_injected_history(text: str) -> str:
     """Remove leading injected rollover context from a saved questions/{qid}.md payload."""
     cleaned = (text or "").strip()
@@ -234,6 +271,8 @@ def read_turn_texts(state_dir: Path, qid: str) -> tuple[str, str]:
     qp, ap = state_dir / "questions" / f"{qid}.md", state_dir / "answers" / f"{qid}.md"
     try:
         q_text = strip_injected_history(qp.read_text(encoding="utf-8", errors="replace")) if qp.is_file() else ""
+        if q_text:
+            _, q_text = split_client_instructions(q_text)
         a_text = ap.read_text(encoding="utf-8", errors="replace").strip() if ap.is_file() else ""
     except OSError:
         return "", ""
