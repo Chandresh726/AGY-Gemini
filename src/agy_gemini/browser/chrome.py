@@ -166,27 +166,34 @@ def close_chat_tabs(chat_url: str | None, *, skip_targets: set[str] | None = Non
     if not wanted:
         return 0
     skip = skip_targets or set()
-    hits = [t for t in cdp_pages() if conversation_id(str(t.get("url") or "")) == wanted]
-    closed = 0
+    all_pages = cdp_pages()
+    hits = [t for t in all_pages if conversation_id(str(t.get("url") or "")) == wanted]
+    to_close: list[str] = []
     kept_protected = False
     for t in hits:
         tid = str(t.get("id") or "")
         if tid and tid in skip:
             kept_protected = True
             continue
+        if tid:
+            to_close.append(tid)
+    if to_close and len(all_pages) - len(to_close) < 1:
+        # Never close the last remaining tab in Chrome (closing it exits the browser process).
+        try:
+            cdp.create_tab(config.cdp_port(), "about:blank", timeout=5.0)
+        except cdp.CDPError:
+            to_close = to_close[:-1]
+            kept_protected = True
+    for tid in to_close:
         close_cdp_target(tid)
-        closed += 1
     if not kept_protected:
         forget_session_tab(wanted)
-    return closed
+    return len(to_close)
 
 
 def open_tab(url: str, session: str = "agyg-open", timeout: int = 30) -> subprocess.CompletedProcess:
     try:
-        stay_min = _window_should_stay_minimized()
-        tid, _ = cdp.create_tab(config.cdp_port(), url, timeout=float(timeout), background=stay_min)
-        if stay_min:
-            minimize_window(tid)
+        tid, _ = cdp.create_tab(config.cdp_port(), url, timeout=float(timeout))
         return subprocess.CompletedProcess(["cdp", "tab", "new", url], 0, tid, "")
     except cdp.CDPError as exc:
         return subprocess.CompletedProcess(["cdp", "tab", "new", url], 1, "", str(exc))
@@ -238,6 +245,11 @@ def restore_window(target_id: str = "") -> bool:
     return _with_target_session(target_id, lambda sess: sess.restore_window(work_area=wa))
 
 
+def position_window_bottom_left(target_id: str = "") -> bool:
+    wa = _auto_window_work_area()
+    return _with_target_session(target_id, lambda sess: sess.position_window_bottom_left(work_area=wa))
+
+
 def minimize_window(target_id: str = "") -> bool:
     wa = _auto_window_work_area()
     ok = _with_target_session(target_id, lambda sess: sess.minimize_window(work_area=wa))
@@ -250,19 +262,20 @@ def minimize_window(target_id: str = "") -> bool:
 
 # ---------------------------------------------------------------- Chromium lifecycle
 def ensure_browser(*, visible: bool | None = None) -> None:
+    verifying = (config.CACHE_DIR / "verify-visible.flag").exists()
     if cdp_up():
         if visible is True:
             restore_window()
-        elif visible is None and _window_should_stay_minimized():
-            minimize_window()
+        elif visible is None and not config.headless_browser_enabled() and not verifying:
+            position_window_bottom_left()
         return
     with config.file_lock(config.CACHE_DIR / "browser-start.lock"):
         if not cdp_up():
             _launch_browser(visible=visible)
         elif visible is True:
             restore_window()
-        elif visible is None and _window_should_stay_minimized():
-            minimize_window()
+        elif visible is None and not config.headless_browser_enabled() and not (config.CACHE_DIR / "verify-visible.flag").exists():
+            position_window_bottom_left()
 
 
 def _launch_browser(*, visible: bool | None) -> None:
@@ -277,11 +290,11 @@ def _launch_browser(*, visible: bool | None) -> None:
     headless = config.headless_browser_enabled() if visible is None else not visible
     args = [a for a in browser_args() if a.split("=", 1)[0] != "--headless"]
     arg_flags = {a.split("=", 1)[0] for a in args}
-    start_minimized = False
+    no_activate = False
     if headless:
         args.append("--headless")
     else:
-        start_minimized = visible is None and not bool(arg_flags & _EXPLICIT_WINDOW_FLAGS)
+        no_activate = visible is None and not bool(arg_flags & _EXPLICIT_WINDOW_FLAGS)
         if "--window-position" not in arg_flags and not bool(arg_flags & _EXPLICIT_WINDOW_FLAGS):
             if (pos := winplat.bottom_left_window_position(_DEFAULT_WINDOW_WIDTH, _DEFAULT_WINDOW_HEIGHT)):
                 args.append(f"--window-position={pos[0]},{pos[1]}")
@@ -303,7 +316,7 @@ def _launch_browser(*, visible: bool | None) -> None:
              "--no-first-run", "--no-default-browser-check", *args, "about:blank"],
             stdout=subprocess.DEVNULL, stderr=log_fd, stdin=subprocess.DEVNULL, env=browser_env(),
             hide_window=headless,
-            show_window=winplat.SW_SHOWMINNOACTIVE if start_minimized else None)
+            show_window=winplat.SW_SHOWNOACTIVATE if no_activate else None)
     finally:
         os.close(log_fd)
     try:
@@ -312,8 +325,6 @@ def _launch_browser(*, visible: bool | None) -> None:
         pass
     for _ in range(60):
         if cdp_up():
-            if start_minimized:
-                minimize_window()
             return
         time.sleep(0.5)
     raise RuntimeError(f"Browser didn't come up on debugging port {config.cdp_port()} (log: {config.BROWSER_LOG})")
@@ -397,16 +408,13 @@ class Browser:
                 url = args[2] if len(args) >= 3 else "about:blank"
                 if self._cdp is not None:
                     self._cdp.close(close_target=False)
-                stay_min = _window_should_stay_minimized()
-                tid, ws = cdp.create_tab(self.port, url, timeout=min(float(timeout), 20.0), background=stay_min)
+                tid, ws = cdp.create_tab(self.port, url, timeout=min(float(timeout), 20.0))
                 try:
                     self._cdp = cdp.CDPSession(self.port, tid, ws, timeout=min(float(timeout), 20.0))
                 except Exception:
                     cdp.close_tab(self.port, tid)
                     raise
                 self.target_id = tid
-                if stay_min:
-                    minimize_window(tid)
                 return ""
             if args[1] == "close":
                 self.close(close_target=True)
@@ -754,7 +762,14 @@ def prune_idle_tabs() -> None:
                         tabs.pop(cid, None)
                         changed = True
                     elif tid not in protected and now - ts > ttl:
+                        if len(open_ids) <= 1:
+                            try:
+                                anchor_id, _ = cdp.create_tab(config.cdp_port(), "about:blank", timeout=5.0)
+                                open_ids.add(anchor_id)
+                            except Exception:
+                                continue
                         close_cdp_target(tid)
+                        open_ids.discard(tid)
                         tabs.pop(cid, None)
                         changed = True
                 if changed:

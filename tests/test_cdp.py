@@ -384,22 +384,22 @@ class TestCDPClient(unittest.TestCase):
         fake_cdp.bring_to_front.assert_not_called()
         fake_cdp.eval.assert_called_once()
 
-    def test_ensure_browser_minimizes_unless_verifying(self) -> None:
+    def test_ensure_browser_positions_bottom_left_unless_verifying(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cache_dir = Path(td)
             with mock.patch.object(browser.config, "CACHE_DIR", cache_dir), \
                  mock.patch.object(browser.config, "headless_browser_enabled", return_value=False), \
                  mock.patch.object(browser, "browser_args", return_value=[]), \
                  mock.patch.object(browser, "cdp_up", return_value=True), \
-                 mock.patch.object(browser, "minimize_window", return_value=True) as m_min:
+                 mock.patch.object(browser, "position_window_bottom_left", return_value=True) as m_pos:
                 browser.ensure_browser()
-                m_min.assert_called_once_with()
+                m_pos.assert_called_once_with()
 
-                # While verify-visible.flag exists, ensure_browser must NOT re-minimize Chrome.
-                m_min.reset_mock()
+                # While verify-visible.flag exists, ensure_browser must NOT reposition Chrome.
+                m_pos.reset_mock()
                 (cache_dir / "verify-visible.flag").write_text("1\n", encoding="utf-8")
                 browser.ensure_browser()
-                m_min.assert_not_called()
+                m_pos.assert_not_called()
 
     def test_allow_click_js_clicks_paired_bare_allow_only_when_prefer_all(self) -> None:
         node = shutil.which("node")
@@ -544,16 +544,36 @@ console.log(JSON.stringify({ allowed, clicked }));
             ],
         )
 
-    def test_tab_new_uses_background_and_reminimizes_in_headed_mode(self) -> None:
+    def test_tab_new_opens_normal_active_tab_without_minimizing(self) -> None:
         br = browser.Browser()
-        with mock.patch.object(browser, "_window_should_stay_minimized", return_value=True), \
-             mock.patch.object(cdp, "create_tab", return_value=("T-BG", "ws://127.0.0.1/t")) as m_create, \
+        with mock.patch.object(cdp, "create_tab", return_value=("T-ACT", "ws://127.0.0.1/t")) as m_create, \
              mock.patch.object(cdp, "CDPSession", return_value=mock.Mock()), \
              mock.patch.object(browser, "minimize_window", return_value=True) as m_min:
             br.run("tab", "new", "https://gemini.google.com/app")
         m_create.assert_called_once()
-        self.assertTrue(m_create.call_args.kwargs.get("background"))
-        m_min.assert_called_once_with("T-BG")
+        self.assertFalse(m_create.call_args.kwargs.get("background", False))
+        m_min.assert_not_called()
+
+    def test_cdp_session_position_window_bottom_left_restores_minimized_and_moves_top_left(self) -> None:
+        sess = cdp.CDPSession.__new__(cdp.CDPSession)
+        calls: list[tuple[str, dict | None]] = []
+
+        def fake_send(method: str, params: dict | None = None, timeout: float = 30.0, *, retry: bool = False):
+            calls.append((method, params))
+            if method == "Browser.getWindowForTarget":
+                return {"windowId": 42, "bounds": {"left": 0, "top": 0, "width": 800, "height": 600, "windowState": "minimized"}}
+            return {}
+
+        sess.send = fake_send
+        self.assertTrue(sess.position_window_bottom_left(work_area=(0, 0, 1920, 1040)))
+        self.assertEqual(
+            calls,
+            [
+                ("Browser.getWindowForTarget", None),
+                ("Browser.setWindowBounds", {"windowId": 42, "bounds": {"windowState": "normal"}}),
+                ("Browser.setWindowBounds", {"windowId": 42, "bounds": {"left": 0, "top": 440}}),
+            ],
+        )
 
     def test_close_chat_tabs_respects_skip_targets_and_forgets_session_tab(self) -> None:
         with tempfile.TemporaryDirectory(prefix="agyg-close-tabs-") as td:
@@ -561,7 +581,7 @@ console.log(JSON.stringify({ allowed, clicked }));
             url = "https://gemini.google.com/app/deadbeef0001"
             closed: list[str] = []
             with mock.patch.object(browser.config, "SESSION_TABS_FILE", tmp / "session-tabs.json"), \
-                 mock.patch.object(browser, "cdp_pages", return_value=[{"id": "T1", "url": url}, {"id": "T2", "url": url}]), \
+                 mock.patch.object(browser, "cdp_pages", return_value=[{"id": "T0", "url": "about:blank"}, {"id": "T1", "url": url}, {"id": "T2", "url": url}]), \
                  mock.patch.object(browser, "close_cdp_target", side_effect=lambda tid: closed.append(tid)):
                 browser.write_session_tabs({"deadbeef0001": {"target_id": "T1", "url": url, "ts": 100.0}})
                 n = browser.close_chat_tabs(url, skip_targets={"T2"})
@@ -571,6 +591,20 @@ console.log(JSON.stringify({ allowed, clicked }));
                 n2 = browser.close_chat_tabs(url)
                 self.assertEqual(n2, 2)
                 self.assertNotIn("deadbeef0001", browser.read_session_tabs())
+
+    def test_close_chat_tabs_opens_blank_anchor_before_closing_last_tab(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agyg-close-last-") as td:
+            tmp = Path(td)
+            url = "https://gemini.google.com/app/deadbeef0002"
+            events: list[str] = []
+            with mock.patch.object(browser.config, "SESSION_TABS_FILE", tmp / "session-tabs.json"), \
+                 mock.patch.object(browser, "cdp_pages", return_value=[{"id": "T1", "url": url}]), \
+                 mock.patch.object(cdp, "create_tab", side_effect=lambda *a, **kw: events.append("create_blank") or ("T-BLANK", "ws://127.0.0.1/b")) as m_create, \
+                 mock.patch.object(browser, "close_cdp_target", side_effect=lambda tid: events.append(f"close:{tid}")):
+                n = browser.close_chat_tabs(url)
+                self.assertEqual(n, 1)
+                m_create.assert_called_once()
+                self.assertEqual(events, ["create_blank", "close:T1"])
 
 
 if __name__ == "__main__":

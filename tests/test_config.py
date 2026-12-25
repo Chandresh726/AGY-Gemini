@@ -315,10 +315,11 @@ class TestConfigAndWinplat(unittest.TestCase):
         self.assertEqual(doc_map["AGY_GEMINI_MAX_CONCURRENT"], "5")
         self.assertEqual(doc_map["AGY_GEMINI_NEW_TAB_COOLDOWN"], "6.0")
 
-        # _launch_browser uses SW_SHOWMINNOACTIVE + CDP minimize_window() + bottom-left position + anti-throttling flags by default,
-        # omits SW_SHOWMINNOACTIVE & minimize_window() when visible=True, and never passes bogus --start-minimized.
+        # _launch_browser uses SW_SHOWNOACTIVATE + bottom-left position + anti-throttling flags by default
+        # (never minimizing, so Windows DWM keeps document.visibilityState == "visible"),
+        # omits SW_SHOWNOACTIVATE when visible=True, and never passes bogus --start-minimized.
         self.assertEqual(chrome.winplat.bottom_left_window_position(800, 600, area=(0, 0, 1920, 1040)), (0, 440))
-        for vis, expect_min in ((None, True), (True, False)):
+        for vis, expect_no_activate in ((None, True), (True, False)):
             launched: list[tuple[list[str], dict]] = []
             with mock.patch.object(chrome, "browser_binary", return_value="chrome.exe"), \
                  mock.patch.object(chrome, "profile_dir", return_value=self.tmp / "prof"), \
@@ -341,8 +342,8 @@ class TestConfigAndWinplat(unittest.TestCase):
             self.assertIn("--disable-renderer-backgrounding", cmd)
             self.assertIn("--disable-background-timer-throttling", cmd)
             self.assertIs(kw.get("hide_window"), False)
-            self.assertEqual(kw.get("show_window"), chrome.winplat.SW_SHOWMINNOACTIVE if expect_min else None)
-            self.assertEqual(m_min.call_count, 1 if expect_min else 0)
+            self.assertEqual(kw.get("show_window"), chrome.winplat.SW_SHOWNOACTIVATE if expect_no_activate else None)
+            self.assertEqual(m_min.call_count, 0)
 
     def test_mode_quota_message_detects_strong_quota_even_when_unlocked(self) -> None:
         self.assertEqual(

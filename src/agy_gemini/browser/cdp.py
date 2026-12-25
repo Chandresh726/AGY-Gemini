@@ -414,6 +414,21 @@ class CDPSession:
         except CDPError:
             return False
 
+    def position_window_bottom_left(self, *, work_area: tuple[int, int, int, int] | None = None) -> bool:
+        """Ensure the window is in ``normal`` state at bottom-left without bringing it to the foreground."""
+        try:
+            info = self.send("Browser.getWindowForTarget", timeout=5.0, retry=False)
+            wid = info.get("windowId") if isinstance(info, dict) else None
+            bounds = info.get("bounds") if isinstance(info, dict) else None
+            if wid is not None and isinstance(bounds, dict):
+                if bounds.get("windowState") == "minimized":
+                    self.send("Browser.setWindowBounds", {"windowId": wid, "bounds": {"windowState": "normal"}}, timeout=5.0, retry=False)
+                    bounds = {**bounds, "windowState": "normal"}
+                self._move_to_bottom_left_if_top_left(wid, bounds, work_area)
+            return True
+        except CDPError:
+            return False
+
     def restore_window(self, *, work_area: tuple[int, int, int, int] | None = None) -> bool:
         try:
             info = self.send("Browser.getWindowForTarget", timeout=5.0, retry=False)
