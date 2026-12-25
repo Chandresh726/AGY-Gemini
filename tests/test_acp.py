@@ -40,6 +40,7 @@ class TestACP(unittest.TestCase):
         acp.sessions.clear()
         acp._client_info.clear()
         acp._client_capabilities.clear()
+        acp._initialized = True
         self._patches = [
             mock.patch.object(config, "CACHE_DIR", self.cache_dir),
             mock.patch.object(config, "SESS_DIR", self.sess_dir),
@@ -98,7 +99,7 @@ class TestACP(unittest.TestCase):
         self.assertTrue(any(u["sessionUpdate"] == "agent_message_chunk" and "Checking auth flow next..." in u["content"]["text"] for u in updates))
         self.assertTrue(any(u["sessionUpdate"] == "agent_message_chunk" and "Ping ACP" in u["content"]["text"] for u in updates))
 
-        # Bridge failure returns JSON-RPC error -32000 without duplicating error into agent_message_chunk.
+        # Bridge failure returns JSON-RPC error -32603 (not auth_required -32000) without duplicating error into agent_message_chunk.
         fail_sent: list[dict] = []
 
         async def fake_fail_send(msg: dict) -> None:
@@ -118,7 +119,8 @@ class TestACP(unittest.TestCase):
              mock.patch.object(runner, "close_tab"):
             asyncio.run(fail_flow())
         fail_reply = {m["id"]: m for m in fail_sent if "id" in m}[11]
-        self.assertEqual(fail_reply["error"]["code"], -32000)
+        self.assertEqual(fail_reply["error"]["code"], -32603)
+        self.assertEqual(fail_reply["error"]["data"], {"exitCode": 1})
         self.assertIn("Bridge failed (exit 1", fail_reply["error"]["message"])
         fail_chunks = [
             m["params"]["update"]["content"]["text"]
@@ -127,19 +129,26 @@ class TestACP(unittest.TestCase):
         ]
         self.assertFalse(any("Bridge failed" in c for c in fail_chunks))
 
-        # Quota error preserves Gemini's exact reset message.
+        # Quota error emits ACP -32003 with resetsAt parsed directly from Gemini's wall-clock message.
         qsink = acp.ACPSink("quota-test")
-        msg = "Neon has reached its Gemini usage limit. Limit resets 20 Dec, 4:38 pm"
+        msg = "Neon has reached its Gemini usage limit. Limit resets 20 Dec 2030, 4:38 pm"
         asyncio.run(qsink.failed(runner.USAGE_LIMIT_EXIT, "Gemini usage limit reached.", [f"[agy-gemini 16:30:00] error: {msg}"], ""))
         self.assertEqual(qsink.error_message, msg)
+        self.assertEqual(qsink.error_code, -32003)
+        self.assertIsNotNone(qsink.error_data)
+        assert qsink.error_data is not None
+        self.assertRegex(str(qsink.error_data["resetsAt"]), r"^2030-12-20T\d{2}:\d{2}:00Z$")
 
-        # Verification exit preserves specific error line (e.g. user cancelled) and falls back to hint.
+        # Verification exit keeps -32000 (auth_required), preserves specific error line, and tags reason.
         vsink = acp.ACPSink("verify-test")
         vmsg = "Google browser verification was cancelled. Complete verification in Chrome and retry."
         asyncio.run(vsink.failed(runner.GOOGLE_VERIFICATION_EXIT, runner.GOOGLE_VERIFICATION_HINT, [f"[agy-gemini 16:30:00] error: {vmsg}"], ""))
         self.assertEqual(vsink.error_message, vmsg)
+        self.assertEqual(vsink.error_code, -32000)
+        self.assertEqual(vsink.error_data, {"reason": "verification_required"})
         asyncio.run(vsink.failed(runner.GOOGLE_VERIFICATION_EXIT, runner.GOOGLE_VERIFICATION_HINT, [], ""))
         self.assertEqual(vsink.error_message, runner.GOOGLE_VERIFICATION_HINT)
+        self.assertEqual(vsink.error_code, -32000)
 
     def test_acp_session_lifecycle_title_list_plan_close_delete(self) -> None:
         sent: list[dict] = []
@@ -191,10 +200,232 @@ class TestACP(unittest.TestCase):
         self.assertEqual(by_id[4]["result"]["models"]["currentModelId"], "chat/auto")
         updates = [m["params"]["update"] for m in sent if m.get("method") == "session/update"]
         self.assertTrue(any(u.get("sessionUpdate") == "available_commands_update" for u in updates))
-        self.assertTrue(any(u.get("sessionUpdate") == "session_info_update" and u.get("title") == "My Plan" for u in updates))
+        self.assertTrue(any(u.get("sessionUpdate") == "session_info_update" and u.get("title") == "My Plan" and u.get("updatedAt") for u in updates))
         self.assertTrue(any(u.get("sessionUpdate") == "plan" and u["entries"][0]["content"] == "Step 1" for u in updates))
         self.assertFalse(any(u.get("sessionUpdate") == "agent_thought_chunk" and "[plan]" in u["content"]["text"] for u in updates))
         self.assertTrue(any(item.get("title") == "My Plan" for item in by_id[7]["result"]["sessions"]))
+
+    def test_acp_phase2_not_found_title_validation_and_delete_kind(self) -> None:
+        self.assertEqual(acp.KIND["delete_file"], "delete")
+        sent: list[dict] = []
+
+        async def fake_send(msg: dict) -> None:
+            sent.append(msg)
+
+        async def flow() -> None:
+            # Unknown session returns -32002 across lifecycle/config/prompt methods (and never creates a blank session).
+            await acp.handle({"id": 1, "method": "session/load", "params": {"sessionId": "agyg-missing1", "cwd": str(self.ws)}})
+            await acp.handle({"id": 2, "method": "session/resume", "params": {"sessionId": "agyg-missing1", "cwd": str(self.ws)}})
+            await acp.handle({"id": 3, "method": "session/set_title", "params": {"sessionId": "agyg-missing1", "title": "Title"}})
+            await acp.handle({"id": 4, "method": "session/set_config_option", "params": {"sessionId": "agyg-missing1", "configId": "model", "value": "chat/auto"}})
+            await acp.handle({"id": 5, "method": "session/set_mode", "params": {"sessionId": "agyg-missing1", "modeId": "chat"}})
+            await acp.handle({"id": 6, "method": "session/set_model", "params": {"sessionId": "agyg-missing1", "modelId": "chat/auto"}})
+            await acp.handle({"id": 7, "method": "session/prompt", "params": {"sessionId": "agyg-missing1", "prompt": [{"type": "text", "text": "hi"}]}})
+            self.assertNotIn("agyg-missing1", acp.sessions)
+            self.assertFalse(runner.Session.exists("agyg-missing1"))
+
+            # session/set_title rejects missing, null, non-string, and blank titles with -32602.
+            await acp.handle({"id": 10, "method": "session/new", "params": {"cwd": str(self.ws)}})
+            sid = next(m["result"]["sessionId"] for m in sent if m.get("id") == 10)
+            await acp.handle({"id": 11, "method": "session/set_title", "params": {"sessionId": sid}})
+            await acp.handle({"id": 12, "method": "session/set_title", "params": {"sessionId": sid, "title": None}})
+            await acp.handle({"id": 13, "method": "session/set_title", "params": {"sessionId": sid, "title": "   "}})
+            await acp.handle({"id": 14, "method": "session/set_title", "params": {"sessionId": sid, "title": 123}})
+
+        with mock.patch.object(acp, "send", side_effect=fake_send), mock.patch.object(acp, "_sync_bridge"):
+            asyncio.run(flow())
+        by_id = {m["id"]: m for m in sent if "id" in m}
+        for req_id in (1, 2, 3, 4, 5, 6, 7):
+            self.assertEqual(by_id[req_id]["error"]["code"], -32002, f"req_id={req_id}")
+            self.assertIsInstance(by_id[req_id]["error"].get("data", {}).get("sessionId"), str)
+        for req_id in (11, 12, 13, 14):
+            self.assertEqual(by_id[req_id]["error"]["code"], -32602, f"req_id={req_id}")
+
+    def test_acp_phase3_pagination_validation_media_and_tool_polish(self) -> None:
+        sent: list[dict] = []
+
+        async def fake_send(msg: dict) -> None:
+            sent.append(msg)
+
+        async def flow() -> None:
+            # 1. protocolVersion negotiation: echoes 1, caps higher versions to 1.
+            await acp.handle({"id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
+            await acp.handle({"id": 2, "method": "initialize", "params": {"protocolVersion": 99}})
+
+            # 2. Relative cwd rejected on session/new and session/list with -32602.
+            await acp.handle({"id": 3, "method": "session/new", "params": {"cwd": "relative/path"}})
+            await acp.handle({"id": 4, "method": "session/list", "params": {"cwd": "relative/path"}})
+
+            # 3. session/list deterministic cursor pagination + UTC Z updatedAt.
+            for idx in range(5):
+                s = runner.Session(id=f"agyg-pg-{idx}", cwd=str(self.ws), title=f"S{idx}")
+                s.save()
+                p = config.SESS_DIR / f"agyg-pg-{idx}.json"
+                ts = 1_700_000_000 + idx * 10
+                os.utime(p, (ts, ts))
+            with mock.patch.object(acp, "_SESSION_LIST_PAGE_SIZE", 2):
+                await acp.handle({"id": 5, "method": "session/list", "params": {"cwd": str(self.ws)}})
+                p1 = next(m["result"] for m in sent if m.get("id") == 5)
+                await acp.handle({"id": 6, "method": "session/list", "params": {"cwd": str(self.ws), "cursor": p1["nextCursor"]}})
+                p2 = next(m["result"] for m in sent if m.get("id") == 6)
+                await acp.handle({"id": 7, "method": "session/list", "params": {"cwd": str(self.ws), "cursor": p2["nextCursor"]}})
+                p3 = next(m["result"] for m in sent if m.get("id") == 7)
+            self.assertEqual([x["sessionId"] for x in p1["sessions"]], ["agyg-pg-4", "agyg-pg-3"])
+            self.assertEqual([x["sessionId"] for x in p2["sessions"]], ["agyg-pg-2", "agyg-pg-1"])
+            self.assertEqual([x["sessionId"] for x in p3["sessions"]], ["agyg-pg-0"])
+            self.assertNotIn("nextCursor", p3)
+            self.assertTrue(p1["sessions"][0]["updatedAt"].endswith("Z"))
+            await acp.handle({"id": 8, "method": "session/list", "params": {"cursor": "not-a-cursor!!!"}})
+
+            # 4. Non-list prompt rejected with -32602; stale in-memory session with deleted file does not wipe title.
+            await acp.handle({"id": 9, "method": "session/new", "params": {"cwd": str(self.ws)}})
+            sid = next(m["result"]["sessionId"] for m in sent if m.get("id") == 9)
+            await acp.handle({"id": 10, "method": "session/prompt", "params": {"sessionId": sid, "prompt": "oops"}})
+            acp.sessions[sid].title = "Keep me"
+            (config.SESS_DIR / f"{sid}.json").unlink(missing_ok=True)
+            await acp.handle({"id": 11, "method": "session/load", "params": {"sessionId": sid, "cwd": str(self.ws)}})
+            self.assertEqual(acp.sessions[sid].title, "Keep me")
+
+            # 5. Empty update_plan clears plan without leaking tool_call; failed edit_file keeps content.
+            sink = acp.ACPSink(sid)
+            await sink.tool_start({"id": 50, "tool": "update_plan", "args": {"entries": []}})
+            await sink.tool_end({"id": 50, "tool": "update_plan", "ok": True, "preview": "ok"})
+            await sink.tool_end({"id": 51, "tool": "edit_file", "ok": False, "preview": "old_string not found"})
+            await sink.tool_end({"id": 52, "tool": "edit_file", "ok": True, "preview": "edited"})
+
+        with mock.patch.object(acp, "send", side_effect=fake_send), mock.patch.object(acp, "_sync_bridge"):
+            asyncio.run(flow())
+        by_id = {m["id"]: m for m in sent if "id" in m}
+        self.assertEqual(by_id[1]["result"]["protocolVersion"], 1)
+        self.assertEqual(by_id[2]["result"]["protocolVersion"], 1)
+        self.assertEqual(by_id[3]["error"]["code"], -32602)
+        self.assertEqual(by_id[4]["error"]["code"], -32602)
+        self.assertEqual(by_id[8]["error"]["code"], -32602)
+        self.assertEqual(by_id[10]["error"]["code"], -32602)
+        self.assertEqual(by_id[11]["error"]["code"], -32002)
+
+        updates = [m["params"]["update"] for m in sent if m.get("method") == "session/update"]
+        self.assertTrue(any(u.get("sessionUpdate") == "plan" and u.get("entries") == [] for u in updates))
+        self.assertFalse(any(u.get("sessionUpdate") == "tool_call" and u.get("toolCallId") == "agyg-50" for u in updates))
+        edit_fail = next(u for u in updates if u.get("toolCallId") == "agyg-51")
+        edit_ok = next(u for u in updates if u.get("toolCallId") == "agyg-52")
+        self.assertIn("content", edit_fail)
+        self.assertNotIn("content", edit_ok)
+
+        # 6. prompt_text handles image URI and resource.blob.
+        with mock.patch.object(config, "TMP_DIR", self.tmp / "tmp"):
+            blob = base64.b64encode(b"hello-blob").decode("ascii")
+            txt = acp.prompt_text([
+                {"type": "image", "uri": "file:///C:/pics/cat.png"},
+                {"type": "audio", "uri": "https://example.com/a.wav"},
+                {"type": "resource", "resource": {"uri": "file:///C:/doc.bin", "mimeType": "application/octet-stream", "blob": blob}},
+            ])
+        self.assertIn('Attached image "cat.png"', txt)
+        self.assertIn("(see https://example.com/a.wav)", txt)
+        self.assertIn('Attached blob "blob-', txt)
+
+        # 7. client_proxy rejects type="sse" explicitly.
+        from agy_gemini.mcp import client_proxy
+        with self.assertRaises(RuntimeError) as ctx:
+            client_proxy._mcp_request({"type": "sse", "url": "http://127.0.0.1:9/sse"}, "tools/list", {})
+        self.assertIn("SSE", str(ctx.exception))
+
+    def test_acp_phase3_fixes_and_phase4_enhancements(self) -> None:
+        sent: list[dict] = []
+
+        async def fake_send(msg: dict) -> None:
+            sent.append(msg)
+
+        # Strict cursor decoding rejects bool, float, str, missing offset, non-object, and invalid base64.
+        for bad in (
+            base64.urlsafe_b64encode(b'{"offset":true}').decode().rstrip("="),
+            base64.urlsafe_b64encode(b'{"offset":1.9}').decode().rstrip("="),
+            base64.urlsafe_b64encode(b'{"offset":"2"}').decode().rstrip("="),
+            base64.urlsafe_b64encode(b'{}').decode().rstrip("="),
+            base64.urlsafe_b64encode(b'[1]').decode().rstrip("="),
+            "!!not-b64!!",
+        ):
+            with self.assertRaises(ValueError, msg=f"bad cursor={bad!r}"):
+                acp._decode_list_cursor(bad)
+
+        # _is_abs_path rejects leading/trailing whitespace.
+        self.assertFalse(acp._is_abs_path(f"  {self.ws}  "))
+
+        # prompt_text handles non-dict resource and empty resource URI without "(attached: )".
+        self.assertEqual(acp.prompt_text([{"type": "resource", "resource": "oops"}, {"type": "resource", "resource": {"uri": ""}}]), "")
+
+        async def flow() -> None:
+            # 0. Pre-initialization requests fail with -32600; notifications are ignored.
+            acp._initialized = False
+            await acp.handle({"id": 90, "method": "session/list", "params": {}})
+            await acp.handle({"method": "session/cancel", "params": {"sessionId": "agyg-none"}})
+            self.assertEqual(next(m for m in sent if m.get("id") == 90)["error"]["code"], -32600)
+
+            # 1. initialize caps non-int / bool protocolVersion to 1 and advertises sessionCapabilities.systemPrompt.
+            await acp.handle({"id": 1, "method": "initialize", "params": {
+                "protocolVersion": True,
+                "clientCapabilities": {"session": {"notices": {}}},
+            }})
+            init_res = next(m["result"] for m in sent if m.get("id") == 1)
+            self.assertEqual(init_res["protocolVersion"], 1)
+            self.assertIn("systemPrompt", init_res["agentCapabilities"]["sessionCapabilities"])
+
+            # 2. session/new accepts ACP SystemPrompt ({mode: "append", content: [{type: "text", text}]}) and emits per-model reasoning _meta.
+            await acp.handle({"id": 2, "method": "session/new", "params": {
+                "cwd": str(self.ws),
+                "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": "Be concise."}]},
+            }})
+            new_res = next(m["result"] for m in sent if m.get("id") == 2)
+            sid = new_res["sessionId"]
+            self.assertEqual(acp.sessions[sid].system_prompt, "Be concise.")
+            self.assertEqual(runner.Session.load(sid, str(self.ws)).system_prompt, "Be concise.")
+            self.assertTrue(all("_meta" in m and "supportsReasoningEffort" in m["_meta"] for m in new_res["models"]["availableModels"]))
+
+            # 3. Malformed systemPrompt rejected with -32602; relative cwd rejected on load/resume.
+            await acp.handle({"id": 3, "method": "session/new", "params": {"cwd": str(self.ws), "systemPrompt": "bad"}})
+            await acp.handle({"id": 4, "method": "session/load", "params": {"sessionId": sid, "cwd": "rel/path"}})
+            await acp.handle({"id": 5, "method": "session/resume", "params": {"sessionId": sid, "cwd": "rel/path"}})
+            pre_by_id = {m["id"]: m for m in sent if "id" in m}
+            self.assertEqual(pre_by_id[3]["error"]["code"], -32602)
+            self.assertEqual(pre_by_id[4]["error"]["code"], -32602)
+            self.assertEqual(pre_by_id[5]["error"]["code"], -32602)
+
+            # 4. Cursor past end returns empty sessions without nextCursor.
+            far_cursor = acp._encode_list_cursor(999)
+            await acp.handle({"id": 6, "method": "session/list", "params": {"cwd": str(self.ws), "cursor": far_cursor}})
+            far_res = next(m["result"] for m in sent if m.get("id") == 6)
+            self.assertEqual(far_res, {"sessions": []})
+
+            # 5. Notice updates emitted when client advertises session.notices (no Chat: in agent_thought_chunk).
+            sent.clear()
+            sink = acp.ACPSink(sid)
+            with mock.patch.object(config, "effective_setting", return_value=("0", "default")):
+                await sink.answer("All done.", "https://gemini.google.com/app/abc123")
+            await sink.failed(runner.GOOGLE_VERIFICATION_EXIT, runner.GOOGLE_VERIFICATION_HINT, ["[agy-gemini 10:00:00] error: Please verify in Chrome"], "")
+            updates = [m["params"]["update"] for m in sent if m.get("method") == "session/update"]
+            notices = [u for u in updates if u.get("sessionUpdate") == "notice"]
+            self.assertEqual(len(notices), 2)
+            self.assertEqual(notices[0]["severity"], "info")
+            self.assertEqual(notices[1]["severity"], "warning")
+            self.assertEqual(notices[1]["title"], "Google verification required")
+            self.assertFalse(any(u.get("sessionUpdate") == "agent_thought_chunk" and "Chat:" in u["content"]["text"] for u in updates))
+
+        with mock.patch.object(acp, "send", side_effect=fake_send), mock.patch.object(acp, "_sync_bridge"):
+            asyncio.run(flow())
+        self.assertEqual(
+            acp._parse_system_prompt_param({"mode": "append", "content": [{"type": "text", "text": "hi"}, {"type": "text", "text": "there"}]}),
+            "hi\n\nthere",
+        )
+        self.assertIsNone(acp._parse_system_prompt_param(None))
+        for bad in (
+            {},
+            {"append": "legacy-wrong-shape"},
+            {"mode": "override", "content": [{"type": "text", "text": "nope"}]},
+            {"mode": "append", "content": []},
+            {"mode": "append", "content": [{"type": "image", "data": "abc"}]},
+        ):
+            with self.assertRaises(ValueError):
+                acp._parse_system_prompt_param(bad)
 
     def test_acp_tool_ui_locations_diffs_progress_and_terminal(self) -> None:
         title, locs = acp.tool_title({"tool": "read_file", "args": {"path": "C:/repo/app.py", "offset": 42, "limit": 50}})
@@ -544,14 +775,14 @@ class TestACP(unittest.TestCase):
             await acp.handle({"id": 71, "method": "session/set_mode",
                               "params": {"sessionId": sid, "modeId": "task"}})
             err71 = next(m for m in sent if m.get("id") == 71)
-            self.assertEqual(err71["error"]["code"], -32000)
+            self.assertEqual(err71["error"]["code"], acp.ACP_SESSION_BUSY)
             self.assertEqual(acp.sessions[sid].mode, "chat")
             acp.sessions[sid].proc = None
             with config.file_lock(config.SESS_DIR / f"{sid}.turn.lock", blocking=False):
                 await acp.handle({"id": 72, "method": "session/set_config_option",
                                   "params": {"sessionId": sid, "configId": "model", "value": "task/helium"}})
             err72 = next(m for m in sent if m.get("id") == 72)
-            self.assertEqual(err72["error"]["code"], -32000)
+            self.assertEqual(err72["error"]["code"], acp.ACP_SESSION_BUSY)
             self.assertEqual(acp.sessions[sid].mode, "chat")
 
             # 8. session/load persists normalized model when saved model is now plan-locked.
@@ -690,6 +921,114 @@ class TestACP(unittest.TestCase):
 
         with mock.patch.object(acp, "send", side_effect=fake_send), mock.patch.object(acp, "_sync_bridge"):
             asyncio.run(flow())
+
+    def test_acp_quota_error_reset_resolution_and_prompt_error_codes(self) -> None:
+        import datetime
+
+        now_utc = datetime.datetime(2026, 12, 25, 10, 0, 0, tzinfo=datetime.timezone.utc)
+        # Future timestamp passes; past or offset-less timestamps are rejected.
+        self.assertEqual(acp._future_iso_utc("2026-12-25T15:00:00+02:00", now=now_utc), "2026-12-25T13:00:00Z")
+        self.assertIsNone(acp._future_iso_utc("2026-12-25T09:59:59Z", now=now_utc))
+        self.assertIsNone(acp._future_iso_utc("2026-12-25T10:00:00Z", now=now_utc))
+        self.assertIsNone(acp._future_iso_utc("2026-12-25T15:00:00", now=now_utc))
+
+        # 1. Fast path parses relative AND wall-clock Gemini limit messages without calling fetch_usage.
+        with mock.patch.object(usage, "fetch_usage") as mock_fetch:
+            res = acp._resolve_quota_reset_at("Usage limit reached. Resets in 2 hours.", now=now_utc)
+            res_wall = acp._resolve_quota_reset_at(
+                "Neon has reached its Gemini usage limit. Limit resets 20 Dec 2030, 4:38 pm",
+                now=now_utc,
+            )
+        self.assertEqual(res, "2026-12-25T12:00:00Z")
+        self.assertIsNotNone(res_wall)
+        self.assertRegex(str(res_wall), r"^2030-12-20T\d{2}:\d{2}:00Z$")
+        mock_fetch.assert_not_called()
+
+        # 2. Fallback picks the LATEST future resets_at across spent windows (>= 100%) and ignores past resets.
+        snap = usage.UsageSnapshot(
+            account="u@example.com",
+            plan="PRO",
+            fetched_at="2026-12-25T10:00:00Z",
+            windows=(
+                usage.UsageWindow(id="past", kind="other", label="Old limit", used_percent=100.0, resets_at="2026-12-25T09:00:00Z"),
+                usage.UsageWindow(id="session", kind="session", label="Current usage", used_percent=100.0, resets_at="2026-12-25T14:00:00Z"),
+                usage.UsageWindow(id="weekly", kind="weekly", label="Weekly limit", used_percent=100.0, resets_at="2026-12-30T08:00:00Z"),
+                usage.UsageWindow(id="monthly", kind="monthly", label="Monthly limit", used_percent=50.0, resets_at="2027-01-10T00:00:00Z"),
+            ),
+        )
+        with mock.patch.object(usage, "fetch_usage", return_value=snap) as mock_force:
+            self.assertEqual(acp._resolve_quota_reset_at("Gemini usage limit reached.", now=now_utc), "2026-12-30T08:00:00Z")
+        mock_force.assert_called_once_with(force_refresh=True, timeout=8.0, ensure_running=False, allow_stale=False)
+
+        # 3. Unspent windows or fetch errors yield None (no bogus reset time).
+        unspent = usage.UsageSnapshot(
+            account="u@example.com",
+            plan="PRO",
+            fetched_at="2026-12-25T10:00:00Z",
+            windows=(
+                usage.UsageWindow(id="session", kind="session", label="Current usage", used_percent=40.0, resets_at="2026-12-25T14:00:00Z"),
+            ),
+        )
+        with mock.patch.object(usage, "fetch_usage", return_value=unspent):
+            self.assertIsNone(acp._resolve_quota_reset_at("Gemini usage limit reached.", now=now_utc))
+        with mock.patch.object(usage, "fetch_usage", side_effect=usage.UsageError("offline")):
+            self.assertIsNone(acp._resolve_quota_reset_at("Gemini usage limit reached.", now=now_utc))
+
+        # 4. session/prompt wires -32003 (with & without data.resetsAt), -32000 verification, acp.ACP_SESSION_BUSY busy/lock, and -32603 MCP down.
+        sent: list[dict] = []
+
+        async def fake_send(msg: dict) -> None:
+            sent.append(msg)
+
+        async def _run() -> None:
+            await acp.handle({"id": 1, "method": "session/new", "params": {"cwd": str(self.ws)}})
+            sid = next(m["result"]["sessionId"] for m in sent if m.get("id") == 1)
+
+            with mock.patch.object(acp, "_ensure_server_running", return_value=False):
+                await acp.handle({"id": 2, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]}})
+
+            acp.sessions[sid].proc = mock.Mock()
+            await acp.handle({"id": 3, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]}})
+            acp.sessions[sid].proc = None
+
+            with config.file_lock(config.SESS_DIR / f"{sid}.turn.lock", blocking=False):
+                await acp.handle({"id": 31, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]}})
+
+            async def fake_quota_turn(session, text, sink, **kwargs):
+                await sink.failed(runner.USAGE_LIMIT_EXIT, "Gemini usage limit reached.", ["[agy-gemini 10:00:00] error: Limit hit"], "")
+                return "end_turn"
+
+            async def fake_verify_turn(session, text, sink, **kwargs):
+                await sink.failed(runner.GOOGLE_VERIFICATION_EXIT, runner.GOOGLE_VERIFICATION_HINT, ["[agy-gemini 10:00:00] error: Verify in Chrome"], "")
+                return "end_turn"
+
+            with mock.patch.object(acp, "_ensure_server_running", return_value=True), \
+                 mock.patch.object(runner, "run_turn", side_effect=fake_quota_turn), \
+                 mock.patch.object(acp, "_resolve_quota_reset_at", return_value="2030-01-01T00:00:00Z"):
+                await acp.handle({"id": 4, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]}})
+
+            with mock.patch.object(acp, "_ensure_server_running", return_value=True), \
+                 mock.patch.object(runner, "run_turn", side_effect=fake_quota_turn), \
+                 mock.patch.object(acp, "_resolve_quota_reset_at", return_value=None):
+                await acp.handle({"id": 5, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]}})
+
+            with mock.patch.object(acp, "_ensure_server_running", return_value=True), \
+                 mock.patch.object(runner, "run_turn", side_effect=fake_verify_turn):
+                await acp.handle({"id": 6, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]}})
+
+        with mock.patch.object(acp, "send", side_effect=fake_send), mock.patch.object(acp, "_sync_bridge"):
+            asyncio.run(_run())
+        by_id = {m["id"]: m for m in sent if "id" in m}
+        self.assertEqual(by_id[2]["error"]["code"], -32603)
+        self.assertEqual(by_id[3]["error"]["code"], acp.ACP_SESSION_BUSY)
+        self.assertEqual(by_id[31]["error"]["code"], acp.ACP_SESSION_BUSY)
+        self.assertEqual(by_id[4]["error"]["code"], -32003)
+        self.assertEqual(by_id[4]["error"]["data"], {"resetsAt": "2030-01-01T00:00:00Z"})
+        self.assertEqual(by_id[5]["error"]["code"], -32003)
+        self.assertNotIn("data", by_id[5]["error"])
+        self.assertEqual(by_id[6]["error"]["code"], -32000)
+        self.assertEqual(by_id[6]["error"]["data"], {"reason": "verification_required"})
+        self.assertEqual(by_id[6]["error"]["message"], "Verify in Chrome")
 
     def test_acp_usage_update_and_status_context_pressure(self) -> None:
         sent: list[dict] = []

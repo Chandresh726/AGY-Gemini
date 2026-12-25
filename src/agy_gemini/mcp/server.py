@@ -604,10 +604,11 @@ def _request_acp_permission(
             if tool_name in _SESSION_ALLOW_ALWAYS.get(sid, ()):
                 return
     call_id = _current_call_id.get()
+    perm_kind = "execute" if tool_name == "run_command" else ("delete" if tool_name == "delete_file" else "edit")
     tool_call: dict[str, object] = {
         "toolCallId": f"agyg-{call_id}" if call_id else f"agyg-perm-{secrets.token_hex(4)}",
         "title": summary[:200],
-        "kind": "execute" if tool_name == "run_command" else "edit",
+        "kind": perm_kind,
         "status": "pending",
     }
     if path:
@@ -627,6 +628,8 @@ def _request_acp_permission(
             },
             timeout=300.0,
         )
+    except client_proxy.SessionCancelledError:
+        raise
     except RuntimeError as exc:
         raise PermissionError(f"Permission check failed for {tool_name}: {exc}") from exc
     outcome = (res or {}).get("outcome") if isinstance(res, dict) else None
@@ -1026,14 +1029,17 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = ".", shell:
             br = client_proxy.resolve_bridge(workdir, sid=_current_turn_sid.get(), allow_ambiguous=False)
             if br and br.get("rpc_url") and (br.get("client_capabilities") or {}).get("terminal"):
                 tid = ""
+                needs_kill = False
                 try:
                     t_cmd, t_args = _shell_argv(shell, command)
                     created = client_proxy.call_acp_client(
                         br, "terminal/create", {"sessionId": br["sid"], "command": t_cmd, "args": t_args, "cwd": workdir}, timeout=15.0)
                     if (tid := str((created or {}).get("terminalId") or "")):
+                        needs_kill = True
                         if call_id:
                             activity(id=call_id, tool="run_command", phase="progress", terminal_id=tid)
                         exit_info = client_proxy.call_acp_client(br, "terminal/wait_for_exit", {"sessionId": br["sid"], "terminalId": tid}, timeout=float(timeout))
+                        needs_kill = False
                         out_info = client_proxy.call_acp_client(br, "terminal/output", {"sessionId": br["sid"], "terminalId": tid}, timeout=15.0)
                         code = (exit_info or {}).get("exitCode")
                         return f"[{f'exit code {code}' if code is not None else 'exited'}]\n{_truncate(str((out_info or {}).get('output') or ''))}"
@@ -1043,9 +1049,14 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = ".", shell:
                     pass
                 finally:
                     if tid:
+                        if needs_kill:
+                            try:
+                                client_proxy.call_acp_client(br, "terminal/kill", {"sessionId": br["sid"], "terminalId": tid}, timeout=5.0)
+                            except (client_proxy.SessionCancelledError, RuntimeError):
+                                pass
                         try:
                             client_proxy.call_acp_client(br, "terminal/release", {"sessionId": br["sid"], "terminalId": tid}, timeout=5.0)
-                        except RuntimeError:
+                        except (client_proxy.SessionCancelledError, RuntimeError):
                             pass
         exe, argv = _shell_argv(shell, command, utf8_ps=True)
         cmd_arg: str | list[str] = f'cmd.exe /d /s /c "{command}"' if exe == "cmd.exe" else [exe, *argv]

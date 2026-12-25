@@ -760,6 +760,46 @@ class TestServerMCP(unittest.TestCase):
             self.assertIn("SessionCancelledError", str(ctx.exception))
             popen_mock.assert_not_called()
 
+    def test_permission_delete_kind_cancel_and_terminal_kill(self) -> None:
+        from agy_gemini.core import config
+        from agy_gemini.mcp import client_proxy, server
+
+        fake_bridge = {"sid": "agyg-perm-c", "rpc_url": "http://127.0.0.1:9999", "rpc_token": "tok", "client_capabilities": {"terminal": True}}
+
+        # 1. delete_file permission uses ACP kind="delete".
+        with mock.patch.object(config, "require_permission_enabled", return_value=True), \
+             mock.patch.object(client_proxy, "resolve_bridge", return_value=fake_bridge), \
+             mock.patch.object(client_proxy, "call_acp_client", return_value={"outcome": {"outcome": "selected", "optionId": "allow_once"}}) as m_rpc:
+            server._request_acp_permission("delete_file", "delete_file foo.txt", path=str(self.ws / "foo.txt"), cwd=str(self.ws))
+        self.assertEqual(m_rpc.call_args.args[2]["toolCall"]["kind"], "delete")
+
+        # 2. SessionCancelledError propagates cleanly from _request_acp_permission (not swallowed as PermissionError).
+        with mock.patch.object(config, "require_permission_enabled", return_value=True), \
+             mock.patch.object(client_proxy, "resolve_bridge", return_value=fake_bridge), \
+             mock.patch.object(client_proxy, "call_acp_client", side_effect=client_proxy.SessionCancelledError("session cancelled")):
+            with self.assertRaises(client_proxy.SessionCancelledError):
+                server._request_acp_permission("write_file", "write_file foo.txt", cwd=str(self.ws))
+
+        # 3. Client terminal calls terminal/kill before terminal/release when wait_for_exit is cancelled.
+        calls: list[str] = []
+
+        def _term_rpc(br, method, params, **kwargs):
+            calls.append(method)
+            if method == "terminal/create":
+                return {"terminalId": "term-42"}
+            if method == "terminal/wait_for_exit":
+                raise client_proxy.SessionCancelledError("session cancelled")
+            return {}
+
+        with mock.patch.object(server, "FULL", True), \
+             mock.patch.object(server, "resolve", return_value=str(self.ws)), \
+             mock.patch.object(server, "_request_acp_permission"), \
+             mock.patch.object(client_proxy, "resolve_bridge", return_value=fake_bridge), \
+             mock.patch.object(client_proxy, "call_acp_client", side_effect=_term_rpc):
+            with self.assertRaises(server.ToolError):
+                server.run_command("sleep 10", cwd=str(self.ws), use_client_terminal=True)
+        self.assertEqual(calls, ["terminal/create", "terminal/wait_for_exit", "terminal/kill", "terminal/release"])
+
 
 if __name__ == "__main__":
     unittest.main()

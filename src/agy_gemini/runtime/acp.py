@@ -22,7 +22,7 @@ from agy_gemini.runtime.runner import Session, Sink, valid_sid
 
 KIND = {
     "read_file": "read", "list_files": "search", "search": "search", "glob": "search",
-    "write_file": "edit", "edit_file": "edit", "delete_file": "edit",
+    "write_file": "edit", "edit_file": "edit", "delete_file": "delete",
     "run_command": "execute", "submit_answer": "other", "report_progress": "other",
     "update_plan": "think", "ask_user": "other",
 }
@@ -31,10 +31,26 @@ _ACP_IMAGE_EXTS = set(config.MEDIA_EXTS)
 _BRIDGE_LOG_RE = re.compile(r"^\[agy-gemini \d{2}:\d{2}:\d{2}\]\s*")
 _BRIDGE_NOTICE_RE = re.compile(r"rolling over|starting a fresh|usage limit|switched this chat|error:|timed out|no tools", re.I)
 
+# Standard JSON-RPC 2.0 & ACP error codes (schema v1 + unstable v1.36.0 quota code).
+ACP_INVALID_REQUEST = -32600
+ACP_INVALID_PARAMS = -32602
+ACP_INTERNAL_ERROR = -32603
+ACP_AUTH_REQUIRED = -32000
+ACP_RESOURCE_NOT_FOUND = -32002
+ACP_QUOTA_EXCEEDED = -32003
+# Implementation-specific error code outside JSON-RPC/ACP reserved ranges (-32768..-32000, -32899..-32800).
+ACP_SESSION_BUSY = -33001
+_ISO_OFFSET_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$", re.I)
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_SESSION_LIST_PAGE_SIZE = 50
+_SUPPORTED_PROTOCOL_VERSIONS = (1,)
+
 out_lock = asyncio.Lock()
 sessions: dict[str, Session] = {}
 _client_info: dict = {}
 _client_capabilities: dict = {}
+# True by default for direct unit-test calls to handle(); _serve() resets to False per connection.
+_initialized: bool = True
 _pending_client_calls: dict[int, asyncio.Future] = {}
 _pending_client_sids: dict[int, str] = {}
 _next_client_id = 1000
@@ -102,11 +118,27 @@ def _build_config_options(s: Session) -> list[dict]:
 def _session_config_payload(s: Session) -> dict:
     config_options = _build_config_options(s)
     model_opt = config_options[0]
+    levels = config.cached_thinking_levels()
+    effort_meta = [{"value": lvl["value"], "label": lvl["name"]} for lvl in levels]
+    available_models_payload: list[dict[str, object]] = []
+    for o in model_opt["options"]:
+        m_mode, m_id = config.split_mode_model_id(o["value"])
+        supports_effort = config.model_supports_thought_level(m_mode or s.mode, m_id)
+        model_meta: dict[str, object] = (
+            {"supportsReasoningEffort": True, "reasoningEfforts": effort_meta}
+            if supports_effort
+            else {"supportsReasoningEffort": False}
+        )
+        available_models_payload.append({
+            "modelId": o["value"],
+            "name": o["name"],
+            "_meta": model_meta,
+        })
     return {
         "configOptions": config_options,
         "models": {
             "currentModelId": model_opt["currentValue"],
-            "availableModels": [{"modelId": o["value"], "name": o["name"]} for o in model_opt["options"]],
+            "availableModels": available_models_payload,
         },
     }
 
@@ -334,6 +366,98 @@ def _image_marker_from_uri(uri: str) -> str:
     return f'[Attached image "{os.path.basename(local_path)}" is saved at: {local_path}]'
 
 
+def _utc_iso(ts: float | None = None) -> str:
+    dt = (
+        datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc)
+        if ts is not None
+        else datetime.datetime.now(datetime.timezone.utc)
+    )
+    return dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _is_abs_path(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    if not value or value != value.strip():
+        return False
+    return os.path.isabs(value) or bool(re.match(r"^[A-Za-z]:[\\/]", value)) or value.startswith("/")
+
+
+def _session_not_found(sid: object) -> dict[str, object]:
+    err: dict[str, object] = {"code": ACP_RESOURCE_NOT_FOUND, "message": "session not found"}
+    if isinstance(sid, str) and sid:
+        err["data"] = {"sessionId": sid}
+    return err
+
+
+def _parse_system_prompt_param(raw: object) -> str | None:
+    """Validate ACP SystemPrompt ({mode: 'append', content: [{type: 'text', text: str}]})."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("systemPrompt must be an object")
+    unknown = set(raw.keys()) - {"mode", "content", "_meta"}
+    if unknown:
+        raise ValueError(f"unsupported systemPrompt keys: {', '.join(sorted(unknown))}")
+    mode = raw.get("mode")
+    if mode != "append":
+        raise ValueError(f"unsupported systemPrompt.mode: {mode!r} (only 'append' is advertised)")
+    content = raw.get("content")
+    if not isinstance(content, list) or not content:
+        raise ValueError("systemPrompt.content must be a non-empty array of text content blocks")
+    parts: list[str] = []
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") != "text" or not isinstance(block.get("text"), str):
+            raise ValueError("systemPrompt.content only supports text content blocks")
+        parts.append(block["text"])
+    joined = "\n\n".join(parts)
+    if len(joined) > 65536:
+        raise ValueError("systemPrompt.content exceeds maximum length (65536)")
+    return joined
+
+
+def _decode_list_cursor(raw: object) -> int:
+    if raw is None or raw == "":
+        return 0
+    if not isinstance(raw, str):
+        raise ValueError("invalid cursor")
+    try:
+        padded = raw + "=" * (-len(raw) % 4)
+        obj = json.loads(base64.b64decode(padded.encode("ascii"), altchars=b"-_", validate=True).decode("utf-8"))
+        if not isinstance(obj, dict):
+            raise ValueError("cursor payload must be an object")
+        raw_offset = obj.get("offset")
+        if not isinstance(raw_offset, int) or isinstance(raw_offset, bool) or raw_offset < 0:
+            raise ValueError("invalid offset")
+        return raw_offset
+    except Exception as exc:
+        raise ValueError("invalid cursor") from exc
+
+
+def _encode_list_cursor(offset: int) -> str:
+    raw = json.dumps({"offset": offset}, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _save_media_blob(kind: str, data_b64: str, mime_type: str = "") -> str | None:
+    default_mime = "audio/wav" if kind == "audio" else ("image/png" if kind == "image" else "application/octet-stream")
+    mime = (mime_type or default_mime).lower()
+    default_ext = ".wav" if kind == "audio" else (".png" if kind == "image" else ".bin")
+    ext = config.EXT_FOR_MIME.get(mime, default_ext)
+    try:
+        img_dir = config.private_dir(config.TMP_DIR / "acp-images")
+        now = time.time()
+        for pat in ("image-*", "audio-*", "blob-*", "img-*"):
+            for entry in img_dir.glob(pat):
+                if now - entry.stat().st_mtime > 3600.0:
+                    entry.unlink(missing_ok=True)
+        out_path = img_dir / f"{kind}-{uuid.uuid4().hex[:12]}{ext}"
+        out_path.write_bytes(base64.b64decode(data_b64))
+        return f'[Attached {kind} "{out_path.name}" is saved at: {out_path}]'
+    except (ValueError, OSError):
+        return None
+
+
 def prompt_text(blocks: list) -> str:
     parts = []
     for b in blocks or ():
@@ -344,26 +468,26 @@ def prompt_text(blocks: list) -> str:
             parts.append(str(b.get("text") or "").strip())
         elif t == "resource":
             r = b.get("resource", {})
-            uri = str(r.get("uri") or "")
-            parts.append(f'<file uri="{uri}">\n{r["text"]}\n</file>' if "text" in r else (_image_marker_from_uri(uri) or f"(attached: {uri})"))
+            if not isinstance(r, dict):
+                continue
+            uri = str(r.get("uri") or "").strip()
+            if isinstance(r.get("text"), str):
+                parts.append(f'<file uri="{uri}">\n{r["text"]}\n</file>')
+            elif isinstance(r.get("blob"), str) and (saved := _save_media_blob("blob", r["blob"], str(r.get("mimeType") or ""))):
+                parts.append(saved)
+            elif uri:
+                parts.append(_image_marker_from_uri(uri) or f"(attached: {uri})")
         elif t == "resource_link":
-            uri = str(b.get("uri") or "")
-            parts.append(_image_marker_from_uri(uri) or f"(see {uri})")
-        elif t in ("image", "audio") and isinstance(b.get("data"), str):
-            mime = str(b.get("mimeType") or ("audio/wav" if t == "audio" else "image/png")).lower()
-            ext = config.EXT_FOR_MIME.get(mime, ".wav" if t == "audio" else ".png")
-            try:
-                img_dir = config.private_dir(config.TMP_DIR / "acp-images")
-                now = time.time()
-                for pat in ("image-*", "audio-*", "img-*"):
-                    for entry in img_dir.glob(pat):
-                        if now - entry.stat().st_mtime > 3600.0:
-                            entry.unlink(missing_ok=True)
-                img_path = img_dir / f"{t}-{uuid.uuid4().hex[:12]}{ext}"
-                img_path.write_bytes(base64.b64decode(b["data"]))
-                parts.append(f'[Attached {t} "{img_path.name}" is saved at: {img_path}]')
-            except (ValueError, OSError):
-                pass
+            uri = str(b.get("uri") or "").strip()
+            if uri:
+                parts.append(_image_marker_from_uri(uri) or f"(see {uri})")
+        elif t in ("image", "audio"):
+            if isinstance(b.get("data"), str):
+                mime = str(b.get("mimeType") or ("audio/wav" if t == "audio" else "image/png"))
+                if (saved := _save_media_blob(t, b["data"], mime)):
+                    parts.append(saved)
+            elif (uri := str(b.get("uri") or "").strip()):
+                parts.append(_image_marker_from_uri(uri) or f"(see {uri})")
     return "\n\n".join(p for p in parts if p).strip()
 
 
@@ -419,6 +543,24 @@ def _client_supports_compaction() -> bool:
     return isinstance(sess_caps, dict) and isinstance(sess_caps.get("compaction"), dict)
 
 
+def _client_supports_notices() -> bool:
+    sess_caps = _client_capabilities.get("session")
+    return isinstance(sess_caps, dict) and isinstance(sess_caps.get("notices"), dict)
+
+
+async def emit_notice(sid: str, severity: str, title: str, description: str | None = None) -> None:
+    if not _client_supports_notices() or not title.strip():
+        return
+    payload: dict[str, object] = {
+        "sessionUpdate": "notice",
+        "severity": severity,
+        "title": title.strip(),
+    }
+    if description and description.strip():
+        payload["description"] = description.strip()
+    await notify(sid, payload)
+
+
 async def _emit_usage_update(sid: str, pressure: compaction.ContextPressure) -> None:
     if pressure.max_tokens <= 0:
         return
@@ -442,9 +584,80 @@ async def _emit_usage_update(sid: str, pressure: compaction.ContextPressure) -> 
     })
 
 
+def _future_iso_utc(raw: str | None, *, now: datetime.datetime | None = None) -> str | None:
+    """Validate an ISO-8601 timestamp with timezone offset and return UTC 'Z' if strictly in the future."""
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not _ISO_OFFSET_RE.match(s):
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(s[:-1] + "+00:00" if s[-1] in ("Z", "z") else s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    ref = now if now is not None else datetime.datetime.now(datetime.timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=datetime.timezone.utc)
+    if dt <= ref:
+        return None
+    return dt.astimezone(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _parse_quota_reset_from_message(message: str, *, now: datetime.datetime | None = None) -> str | None:
+    """Fast path: parse a future UTC ISO-8601 reset timestamp directly from a Gemini limit message."""
+    from agy_gemini.browser import usage
+
+    ref_utc = now if now is not None else datetime.datetime.now(datetime.timezone.utc)
+    if ref_utc.tzinfo is None:
+        ref_utc = ref_utc.replace(tzinfo=datetime.timezone.utc)
+    parsed = usage.parse_reset_time(message, now=ref_utc.astimezone())
+    return _future_iso_utc(parsed, now=ref_utc)
+
+
+def _resolve_quota_reset_at(message: str, *, now: datetime.datetime | None = None) -> str | None:
+    """Resolve the future UTC ISO-8601 reset timestamp for a Gemini usage limit error."""
+    from agy_gemini.browser import usage
+
+    ref_utc = now if now is not None else datetime.datetime.now(datetime.timezone.utc)
+    if ref_utc.tzinfo is None:
+        ref_utc = ref_utc.replace(tzinfo=datetime.timezone.utc)
+
+    # 1. Fast path: parse directly from the Gemini limit message/sublabel.
+    if (iso := _parse_quota_reset_from_message(message, now=ref_utc)):
+        return iso
+
+    # 2. Fallback: force a fresh live read from gemini.google.com/usage so a 90s cache
+    # from before the limit hit doesn't hide the newly spent window; fall back to cached
+    # data only if the live read fails.
+    try:
+        snap = usage.fetch_usage(force_refresh=True, timeout=8.0, ensure_running=False, allow_stale=False)
+    except Exception:
+        try:
+            snap = usage.fetch_usage(force_refresh=False, timeout=1.0, ensure_running=False, allow_stale=True)
+        except Exception:
+            return None
+    candidates: list[tuple[datetime.datetime, str]] = []
+    for win in snap.windows:
+        if win.used_percent is None or win.used_percent < 100.0:
+            continue
+        if (win_iso := _future_iso_utc(win.resets_at, now=ref_utc)):
+            dt = datetime.datetime.fromisoformat(win_iso[:-1] + "+00:00")
+            candidates.append((dt, win_iso))
+    if not candidates:
+        return None
+    # When multiple windows are spent (e.g. session and weekly), the account unblocks at the latest reset.
+    candidates.sort(key=lambda pair: pair[0])
+    return candidates[-1][1]
+
+
 class ACPSink(Sink):
     def __init__(self, sid: str) -> None:
-        self.sid, self.error_message = sid, None
+        self.sid = sid
+        self.error_message: str | None = None
+        self.error_code: int | None = None
+        self.error_data: dict[str, object] | None = None
         self._plan_only_ids: set = set()
         self._terminal_ids: set = set()
 
@@ -496,8 +709,10 @@ class ACPSink(Sink):
             ]
             if entries:
                 await notify(self.sid, {"sessionUpdate": "plan", "entries": entries})
-                self._plan_only_ids.add(rec.get("id"))
-                return
+            else:
+                await notify(self.sid, {"sessionUpdate": "plan", "entries": []})
+            self._plan_only_ids.add(rec.get("id"))
+            return
         tool_name, raw_input, _ = _unwrap_tool(rec)
         title, locs = tool_title(rec)
         await notify(self.sid, {
@@ -537,7 +752,7 @@ class ACPSink(Sink):
         await notify(self.sid, {
             "sessionUpdate": "tool_call_update", "toolCallId": f"agyg-{rec.get('id')}",
             "status": "completed" if rec.get("ok") else "failed",
-            **({"content": content} if rec.get("tool") not in ("edit_file", "write_file") and not had_terminal else {}),
+            **({"content": content} if (not rec.get("ok") or rec.get("tool") not in ("edit_file", "write_file")) and not had_terminal else {}),
             "rawOutput": raw_output if raw_output is not None else {"preview": preview},
         })
 
@@ -547,14 +762,31 @@ class ACPSink(Sink):
             if config.effective_setting("AGY_GEMINI_CHAT_FOOTER", "0")[0].strip().lower() in ("1", "true", "yes"):
                 body += f"\n\n---\nChat: {chat}"
             else:
-                await text_update(self.sid, "agent_thought_chunk", f"Chat: {chat}")
+                if _client_supports_notices():
+                    await emit_notice(self.sid, "info", "Gemini chat", chat)
+                else:
+                    await text_update(self.sid, "agent_thought_chunk", f"Chat: {chat}")
         await text_update(self.sid, "agent_message_chunk", body)
 
     async def failed(self, code: int, hint: str, stderr_tail: list[str], partial: str) -> None:
-        if code in (runner.USAGE_LIMIT_EXIT, runner.GOOGLE_VERIFICATION_EXIT):
+        self.error_data = None
+        if code == runner.USAGE_LIMIT_EXIT:
             messages = (_BRIDGE_LOG_RE.sub("", line, count=1) for line in reversed(stderr_tail))
             self.error_message = next((line.removeprefix("error: ") for line in messages if line.startswith("error: ")), hint)
+            self.error_code = ACP_QUOTA_EXCEEDED
+            # Fast-path message parsing only here so we never hold turn.lock during CDP fetches.
+            resets_at = _parse_quota_reset_from_message(self.error_message)
+            if resets_at:
+                self.error_data = {"resetsAt": resets_at}
+        elif code == runner.GOOGLE_VERIFICATION_EXIT:
+            messages = (_BRIDGE_LOG_RE.sub("", line, count=1) for line in reversed(stderr_tail))
+            self.error_message = next((line.removeprefix("error: ") for line in messages if line.startswith("error: ")), hint)
+            self.error_code = ACP_AUTH_REQUIRED
+            self.error_data = {"reason": "verification_required"}
+            await emit_notice(self.sid, "warning", "Google verification required", self.error_message)
         else:
+            self.error_code = ACP_INTERNAL_ERROR
+            self.error_data = {"exitCode": code}
             self.error_message = (
                 f"Bridge failed (exit {code}: {hint}). Run `agy-gemini doctor` in a terminal to check the setup.\n\n```\n"
                 + "\n".join(stderr_tail) + "\n```"
@@ -622,9 +854,8 @@ async def handle(msg: dict) -> None:
         if mid is not None:
             await send({"jsonrpc": "2.0", "id": mid, **({"error": error} if error else {"result": result})})
 
+    global _initialized
     try:
-        if "sessionId" in p and not valid_sid(p["sessionId"]):
-            return await reply(error={"code": -32602, "message": "invalid sessionId"})
         if method == "initialize":
             _client_info.clear()
             if isinstance(p.get("clientInfo"), dict):
@@ -632,25 +863,48 @@ async def handle(msg: dict) -> None:
             _client_capabilities.clear()
             if isinstance(p.get("clientCapabilities"), dict):
                 _client_capabilities.update(p["clientCapabilities"])
+            req_ver = p.get("protocolVersion")
+            chosen_ver = (
+                req_ver
+                if isinstance(req_ver, int) and not isinstance(req_ver, bool) and req_ver in _SUPPORTED_PROTOCOL_VERSIONS
+                else max(_SUPPORTED_PROTOCOL_VERSIONS)
+            )
+            _initialized = True
             await reply({
-                "protocolVersion": 1, "authMethods": [], "agentInfo": AGENT_INFO,
+                "protocolVersion": chosen_ver, "authMethods": [], "agentInfo": AGENT_INFO,
                 "agentCapabilities": {
                     "loadSession": True,
                     "promptCapabilities": {"image": True, "audio": True, "embeddedContext": True},
                     "mcpCapabilities": {"http": True, "sse": False},
-                    "sessionCapabilities": {"list": {}, "resume": {}, "close": {}, "delete": {}, "title": {}},
+                    "sessionCapabilities": {
+                        "list": {}, "resume": {}, "close": {}, "delete": {}, "title": {}, "systemPrompt": {},
+                    },
                 },
             })
-        elif method == "authenticate":
+            return
+        if not _initialized:
+            if mid is not None:
+                return await reply(error={"code": ACP_INVALID_REQUEST, "message": "connection not initialized; call initialize first"})
+            return
+        if "sessionId" in p and not valid_sid(p["sessionId"]):
+            return await reply(error={"code": ACP_INVALID_PARAMS, "message": "invalid sessionId"})
+        if method == "authenticate":
             await reply({})
         elif method == "session/new":
+            raw_cwd = p.get("cwd")
+            if raw_cwd is not None and not _is_abs_path(raw_cwd):
+                return await reply(error={"code": ACP_INVALID_PARAMS, "message": "cwd must be an absolute path"})
+            try:
+                sys_prompt = _parse_system_prompt_param(p.get("systemPrompt")) or ""
+            except ValueError as e:
+                return await reply(error={"code": ACP_INVALID_PARAMS, "message": str(e)})
             mode = config.current_default_mode()
             sid = "agyg-" + uuid.uuid4().hex[:12]
             model = config.current_default_model(mode=mode)
             thought_level = config.current_default_thought_level()
             mcp_servers = [m for m in (p.get("mcpServers") or ()) if isinstance(m, dict)]
-            s = Session(id=sid, cwd=p.get("cwd") or os.getcwd(), mode=mode, model=model,
-                        thought_level=thought_level, started=False,
+            s = Session(id=sid, cwd=raw_cwd or os.getcwd(), mode=mode, model=model,
+                        thought_level=thought_level, started=False, system_prompt=sys_prompt,
                         client_kind=_detect_client_kind(mcp_servers), mcp_servers=mcp_servers)
             sessions[sid] = s
             payload = _session_config_payload(s)
@@ -661,14 +915,33 @@ async def handle(msg: dict) -> None:
             await _emit_usage_update(sid, compaction.compute_pressure(s))
         elif method in ("session/load", "session/resume", "unstable_resumeSession"):
             sid = p.get("sessionId")
+            raw_cwd = p.get("cwd")
+            if raw_cwd is not None and not _is_abs_path(raw_cwd):
+                return await reply(error={"code": ACP_INVALID_PARAMS, "message": "cwd must be an absolute path"})
+            try:
+                sys_prompt = _parse_system_prompt_param(p.get("systemPrompt"))
+            except ValueError as e:
+                return await reply(error={"code": ACP_INVALID_PARAMS, "message": str(e)})
+            s = sessions.get(sid) if sid else None
+            exists_on_disk = bool(sid) and Session.exists(sid)
+            if not sid or (not exists_on_disk and (not s or not s.proc)):
+                return await reply(error=_session_not_found(sid))
             saved_cwd: str | None = None
-            if method == "session/load" and sid and Session.exists(sid):
+            if method == "session/load" and exists_on_disk:
                 raw_saved = config.read_json(config.SESS_DIR / f"{sid}.json", None)
                 if isinstance(raw_saved, dict) and isinstance(raw_saved.get("cwd"), str):
                     saved_cwd = raw_saved["cwd"]
-            s = sessions.get(sid)
-            if not s or not s.proc:
-                s = Session.load(sid, p.get("cwd"))
+            if (not s or not s.proc) and exists_on_disk:
+                s = Session.load(sid, raw_cwd)
+            assert s is not None
+            if sys_prompt is not None:
+                s.system_prompt = sys_prompt
+                if exists_on_disk:
+                    with config.file_lock(config.SESS_DIR / f"{s.id}.meta.lock", timeout=5):
+                        disk = config.read_json(config.SESS_DIR / f"{s.id}.json", None)
+                        if isinstance(disk, dict):
+                            disk["system_prompt"] = sys_prompt
+                            config.write_private(config.SESS_DIR / f"{s.id}.json", json.dumps(disk), fsync=False)
             if isinstance(p.get("mcpServers"), list):
                 s.mcp_servers = [m for m in p["mcpServers"] if isinstance(m, dict)]
             s.client_kind = _detect_client_kind(s.mcp_servers)
@@ -684,8 +957,15 @@ async def handle(msg: dict) -> None:
             await _emit_available_commands(s.id)
             await _emit_usage_update(s.id, compaction.compute_pressure(s))
         elif method == "session/list":
-            want_cwd = os.path.normcase(os.path.normpath(str(p.get("cwd") or ""))) if p.get("cwd") else ""
-            items = []
+            raw_cwd = p.get("cwd")
+            if raw_cwd is not None and raw_cwd != "" and not _is_abs_path(raw_cwd):
+                return await reply(error={"code": ACP_INVALID_PARAMS, "message": "cwd must be an absolute path"})
+            try:
+                offset = _decode_list_cursor(p.get("cursor"))
+            except ValueError as e:
+                return await reply(error={"code": ACP_INVALID_PARAMS, "message": str(e)})
+            want_cwd = os.path.normcase(os.path.normpath(str(raw_cwd))) if raw_cwd else ""
+            rows: list[tuple[int, str, dict[str, object]]] = []
             for fp in chats._iter_session_files():
                 if not valid_sid(fp.stem):
                     continue
@@ -698,11 +978,20 @@ async def handle(msg: dict) -> None:
                 scwd = str(data.get("cwd") or "")
                 if want_cwd and os.path.normcase(os.path.normpath(scwd)) != want_cwd:
                     continue
-                entry = {"sessionId": fp.stem, "cwd": scwd,
-                         "updatedAt": datetime.datetime.fromtimestamp(st.st_mtime, tz=datetime.timezone.utc).isoformat(),
-                         **({"title": str(data["title"])} if data.get("title") else {})}
-                items.append(entry)
-            await reply({"sessions": items[:100]})
+                entry: dict[str, object] = {
+                    "sessionId": fp.stem,
+                    "cwd": scwd,
+                    "updatedAt": _utc_iso(st.st_mtime),
+                    **({"title": str(data["title"])} if data.get("title") else {}),
+                }
+                rows.append((st.st_mtime_ns, fp.stem, entry))
+            rows.sort(key=lambda row: (-row[0], row[1]))
+            page_end = offset + _SESSION_LIST_PAGE_SIZE
+            page_items = [row[2] for row in rows[offset:page_end]]
+            res_list: dict[str, object] = {"sessions": page_items}
+            if page_end < len(rows):
+                res_list["nextCursor"] = _encode_list_cursor(page_end)
+            await reply(res_list)
         elif method in ("session/close", "session/delete"):
             sid = p.get("sessionId")
             if sid:
@@ -735,54 +1024,67 @@ async def handle(msg: dict) -> None:
             sid = p.get("sessionId")
             s = sessions.get(sid) or (Session.load(sid, None) if Session.exists(sid) else None)
             if not s:
-                return await reply(error={"code": -32602, "message": "unknown session"})
-            title = str(p.get("title") or "").strip()[:200]
+                return await reply(error=_session_not_found(sid))
+            raw_title = p.get("title")
+            if not isinstance(raw_title, str):
+                return await reply(error={"code": ACP_INVALID_PARAMS, "message": "title must be a non-empty string"})
+            title = _CTRL_CHARS_RE.sub(" ", raw_title).strip()[:200].strip()
+            if not title:
+                return await reply(error={"code": ACP_INVALID_PARAMS, "message": "title must be a non-empty string"})
             with config.file_lock(config.SESS_DIR / f"{s.id}.meta.lock", timeout=5):
-                prev_mcp, prev_kind, prev_proc = s.mcp_servers, s.client_kind, s.proc
-                s = sessions[s.id] = Session.load(s.id, s.cwd)
-                s.mcp_servers, s.client_kind, s.proc, s.title = prev_mcp, prev_kind, prev_proc, title
+                if Session.exists(s.id):
+                    prev_mcp, prev_kind, prev_proc = s.mcp_servers, s.client_kind, s.proc
+                    s = sessions[s.id] = Session.load(s.id, s.cwd)
+                    s.mcp_servers, s.client_kind, s.proc = prev_mcp, prev_kind, prev_proc
+                s.title = title
                 s.save()
             await reply({})
-            await notify(s.id, {"sessionUpdate": "session_info_update", "title": title})
+            await notify(s.id, {"sessionUpdate": "session_info_update", "title": title, "updatedAt": _utc_iso()})
         elif method == "session/set_config_option":
-            s = sessions.get(p.get("sessionId"))
+            sid = p.get("sessionId")
+            s = sessions.get(sid)
             if not s:
-                return await reply(error={"code": -32602, "message": "unknown session"})
+                return await reply(error=_session_not_found(sid))
             try:
                 opts = _apply_config_option(s, str(p.get("configId") or ""), p.get("value"))
             except ValueError as e:
-                return await reply(error={"code": -32602, "message": str(e)})
+                return await reply(error={"code": ACP_INVALID_PARAMS, "message": str(e)})
             await reply({"configOptions": opts})
         elif method == "session/set_mode":
-            s = sessions.get(p.get("sessionId"))
+            sid = p.get("sessionId")
+            s = sessions.get(sid)
             if not s:
-                return await reply(error={"code": -32602, "message": "unknown session"})
+                return await reply(error=_session_not_found(sid))
             try:
                 opts = _apply_config_option(s, "mode", p.get("modeId"))
             except ValueError as e:
-                return await reply(error={"code": -32602, "message": str(e)})
+                return await reply(error={"code": ACP_INVALID_PARAMS, "message": str(e)})
             await reply({})
             await notify(s.id, {"sessionUpdate": "current_mode_update", "currentModeId": s.mode})
             await notify(s.id, {"sessionUpdate": "config_option_update", "configOptions": opts})
         elif method == "session/set_model":
-            s = sessions.get(p.get("sessionId"))
+            sid = p.get("sessionId")
+            s = sessions.get(sid)
             if not s:
-                return await reply(error={"code": -32602, "message": "unknown session"})
+                return await reply(error=_session_not_found(sid))
             try:
                 opts = _apply_config_option(s, "model", p.get("modelId"))
             except ValueError as e:
-                return await reply(error={"code": -32602, "message": str(e)})
+                return await reply(error={"code": ACP_INVALID_PARAMS, "message": str(e)})
             await reply({})
             await notify(s.id, {"sessionUpdate": "config_option_update", "configOptions": opts})
         elif method == "session/prompt":
             sid = p.get("sessionId")
             s = sessions.get(sid) or (Session.load(sid, None) if Session.exists(sid) else None)
             if not s:
-                return await reply(error={"code": -32602, "message": "unknown session"})
+                return await reply(error=_session_not_found(sid))
             sessions[sid] = s
             if s.proc:
-                return await reply(error={"code": -32000, "message": "a task is already running in this session"})
-            text = prompt_text(p.get("prompt"))
+                return await reply(error={"code": ACP_SESSION_BUSY, "message": "a task is already running in this session"})
+            raw_prompt = p.get("prompt")
+            if not isinstance(raw_prompt, list):
+                return await reply(error={"code": ACP_INVALID_PARAMS, "message": "prompt must be an array of content blocks"})
+            text = prompt_text(raw_prompt)
             if not text.strip():
                 return await reply({"stopReason": "end_turn"})
             if (local_cmd := commands.match_local_command(text)) is not None:
@@ -793,16 +1095,37 @@ async def handle(msg: dict) -> None:
                 return await reply({"stopReason": "end_turn"})
             with config.file_lock(config.SESS_DIR / f"{sid}.turn.lock", blocking=False):
                 with config.file_lock(config.SESS_DIR / f"{sid}.meta.lock", timeout=5):
-                    prev_mcp, prev_kind = s.mcp_servers, s.client_kind
-                    s = sessions[sid] = Session.load(sid, s.cwd)
-                    s.mcp_servers, s.client_kind = prev_mcp, prev_kind or _detect_client_kind(prev_mcp)
+                    if Session.exists(sid):
+                        prev_mcp, prev_kind = s.mcp_servers, s.client_kind
+                        s = sessions[sid] = Session.load(sid, s.cwd)
+                        s.mcp_servers, s.client_kind = prev_mcp, prev_kind or _detect_client_kind(prev_mcp)
+                    else:
+                        s.client_kind = s.client_kind or _detect_client_kind(s.mcp_servers)
                 _sync_bridge(s)
                 if not await asyncio.to_thread(_ensure_server_running):
-                    return await reply(error={"code": -32000, "message": "AGY-Gemini MCP server did not start. Run agy-gemini doctor for details."})
+                    return await reply(error={"code": ACP_INTERNAL_ERROR, "message": "AGY-Gemini MCP server did not start. Run agy-gemini doctor for details."})
                 sink = ACPSink(sid)
                 stop_reason = await runner.run_turn(s, text, sink, persistent_chat=True, defer_housekeeping=True, skip_local_health=True)
             if sink.error_message:
-                return await reply(error={"code": -32000, "message": sink.error_message})
+                err_data = dict(sink.error_data) if sink.error_data else {}
+                # Run the live usage fallback outside turn.lock so we don't block other turns or hold the lock.
+                if sink.error_code == ACP_QUOTA_EXCEEDED and "resetsAt" not in err_data:
+                    try:
+                        resets_at = await asyncio.wait_for(
+                            asyncio.to_thread(_resolve_quota_reset_at, sink.error_message),
+                            timeout=10.0,
+                        )
+                    except asyncio.TimeoutError:
+                        resets_at = None
+                    if resets_at:
+                        err_data["resetsAt"] = resets_at
+                err_obj: dict[str, object] = {
+                    "code": sink.error_code if sink.error_code is not None else ACP_INTERNAL_ERROR,
+                    "message": sink.error_message,
+                }
+                if err_data:
+                    err_obj["data"] = err_data
+                return await reply(error=err_obj)
             await reply({"stopReason": stop_reason})
         elif method == "session/cancel":
             sid = str(p.get("sessionId") or "")
@@ -814,12 +1137,14 @@ async def handle(msg: dict) -> None:
         elif mid is not None:
             await reply(error={"code": -32601, "message": f"method not found: {method}"})
     except BlockingIOError:
-        await reply(error={"code": -32000, "message": "a task is already running in this session"})
+        await reply(error={"code": ACP_SESSION_BUSY, "message": "a task is already running in this session"})
     except Exception as e:
         await reply(error={"code": -32603, "message": f"{type(e).__name__}: {e}"})
 
 
 async def _serve() -> None:
+    global _initialized
+    _initialized = False
     rpc_srv, pending = await _start_rpc_server(), set()
     try:
         while (line := await asyncio.to_thread(sys.stdin.readline)):
