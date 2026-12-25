@@ -144,6 +144,6 @@ register(SlashCommand(
 ))
 register(SlashCommand(
     name="status",
-    description="Show session model, context pressure, turn count, chat cleanup queue, and MCP server health (local, no AI turn)",
+    description="Show session model, context pressure, turn count, Gemini chat URL, chat cleanup queue, and MCP server health (local, no AI turn)",
     handler=_handle_status,
 ))

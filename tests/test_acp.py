@@ -396,19 +396,20 @@ class TestACP(unittest.TestCase):
             far_res = next(m["result"] for m in sent if m.get("id") == 6)
             self.assertEqual(far_res, {"sessions": []})
 
-            # 5. Notice updates emitted when client advertises session.notices (no Chat: in agent_thought_chunk).
+            # 5. answer() does not emit per-turn Gemini chat notices, footers, or thought chunks;
+            #    verification warnings still emit a notice when client advertises session.notices.
             sent.clear()
             sink = acp.ACPSink(sid)
-            with mock.patch.object(config, "effective_setting", return_value=("0", "default")):
-                await sink.answer("All done.", "https://gemini.google.com/app/abc123")
+            await sink.answer("All done.", "https://gemini.google.com/app/abc123")
             await sink.failed(runner.GOOGLE_VERIFICATION_EXIT, runner.GOOGLE_VERIFICATION_HINT, ["[agy-gemini 10:00:00] error: Please verify in Chrome"], "")
             updates = [m["params"]["update"] for m in sent if m.get("method") == "session/update"]
             notices = [u for u in updates if u.get("sessionUpdate") == "notice"]
-            self.assertEqual(len(notices), 2)
-            self.assertEqual(notices[0]["severity"], "info")
-            self.assertEqual(notices[1]["severity"], "warning")
-            self.assertEqual(notices[1]["title"], "Google verification required")
-            self.assertFalse(any(u.get("sessionUpdate") == "agent_thought_chunk" and "Chat:" in u["content"]["text"] for u in updates))
+            self.assertEqual(len(notices), 1)
+            self.assertEqual(notices[0]["severity"], "warning")
+            self.assertEqual(notices[0]["title"], "Google verification required")
+            msg_chunks = [u["content"]["text"] for u in updates if u.get("sessionUpdate") == "agent_message_chunk"]
+            self.assertEqual(msg_chunks, ["All done."])
+            self.assertFalse(any("abc123" in str(u) for u in updates))
 
         with mock.patch.object(acp, "send", side_effect=fake_send), mock.patch.object(acp, "_sync_bridge"):
             asyncio.run(flow())
@@ -578,6 +579,10 @@ class TestACP(unittest.TestCase):
         assert st_cmd is not None and st_cmd.handler is not None
         s = runner.Session(id="agyg-stat1", cwd=str(self.ws), model="deep", chat="https://gemini.google.com/app/1111222233334444", chat_turns=4)
         s.save()
+        with mock.patch.object(config, "server_settings", return_value={"PORT": 8791}), \
+             mock.patch.object(config, "http_health_ok", return_value=True):
+            status_with_chat = asyncio.run(st_cmd.handler(s, st_args))
+        self.assertIn("https://gemini.google.com/app/1111222233334444", status_with_chat)
         # Simulate TTL cleanup clearing chat on disk while in-memory session still holds old values.
         persisted = runner.Session.load("agyg-stat1", str(self.ws))
         persisted.chat, persisted.chat_turns = None, 0

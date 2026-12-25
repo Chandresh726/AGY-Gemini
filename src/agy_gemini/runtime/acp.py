@@ -763,15 +763,8 @@ class ACPSink(Sink):
         })
 
     async def answer(self, text: str, chat: str | None) -> None:
+        del chat
         body = text.strip() or "(The model returned an empty answer.)"
-        if chat:
-            if config.effective_setting("AGY_GEMINI_CHAT_FOOTER", "0")[0].strip().lower() in ("1", "true", "yes"):
-                body += f"\n\n---\nChat: {chat}"
-            else:
-                if _client_supports_notices():
-                    await emit_notice(self.sid, "info", "Gemini chat", chat)
-                else:
-                    await text_update(self.sid, "agent_thought_chunk", f"Chat: {chat}")
         await text_update(self.sid, "agent_message_chunk", body)
 
     async def failed(self, code: int, hint: str, stderr_tail: list[str], partial: str) -> None:

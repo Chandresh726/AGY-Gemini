@@ -80,11 +80,10 @@ class TerminalSink:
             print(f" {' ok' if rec.get('ok') else ' failed'}", file=sys.stderr, flush=True)
 
     async def answer(self, text: str, chat: str | None) -> None:
+        del chat
         if text:
             sys.stdout.write(text if text.endswith("\n") else text + "\n")
             sys.stdout.flush()
-        if chat and not self.quiet:
-            print(f"chat: {chat}", file=sys.stderr, flush=True)
 
     async def failed(self, code: int, hint: str, stderr_tail: list[str], partial: str) -> None:
         self.exit_code = code

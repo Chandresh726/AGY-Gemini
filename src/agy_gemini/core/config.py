@@ -930,7 +930,6 @@ def documented_keys() -> tuple[tuple[str, str], ...]:
         ("AGY_GEMINI_VERIFY_WAIT", "180"),
         ("AGY_GEMINI_AUTO_DELETE_CHATS", "1"),
         ("AGY_GEMINI_CHAT_TTL_HOURS", "24"),
-        ("AGY_GEMINI_CHAT_FOOTER", "0"),
         ("AGY_GEMINI_CLIENT_FS", "0"),
         ("AGY_GEMINI_CLIENT_TERMINAL", "0"),
         ("AGY_GEMINI_REQUIRE_PERMISSION", "0"),
