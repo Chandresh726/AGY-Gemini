@@ -240,7 +240,8 @@ def _sync_bridge(s: Session, *, refresh: bool = False) -> None:
         mcp_servers=s.mcp_servers, rpc_url=_rpc_url, rpc_token=_rpc_token)
     if s.mcp_servers:
         snap = list(s.mcp_servers)
-        threading.Thread(target=lambda: client_proxy.discover_client_tools(bridge={"mcp_servers": snap}, refresh=refresh), daemon=True).start()
+        ck = s.client_kind
+        threading.Thread(target=lambda: client_proxy.discover_client_tools(bridge={"mcp_servers": snap, "client_kind": ck}, refresh=refresh), daemon=True).start()
 
 
 async def send(msg: dict) -> None:
@@ -493,9 +494,14 @@ def prompt_text(blocks: list) -> str:
 
 def _unwrap_tool(rec: dict) -> tuple[str, dict, bool]:
     tool, a = str(rec.get("tool") or "?"), rec.get("args") or {}
-    if tool == "tool_call" and isinstance(a, dict) and isinstance(a.get("name"), str) and a["name"].strip():
+    if tool in ("tool_call", "mcp_call") and isinstance(a, dict) and isinstance(a.get("name"), str) and a["name"].strip():
         inner = a.get("arguments")
-        return a["name"].strip(), (inner if isinstance(inner, dict) else {}), True
+        inner_name = a["name"].strip()
+        if tool == "mcp_call":
+            srv = str(a.get("server") or "").strip()
+            if srv:
+                inner_name = f"[{srv}] {inner_name}"
+        return inner_name, (inner if isinstance(inner, dict) else {}), True
     return tool, (a if isinstance(a, dict) else {}), False
 
 

@@ -295,7 +295,7 @@ class TestServerMCP(unittest.TestCase):
         self.assertIn("submit_answer", init["instructions"])
         self.assertIn("/workspace", init["instructions"])
 
-        # List 12 tools in sandbox mode (10 core + sandbox-only list_files/delete_file)
+        # List 14 tools in sandbox mode (12 core incl. mcp_search/mcp_call + sandbox-only list_files/delete_file)
         hdrs = {"Authorization": f"Bearer {access}", "Accept": "application/json, text/event-stream",
                 "Mcp-Session-Id": sid}
         st, body, _ = self._req("POST", "/mcp", headers=hdrs, json_body={
@@ -306,6 +306,7 @@ class TestServerMCP(unittest.TestCase):
         expected = {
             "read_file", "write_file", "edit_file", "glob", "search", "run_command",
             "submit_answer", "report_progress", "update_plan", "ask_user",
+            "mcp_search", "mcp_call",
             "list_files", "delete_file",
         }
         self.assertEqual(set(names), expected)

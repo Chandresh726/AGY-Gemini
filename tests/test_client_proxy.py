@@ -617,6 +617,138 @@ class TestClientIntegration(unittest.TestCase):
                  mock.patch.object(client_mcp, "list_tools", side_effect=effect if isinstance(effect, Exception) else None, return_value=None if isinstance(effect, Exception) else effect):
                 self.assertEqual(client_mcp.discover_client_tools(), [])
 
+    def test_generic_acp_native_flat_and_mcp_search_call_routing(self) -> None:
+        from mcp.server.mcpserver.exceptions import ToolError
+        from agy_gemini.mcp import server
+        from agy_gemini.runtime import acp
+
+        # 1. Generic native-client server detection works for any ACP client
+        self.assertTrue(client_mcp.is_native_client_server("t3-code", "t3-code"))
+        self.assertTrue(client_mcp.is_native_client_server("t3-code", "t3"))
+        self.assertTrue(client_mcp.is_native_client_server("zed", "zed-editor"))
+        self.assertTrue(client_mcp.is_native_client_server("cursor-mcp", "cursor"))
+        self.assertFalse(client_mcp.is_native_client_server("cloudflare", "t3-code"))
+        self.assertFalse(client_mcp.is_native_client_server("github", "zed-editor"))
+        self.assertFalse(client_mcp.is_native_client_server("github", "generic"))
+
+        # 2. Register a generic ACP client ("zed-editor") with its native server + 2 external MCPs + 1 failing HTTP MCP
+        client_mcp.register_bridge(
+            "agyg-zed1",
+            cwd=str(self.ws),
+            client_kind="zed-editor",
+            mcp_servers=[
+                {"name": "zed", "type": "stdio", "command": "zed-mcp"},
+                {"name": "cloudflare", "type": "stdio", "command": "cf-mcp"},
+                {"name": "dodopayments", "type": "stdio", "command": "dodo-mcp"},
+                {"name": "vercel", "type": "http", "url": "https://mcp.vercel.com"},
+            ],
+        )
+
+        fake_catalog = {
+            "zed": [
+                {"server": "zed", "name": "zed_open_buffer", "description": "Open editor buffer",
+                 "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}}},
+            ],
+            "cloudflare": [
+                {"server": "cloudflare", "name": "docs", "description": "Search Cloudflare Workers docs",
+                 "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}}},
+                {"server": "cloudflare", "name": "search", "description": "Search Cloudflare resources",
+                 "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}}},
+            ],
+            "dodopayments": [
+                {"server": "dodopayments", "name": "search", "description": "Search DodoPayments API",
+                 "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}}},
+                {"server": "dodopayments", "name": "list_products", "description": "List billing products",
+                 "inputSchema": {"type": "object", "properties": {}}},
+            ],
+        }
+
+        def fake_list_tools(br: dict, *, query: str = "", refresh: bool = False) -> list[dict]:
+            srv = br["mcp_servers"][0]
+            sname = str(srv.get("name") or "")
+            if sname == "vercel":
+                raise RuntimeError("HTTP 401 Unauthorized")
+            return list(fake_catalog.get(sname, []))
+
+        with mock.patch.object(client_mcp, "list_tools", side_effect=fake_list_tools):
+            # list_tools exposes AGY-Gemini native tools (incl. mcp_search/mcp_call) + zed native flat,
+            # while cloudflare & dodopayments stay deferred (not flattened).
+            exposed_names = [t.name for t in asyncio.run(server.mcp.list_tools())]
+            self.assertIn("mcp_search", exposed_names)
+            self.assertIn("mcp_call", exposed_names)
+            self.assertIn("zed_open_buffer", exposed_names)
+            self.assertNotIn("docs", exposed_names)
+            self.assertNotIn("list_products", exposed_names)
+            self.assertNotIn("cloudflare__search", exposed_names)
+
+            # Overview mode (empty query & server) lists deferred servers + tool counts + vercel error
+            ov_res = asyncio.run(server.mcp.call_tool("mcp_search", {"session_id": "agyg-zed1"}))
+            ov = json.loads(ov_res.content[0].text)
+            srv_by_name = {s["name"]: s for s in ov["servers"]}
+            self.assertEqual(set(srv_by_name), {"cloudflare", "dodopayments", "vercel"})
+            self.assertEqual(srv_by_name["cloudflare"]["tool_count"], 2)
+            self.assertEqual(srv_by_name["vercel"]["status"], "error")
+            self.assertIn("401", srv_by_name["vercel"]["error"])
+            self.assertEqual(ov["direct_servers"], ["zed"])
+
+            # Filtered search returns matching schemas and omits direct servers by default
+            s_res = asyncio.run(server.mcp.call_tool("mcp_search", {"query": "workers docs", "session_id": "agyg-zed1"}))
+            s_data = json.loads(s_res.content[0].text)
+            self.assertEqual(len(s_data["tools"]), 1)
+            self.assertEqual(s_data["tools"][0]["server"], "cloudflare")
+            self.assertEqual(s_data["tools"][0]["name"], "docs")
+            self.assertIn("inputSchema", s_data["tools"][0])
+
+            # mcp_call dispatches cleanly with explicit server and preserves ImageContent
+            png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode("ascii")
+            calls: list[tuple[str, str, dict]] = []
+
+            def fake_call_tool(br: dict, orig_name: str, args: dict, server: str = "") -> dict:
+                calls.append((server, orig_name, dict(args)))
+                return {
+                    "content": [
+                        {"type": "text", "text": json.dumps({"ok": True, "tool": orig_name})},
+                        {"type": "image", "data": png_b64, "mimeType": "image/png"},
+                    ],
+                    "isError": False,
+                }
+
+            with mock.patch.object(client_mcp, "call_tool", side_effect=fake_call_tool):
+                res = asyncio.run(server.mcp.call_tool("mcp_call", {
+                    "server": "cloudflare", "name": "docs", "arguments": {"query": "r2"}, "session_id": "agyg-zed1",
+                }))
+                self.assertFalse(res.is_error)
+                self.assertEqual(len(res.content), 2)
+                self.assertEqual(res.content[1].type, "image")
+                self.assertEqual(calls[-1], ("cloudflare", "docs", {"query": "r2"}))
+
+                # Unique tool name without server auto-resolves server
+                res2 = asyncio.run(server.mcp.call_tool("mcp_call", {
+                    "name": "list_products", "arguments": {}, "session_id": "agyg-zed1",
+                }))
+                self.assertFalse(res2.is_error)
+                self.assertEqual(calls[-1], ("dodopayments", "list_products", {}))
+
+                # Ambiguous tool name without server raises a clear disambiguation ToolError
+                with self.assertRaisesRegex(ToolError, "multiple MCP servers"):
+                    asyncio.run(server.mcp.call_tool("mcp_call", {
+                        "name": "search", "arguments": {"q": "x"}, "session_id": "agyg-zed1",
+                    }))
+
+                # Unknown tool name raises a clear ToolError
+                with self.assertRaisesRegex(ToolError, "not found"):
+                    asyncio.run(server.mcp.call_tool("mcp_call", {
+                        "name": "nonexistent_tool", "session_id": "agyg-zed1",
+                    }))
+
+        # 3. ACPSink unwraps mcp_call just like tool_call
+        title, locs = acp.tool_title({
+            "tool": "mcp_call",
+            "args": {"server": "cloudflare", "name": "docs", "arguments": {"path": "C:/tmp/doc.md"}},
+        })
+        self.assertEqual(title, "[cloudflare] docs")
+        self.assertEqual(locs, [{"path": "C:/tmp/doc.md"}])
+
 
 if __name__ == "__main__":
     unittest.main()

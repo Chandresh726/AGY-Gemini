@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import secrets
 import subprocess
 import threading
@@ -21,6 +22,7 @@ BRIDGES_FILE = config.STATE_DIR / "client-bridges.json"
 BRIDGES_LOCK = config.STATE_DIR / "client-bridges.lock"
 TOOLS_CACHE_FILE = config.STATE_DIR / "client-tools-cache.json"
 _TOOLS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_TOOLS_ERROR_CACHE: dict[str, tuple[float, str]] = {}
 _TOOLS_CACHE_TTL_S = 60.0
 _TOOLS_CACHE_LOCK = threading.Lock()
 _HTTP_SESSIONS: dict[tuple[str, tuple[tuple[str, str], ...]], tuple[float, str]] = {}
@@ -438,6 +440,25 @@ def _server_cache_key(srv: dict[str, Any]) -> str:
     }, sort_keys=True)
 
 
+def _norm_id(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", str(value or "").strip().lower()).strip("-")
+
+
+def is_native_client_server(server_name: str, client_kind: str) -> bool:
+    """Return True when an MCP server belongs to the ACP client itself (e.g. t3-code for t3-code, zed for zed-editor)."""
+    srv, ck = _norm_id(server_name), _norm_id(client_kind)
+    if not srv or not ck or ck == "generic":
+        return False
+    return srv == ck or srv.startswith(ck + "-") or ck.startswith(srv + "-")
+
+
+def _server_transport(srv: dict[str, Any]) -> str:
+    stype = str(srv.get("type") or "").strip().lower()
+    if stype:
+        return stype
+    return "http" if srv.get("url") else "stdio"
+
+
 def list_tools(bridge: dict[str, Any], *, query: str = "", refresh: bool = False) -> list[dict[str, Any]]:
     now, found, q = time.monotonic(), [], (query or "").strip().lower()
     for srv in bridge.get("mcp_servers") or ():
@@ -447,13 +468,22 @@ def list_tools(bridge: dict[str, Any], *, query: str = "", refresh: bool = False
         ckey = _server_cache_key(srv)
         with _TOOLS_CACHE_LOCK:
             cached = _TOOLS_CACHE.get(ckey)
+            cached_err = _TOOLS_ERROR_CACHE.get(ckey)
         if not refresh and cached and now - cached[0] < _TOOLS_CACHE_TTL_S:
             raw_tools = cached[1]
+        elif not refresh and cached_err and now - cached_err[0] < _TOOLS_CACHE_TTL_S:
+            raise RuntimeError(cached_err[1])
         else:
-            res = _mcp_request(srv, "tools/list", {}, timeout=30.0)
+            try:
+                res = _mcp_request(srv, "tools/list", {}, timeout=30.0)
+            except RuntimeError as exc:
+                with _TOOLS_CACHE_LOCK:
+                    _TOOLS_ERROR_CACHE[ckey] = (now, str(exc))
+                raise
             raw_tools = res.get("tools") if isinstance(res.get("tools"), list) else []
             with _TOOLS_CACHE_LOCK:
                 _TOOLS_CACHE[ckey] = (now, raw_tools)
+                _TOOLS_ERROR_CACHE.pop(ckey, None)
         for t in raw_tools:
             if isinstance(t, dict) and t.get("name"):
                 item = {"server": sname, "name": str(t["name"]),
@@ -471,12 +501,19 @@ def load_cached_client_tools() -> list[dict[str, Any]]:
 
 
 def save_cached_client_tools(tools: list[dict[str, Any]]) -> None:
-    clean = [
-        {"server": str(t.get("server") or "mcp"), "name": str(t["name"]),
-         "description": str(t.get("description") or "").strip(),
-         "inputSchema": t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {"type": "object", "properties": {}}}
-        for t in tools if isinstance(t, dict) and t.get("name")
-    ]
+    clean = []
+    for t in tools:
+        if not (isinstance(t, dict) and t.get("name")):
+            continue
+        entry: dict[str, Any] = {
+            "server": str(t.get("server") or "mcp"),
+            "name": str(t["name"]),
+            "description": str(t.get("description") or "").strip(),
+            "inputSchema": t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {"type": "object", "properties": {}},
+        }
+        if isinstance(t.get("native"), bool):
+            entry["native"] = t["native"]
+        clean.append(entry)
     if clean:
         try:
             config.write_json(TOOLS_CACHE_FILE, {"updated_at": round(time.time(), 1), "tools": clean})
@@ -484,37 +521,129 @@ def save_cached_client_tools(tools: list[dict[str, Any]]) -> None:
             pass
 
 
-def discover_client_tools(*, bridge: dict[str, Any] | None = None, refresh: bool = False) -> list[dict[str, Any]]:
+def _collect_bridge_servers(bridge: dict[str, Any] | None) -> list[tuple[dict[str, Any], set[str]]] | None:
+    """Return deduplicated (server_dict, client_kinds) pairs, or None when no active bridges exist."""
     if bridge is not None:
-        if bridge.get("mcp_servers"):
-            try:
-                if (live := list_tools(bridge, refresh=refresh)):
-                    save_cached_client_tools(live)
-                    return live
-            except RuntimeError:
-                pass
-        return []
+        ck = str(bridge.get("client_kind") or "").strip()
+        kinds = {ck} if ck else set()
+        return [(s, kinds) for s in (bridge.get("mcp_servers") or ()) if isinstance(s, dict)]
     bridges = active_bridges()
-    if bridges:
-        seen_srvs: dict[str, dict[str, Any]] = {}
-        for br in sorted(bridges.values(), key=lambda e: float(e.get("updated") or 0), reverse=True):
-            for s in br.get("mcp_servers") or ():
-                if isinstance(s, dict):
-                    key = str(s.get("name") or s.get("url") or s.get("command") or "").strip().lower() or _server_cache_key(s)
-                    if key not in seen_srvs:
-                        seen_srvs[key] = s
-        if not seen_srvs:
-            return []
-        live: list[dict[str, Any]] = []
-        for srv in seen_srvs.values():
-            try:
-                live.extend(list_tools({"mcp_servers": [srv]}, refresh=refresh))
-            except RuntimeError:
+    if not bridges:
+        return None
+    seen: dict[str, tuple[dict[str, Any], set[str]]] = {}
+    for br in sorted(bridges.values(), key=lambda e: float(e.get("updated") or 0), reverse=True):
+        ck = str(br.get("client_kind") or "").strip()
+        for s in br.get("mcp_servers") or ():
+            if not isinstance(s, dict):
                 continue
-        if live:
-            save_cached_client_tools(live)
-        return live
-    return load_cached_client_tools()
+            key = str(s.get("name") or s.get("url") or s.get("command") or "").strip().lower() or _server_cache_key(s)
+            if key not in seen:
+                seen[key] = (s, {ck} if ck else set())
+            elif ck:
+                seen[key][1].add(ck)
+    return list(seen.values())
+
+
+def discover_client_inventory(
+    *, bridge: dict[str, Any] | None = None, refresh: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return (servers_info, tools) across the given bridge, active bridges, or disk cache."""
+    collected = _collect_bridge_servers(bridge)
+    if collected is None:
+        cached = load_cached_client_tools()
+        by_srv: dict[str, dict[str, Any]] = {}
+        for item in cached:
+            sname = str(item.get("server") or "mcp")
+            info = by_srv.setdefault(sname, {
+                "name": sname,
+                "transport": "cached",
+                "native": item.get("native") if isinstance(item.get("native"), bool) else True,
+                "status": "ok",
+                "tool_count": 0,
+            })
+            info["tool_count"] += 1
+        return list(by_srv.values()), cached
+    if not collected:
+        return [], []
+    servers_info: list[dict[str, Any]] = []
+    live: list[dict[str, Any]] = []
+    for srv, kinds in collected:
+        sname = str(srv.get("name") or srv.get("url") or srv.get("command") or "mcp")
+        is_native = any(is_native_client_server(sname, ck) for ck in kinds)
+        info: dict[str, Any] = {
+            "name": sname,
+            "transport": _server_transport(srv),
+            "native": is_native,
+            "status": "ok",
+            "tool_count": 0,
+        }
+        try:
+            srv_tools = list_tools({"mcp_servers": [srv]}, refresh=refresh)
+        except RuntimeError as exc:
+            info["status"] = "error"
+            info["error"] = str(exc)
+            servers_info.append(info)
+            continue
+        tagged = [{**t, "native": is_native} for t in srv_tools]
+        info["tool_count"] = len(tagged)
+        servers_info.append(info)
+        live.extend(tagged)
+    if live:
+        save_cached_client_tools(live)
+    return servers_info, live
+
+
+def discover_client_tools(*, bridge: dict[str, Any] | None = None, refresh: bool = False) -> list[dict[str, Any]]:
+    _, tools = discover_client_inventory(bridge=bridge, refresh=refresh)
+    return tools
+
+
+def search_client_tools(
+    tools: list[dict[str, Any]], *, query: str = "", server: str = "", limit: int = 10,
+) -> tuple[list[dict[str, Any]], int]:
+    """Rank and return up to `limit` matching tools along with the total match count."""
+    q = (query or "").strip().lower()
+    srv_q = (server or "").strip().lower()
+    srv_norm = _norm_id(srv_q)
+    tokens = re.findall(r"[a-z0-9]+", q)
+    max_items = max(1, min(int(limit or 10), 25))
+
+    candidates = tools
+    if srv_q:
+        exact = [t for t in tools if str(t.get("server") or "").strip().lower() == srv_q
+                 or _norm_id(str(t.get("server") or "")) == srv_norm]
+        candidates = exact if exact else [
+            t for t in tools
+            if srv_q in str(t.get("server") or "").lower() or (srv_norm and srv_norm in _norm_id(str(t.get("server") or "")))
+        ]
+
+    scored: list[tuple[int, str, str, dict[str, Any]]] = []
+    for t in candidates:
+        sname = str(t.get("server") or "")
+        tname = str(t.get("name") or "")
+        desc = str(t.get("description") or "")
+        sl, nl, dl = sname.lower(), tname.lower(), desc.lower()
+        if not q:
+            scored.append((1, sl, nl, t))
+            continue
+        score = 0
+        if nl == q or f"{sl}/{nl}" == q or f"{sl}:{nl}" == q or f"{sl}__{nl}" == q:
+            score += 100
+        elif nl.startswith(q):
+            score += 60
+        elif q in nl:
+            score += 40
+        if q in sl:
+            score += 30
+        if q in dl:
+            score += 20
+        if tokens and all(tok in nl or tok in sl or tok in dl for tok in tokens):
+            score += sum(15 if tok in nl else (10 if tok in sl else 5) for tok in tokens)
+        if score > 0:
+            scored.append((score, sl, nl, t))
+
+    scored.sort(key=lambda r: (-r[0], r[1], r[2]))
+    return [r[3] for r in scored[:max_items]], len(scored)
 
 
 def call_tool(bridge: dict[str, Any], tool_name: str, arguments: dict[str, Any] | None = None,

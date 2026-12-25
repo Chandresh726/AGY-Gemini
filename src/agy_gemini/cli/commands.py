@@ -859,18 +859,34 @@ def cmd_server(argv: list[str]) -> int:
         native_tools = [t.name for t in server.mcp._tool_manager.list_tools()]
         proxied_objs = server.mcp._build_proxied_tools(set(native_tools))
         proxied_tools = [{"name": t.name, "server": server.mcp._proxied_routes.get(t.name, ("", ""))[0]} for t in proxied_objs]
+        direct_servers = {item["server"] for item in proxied_tools if item["server"]}
+        servers_info, all_client_tools = client_proxy.discover_client_inventory()
+        deferred_servers = [s for s in servers_info if s.get("name") not in direct_servers]
+        deferred_count = sum(int(s.get("tool_count") or 0) for s in deferred_servers)
         live_br = client_proxy.resolve_bridge("")
-        source = "live" if (live_br and live_br.get("mcp_servers")) else ("cache" if proxied_tools else "none")
+        source = "live" if (live_br and live_br.get("mcp_servers")) else ("cache" if (proxied_tools or all_client_tools) else "none")
         if as_json:
-            print(json.dumps({"native": native_tools, "client_proxied": proxied_tools,
-                              "client_source": source, "total": len(native_tools) + len(proxied_tools)}, indent=2))
+            print(json.dumps({
+                "native": native_tools,
+                "client_proxied": proxied_tools,
+                "deferred_servers": deferred_servers,
+                "deferred_tool_count": deferred_count,
+                "client_source": source,
+                "total": len(native_tools) + len(proxied_tools),
+            }, indent=2))
             return 0
         print(f"Native MCP tools ({len(native_tools)}):\n  {', '.join(native_tools)}\n\n"
-              f"Flattened client MCP tools ({len(proxied_tools)}, source: {source}):")
+              f"Flattened native-client tools ({len(proxied_tools)}, source: {source}):")
         for item in proxied_tools:
             print(f"  - [{item['server']}] {item['name']}")
         if not proxied_tools:
-            print("  (none yet — connect an ACP client with mcpServers, then refresh your Gemini connector)")
+            print("  (none — connect an ACP client with a native MCP server, or set PROXY_DIRECT_SERVERS)")
+        print(f"\nDeferred client MCP servers via mcp_search/mcp_call ({len(deferred_servers)} servers, {deferred_count} tools):")
+        for srv in deferred_servers:
+            err = f" — error: {srv['error']}" if srv.get("error") else ""
+            print(f"  - {srv['name']} ({srv.get('transport', '?')}): {srv.get('tool_count', 0)} tools [{srv.get('status', 'ok')}]{err}")
+        if not deferred_servers:
+            print("  (none)")
         return 0
     if sub == "passphrase":
         pfile = passphrase_file()

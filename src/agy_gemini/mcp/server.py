@@ -56,10 +56,22 @@ EXTRA_RX = _SETTINGS["SANDBOX_EXTRA_RX"]
 SANDBOX_PATH = config.SANDBOX_PATH
 SCOPE = "workspace"
 ACCESS_TTL, REFRESH_TTL, MAX_OUTPUT = 7 * 24 * 3600, 30 * 24 * 3600, 30_000
-try:
-    PROXY_MAX_TOOLS = max(0, int(str(_EFFECTIVE_ENV.get("PROXY_MAX_TOOLS") or "40").strip()))
-except ValueError:
-    PROXY_MAX_TOOLS = 40
+
+
+def _parse_direct_servers(raw: str | None) -> tuple[str, set[str]]:
+    val = str(raw or "").strip()
+    if not val or val.lower() == "auto":
+        return "auto", set()
+    low = val.lower()
+    if low in ("*", "all"):
+        return "all", set()
+    if low in ("none", "0", "false"):
+        return "none", set()
+    names = {client_proxy._norm_id(part) for part in val.split(",") if part.strip()}
+    return ("list", names) if names else ("auto", set())
+
+
+PROXY_DIRECT_MODE, PROXY_DIRECT_SERVERS = _parse_direct_servers(_EFFECTIVE_ENV.get("PROXY_DIRECT_SERVERS"))
 
 client_proxy.BRIDGES_FILE = STATE_DIR / "client-bridges.json"
 client_proxy.BRIDGES_LOCK = STATE_DIR / "client-bridges.lock"
@@ -149,6 +161,7 @@ def _instructions() -> str:
     bridge_help = (
         'Deliver final answers for [qN | ...] prompts with submit_answer(project="<project>", question_id="<qN>", answer="<Markdown>"). '
         "Pass session_id=<id> (or agy_session_id when a tool already defines session_id) when sid: <id> appears in the prompt header. "
+        "Use mcp_search and mcp_call to discover and invoke tools from attached external MCP servers. "
         f"Leave {config.STATE_FOLDER} untouched."
     )
     if FULL:
@@ -244,21 +257,40 @@ def _with_session_id_param(tool: MCPTool) -> MCPTool:
     return tool.model_copy(update={field: _inject_session_id_schema(getattr(tool, field, None), key="session_id")})
 
 
+def _should_expose_direct(item: dict, *, client_kinds: set[str]) -> bool:
+    if PROXY_DIRECT_MODE == "all":
+        return True
+    if PROXY_DIRECT_MODE == "none":
+        return False
+    srv = str(item.get("server") or "").strip()
+    if PROXY_DIRECT_MODE == "list":
+        return client_proxy._norm_id(srv) in PROXY_DIRECT_SERVERS
+    native = item.get("native")
+    if isinstance(native, bool):
+        return native
+    if client_kinds:
+        return any(client_proxy.is_native_client_server(srv, ck) for ck in client_kinds)
+    return True
+
+
 class ProxyMCPServer(MCPServer):
-    """MCPServer that flattens connected ACP client MCP tools directly onto the top-level tool surface."""
+    """MCPServer that flattens native ACP client tools directly and routes external MCP servers via mcp_search/mcp_call."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._proxied_routes: dict[str, tuple[str, str, str]] = {}
 
     def _build_proxied_tools(self, native_names: set[str]) -> list[MCPTool]:
-        if PROXY_MAX_TOOLS <= 0:
-            self._proxied_routes = {}
-            return []
+        bridges = client_proxy.active_bridges()
+        client_kinds = {
+            str(br.get("client_kind") or "").strip()
+            for br in bridges.values()
+            if isinstance(br, dict) and str(br.get("client_kind") or "").strip()
+        }
         proxied, routes, used = [], {}, set(native_names)
         for item in client_proxy.discover_client_tools():
-            if len(proxied) >= PROXY_MAX_TOOLS:
-                break
+            if not _should_expose_direct(item, client_kinds=client_kinds):
+                continue
             orig = str(item.get("name") or "").strip()
             srv = str(item.get("server") or "mcp").strip() or "mcp"
             if not orig:
@@ -293,7 +325,71 @@ class ProxyMCPServer(MCPServer):
             raise ToolError("This turn was cancelled by the user. Stop immediately and do not invoke further tools.")
         return args, sid
 
+    async def _dispatch_client_tool(
+        self, *, activity_tool: str, activity_args: dict, srv_name: str, orig_name: str,
+        tool_args: dict, sid: str, sid_key: str,
+    ) -> CallToolResult:
+        call_id = _tool_begin(activity_tool, activity_args)
+        try:
+            hint = next((str(tool_args[k]).strip() for k in ("project", "cwd", "workdir", "path")
+                         if isinstance(tool_args.get(k), str) and tool_args[k].strip()), "")
+            br = _require_bridge(
+                hint, sid=sid, sid_key=sid_key, tool_label=activity_tool,
+                missing_detail=f"providing {orig_name!r}" + (f" (server {srv_name!r})" if srv_name else ""),
+                require_mcp=True,
+            )
+            resolved_srv = srv_name
+            if not resolved_srv:
+                _, inv_tools = await asyncio.to_thread(client_proxy.discover_client_inventory, bridge=br)
+                matches = list(dict.fromkeys(
+                    str(t.get("server") or "").strip()
+                    for t in inv_tools
+                    if str(t.get("name") or "").strip() == orig_name and str(t.get("server") or "").strip()
+                ))
+                if not matches:
+                    raise ToolError(f"Tool {orig_name!r} was not found on any attached client MCP server. Call mcp_search first.")
+                if len(matches) > 1:
+                    raise ToolError(
+                        f"Tool {orig_name!r} exists on multiple MCP servers ({', '.join(matches)}). "
+                        f"Pass server=<name> to disambiguate."
+                    )
+                resolved_srv = matches[0]
+            res = await asyncio.to_thread(client_proxy.call_tool, br, orig_name, tool_args, server=resolved_srv)
+            contents, preview_text, raw_output = _build_client_tool_result(res)
+            is_err = bool(res.get("isError"))
+            extra = {"raw_output": raw_output} if raw_output is not None else {}
+            activity(
+                id=call_id, tool=activity_tool, phase="end", ok=not is_err,
+                preview=preview_text[:2000], result_chars=len(preview_text), **extra,
+            )
+            return CallToolResult(content=contents, is_error=is_err)
+        except BaseException as exc:
+            _tool_fail(call_id, activity_tool, exc)
+
     async def call_tool(self, name: str, arguments: dict, context=None):
+        if name == "mcp_call":
+            args, sid = self._pop_turn_sid(arguments, "session_id")
+            tok = _current_turn_sid.set(sid)
+            try:
+                orig_name = str(args.get("name") or "").strip()
+                if not orig_name:
+                    raise ToolError("name is required (exact MCP tool name from mcp_search).")
+                srv_name = str(args.get("server") or "").strip()
+                raw_inner = args.get("arguments")
+                if raw_inner is None:
+                    tool_args: dict = {}
+                elif isinstance(raw_inner, dict):
+                    tool_args = dict(raw_inner)
+                else:
+                    raise ToolError("arguments must be a JSON object.")
+                act_args = {"name": orig_name, "arguments": tool_args, **({"server": srv_name} if srv_name else {})}
+                return await self._dispatch_client_tool(
+                    activity_tool="mcp_call", activity_args=act_args,
+                    srv_name=srv_name, orig_name=orig_name, tool_args=tool_args,
+                    sid=sid, sid_key="session_id",
+                )
+            finally:
+                _current_turn_sid.reset(tok)
         if self._tool_manager.get_tool(name) is not None:
             args, sid = self._pop_turn_sid(arguments, "session_id")
             tok = _current_turn_sid.set(sid)
@@ -312,23 +408,11 @@ class ProxyMCPServer(MCPServer):
         args, sid = self._pop_turn_sid(arguments, sid_key)
         tok = _current_turn_sid.set(sid)
         try:
-            call_id = _tool_begin(name, args)
-            try:
-                hint = next((str(args[k]).strip() for k in ("project", "cwd", "workdir", "path")
-                             if isinstance(args.get(k), str) and args[k].strip()), "")
-                br = _require_bridge(hint, sid=sid, sid_key=sid_key, tool_label=name,
-                                     missing_detail=f"providing {orig_name!r} (server {srv_name!r})", require_mcp=True)
-                res = await asyncio.to_thread(client_proxy.call_tool, br, orig_name, args, server=srv_name)
-                contents, preview_text, raw_output = _build_client_tool_result(res)
-                is_err = bool(res.get("isError"))
-                extra = {"raw_output": raw_output} if raw_output is not None else {}
-                activity(
-                    id=call_id, tool=name, phase="end", ok=not is_err,
-                    preview=preview_text[:2000], result_chars=len(preview_text), **extra,
-                )
-                return CallToolResult(content=contents, is_error=is_err)
-            except BaseException as exc:
-                _tool_fail(call_id, name, exc)
+            return await self._dispatch_client_tool(
+                activity_tool=name, activity_args=args,
+                srv_name=srv_name, orig_name=orig_name, tool_args=args,
+                sid=sid, sid_key=sid_key,
+            )
         finally:
             _current_turn_sid.reset(tok)
 
@@ -1163,6 +1247,91 @@ def ask_user(message: str, options: list[str] | None = None, project: str = ".")
          "requestedSchema": {"type": "object", "properties": {"answer": prop}, "required": ["answer"]}},
         timeout=300.0)
     return json.dumps(res, ensure_ascii=False)
+
+
+@mcp.tool(annotations=READ)
+@safe
+def mcp_search(query: str = "", server: str = "", refresh: bool = False, limit: int = 10) -> str:
+    """Find tools from attached client MCP servers and inspect their schemas before invoking them with mcp_call.
+    Call with no arguments to list all attached MCP servers, tool counts, and status/errors.
+    Pass `query` (keywords, purpose, or exact tool name) and/or `server` (server name) to search tool schemas."""
+    br = _require_bridge("", tool_label="mcp_search", missing_detail="with attached MCP servers", require_mcp=False)
+    servers_info, all_tools = client_proxy.discover_client_inventory(bridge=br, refresh=bool(refresh))
+    client_kinds = {str(br.get("client_kind") or "").strip()} if isinstance(br, dict) and br.get("client_kind") else set()
+    direct_servers = {
+        str(s.get("name") or "")
+        for s in servers_info
+        if _should_expose_direct({"server": s.get("name"), "native": s.get("native")}, client_kinds=client_kinds)
+    }
+
+    q = (query or "").strip()
+    srv_q = (server or "").strip()
+    deferred_servers = [s for s in servers_info if str(s.get("name") or "") not in direct_servers]
+    deferred_tools = [t for t in all_tools if str(t.get("server") or "") not in direct_servers]
+
+    # Overview mode when both query and server are empty
+    if not q and not srv_q:
+        sample_by_srv: dict[str, list[str]] = {}
+        for t in deferred_tools:
+            sname = str(t.get("server") or "")
+            bucket = sample_by_srv.setdefault(sname, [])
+            if len(bucket) < 5:
+                bucket.append(str(t.get("name") or ""))
+        overview = [
+            {**s, **({"sample_tools": sample_by_srv[s["name"]]} if sample_by_srv.get(s["name"]) else {})}
+            for s in deferred_servers
+        ]
+        payload: dict[str, object] = {
+            "servers": overview,
+            "total_tools": len(deferred_tools),
+        }
+        if direct_servers:
+            payload["direct_servers"] = sorted(direct_servers)
+        if not overview:
+            payload["notice"] = "No external client MCP servers are attached to this session."
+        else:
+            payload["notice"] = "Pass query and/or server to inspect tool schemas, then call mcp_call(server=..., name=..., arguments={...})."
+        return json.dumps(payload, ensure_ascii=False)
+
+    # Search deferred tools by default; if `server` explicitly targets a direct server, allow inspecting it too.
+    pool = deferred_tools
+    if srv_q:
+        srv_norm = client_proxy._norm_id(srv_q)
+        if any(client_proxy._norm_id(ds) == srv_norm or ds.lower() == srv_q.lower() for ds in direct_servers):
+            pool = all_tools
+    matched, total = client_proxy.search_client_tools(pool, query=q, server=srv_q, limit=limit)
+    out_tools = [
+        {
+            "server": str(t.get("server") or ""),
+            "name": str(t.get("name") or ""),
+            "description": str(t.get("description") or ""),
+            "inputSchema": t.get("inputSchema") or {"type": "object", "properties": {}},
+        }
+        for t in matched
+    ]
+    res_payload: dict[str, object] = {"tools": out_tools}
+    if total > len(out_tools):
+        res_payload["notice"] = f"More tools matched than shown ({total - len(out_tools)} omitted). Search a more specific query or pass server=..."
+    elif not out_tools:
+        res_payload["servers"] = [{"name": s["name"], "status": s["status"], "tool_count": s["tool_count"],
+                                   **({"error": s["error"]} if s.get("error") else {})} for s in deferred_servers]
+        res_payload["notice"] = "No matching tools found. Check the available server names above or retry with refresh=True."
+    return json.dumps(res_payload, ensure_ascii=False)
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=True))
+@safe
+def mcp_call(name: str, arguments: dict | None = None, server: str = "") -> str:
+    """Invoke any tool from an attached client MCP server by exact name (find servers and schemas with mcp_search first).
+    name: exact MCP tool name. arguments: JSON object of arguments for that tool. server: MCP server name from mcp_search (required if multiple servers define the same tool name)."""
+    # Handled in ProxyMCPServer.call_tool to preserve native ImageContent/AudioContent and structured output;
+    # fallback below supports direct Python invocation in tests.
+    orig_name = str(name or "").strip()
+    if not orig_name:
+        raise ValueError("name is required")
+    br = _require_bridge("", tool_label="mcp_call", missing_detail=f"providing {orig_name!r}", require_mcp=True)
+    res = client_proxy.call_tool(br, orig_name, arguments if isinstance(arguments, dict) else {}, server=str(server or "").strip())
+    return _format_client_tool_result(res)
 
 
 # ---------------------------------------------------------------- ASGI app & main
