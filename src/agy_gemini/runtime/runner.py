@@ -35,7 +35,7 @@ SAVED = (
     "cwd", "mode", "model", "thought_level", "started", "chat", "chat_account", "chat_mode",
     "qids", "pinned_qids", "plan", "chat_turns", "chat_est_tokens", "chat_tool_calls",
     "chat_dom_chars", "last_turn_ts", "prior_chats", "title",
-    "reset_through_qid", "compacted_through_qid", "compacted_at", "compact_failures",
+    "reset_through_qid", "compacted_through_qid", "compacted_at", "compact_failures", "system_prompt",
 )
 HISTORY_KEEP = 6
 COMPACTED_RECENT_KEEP = 3
@@ -189,6 +189,7 @@ class Session:
     compacted_through_qid: str = ""
     compacted_at: str = ""
     compact_failures: int = 0
+    system_prompt: str = ""
     client_kind: str = "generic"
     mcp_servers: list[dict] = field(default_factory=list)
     proc: asyncio.subprocess.Process | None = field(default=None, init=False, repr=False)
@@ -235,6 +236,7 @@ class Session:
         self.compacted_through_qid = str(self.compacted_through_qid or "")
         self.compacted_at = str(self.compacted_at or "")
         self.compact_failures = max(0, int(self.compact_failures or 0))
+        self.system_prompt = str(self.system_prompt or "")
         self.client_kind = str(self.client_kind or "generic")
         self.mcp_servers = list(self.mcp_servers or [])
 
@@ -276,6 +278,7 @@ class Session:
             compacted_through_qid=str(data.get("compacted_through_qid") or ""),
             compacted_at=str(data.get("compacted_at") or ""),
             compact_failures=int(data.get("compact_failures") or 0),
+            system_prompt=str(data.get("system_prompt") or ""),
         )
 
 
@@ -795,6 +798,28 @@ async def _post_turn_housekeeping(session: Session, *, cancelled: bool, account:
         config.debug(f"post-turn housekeeping: {exc}")
 
 
+async def _acquire_concurrency_slot(session: Session, marker: Path, sink: Sink) -> bool:
+    limit = config.max_concurrent_turns()
+    notified = False
+    while True:
+        if session.cancelled:
+            return False
+        active_count = 0
+        with config.file_lock(config.CACHE_DIR / "browser-tabs.lock"):
+            if limit <= 0:
+                config.write_private(marker, session.cwd, fsync=False)
+                return True
+            others = {k: v for k, v in active_runs().items() if k != session.run_key}
+            active_count = len(others)
+            if active_count < limit:
+                config.write_private(marker, session.cwd, fsync=False)
+                return True
+        if not notified:
+            await sink.progress(f"[agy-gemini] waiting for a free slot ({active_count}/{limit} active turns)...")
+            notified = True
+        await asyncio.sleep(1.0)
+
+
 async def run_turn(
     session: Session, text: str, sink: Sink, *,
     persistent_chat: bool = False, defer_housekeeping: bool = False, skip_local_health: bool = False,
@@ -817,8 +842,8 @@ async def run_turn(
     if session.id:
         config.clear_session_cancelled(session.id)
     marker = config.ACTIVE_DIR / session.run_key
-    with config.file_lock(config.CACHE_DIR / "browser-tabs.lock"):
-        config.write_private(marker, session.cwd, fsync=False)
+    if not await _acquire_concurrency_slot(session, marker, sink):
+        return "cancelled"
     async def _compact(reason: str, *, focus: str = "", allow_in_place: bool = True, force: bool = False) -> tuple[str, str]:
         return await compact_session(
             session, sink, reason=reason, focus=focus,
@@ -951,6 +976,9 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     session.chat = None if (window == "0" or internal) else session.chat
     need_lead = session.started and not resume and not skip_history and (window == "0" or (not saved_chat and bool(session.compacted_at)))
     lead = "" if internal else (history_note(session) if need_lead else "")
+    if not internal and not resume and session.system_prompt.strip():
+        sys_block = f"[System Instructions]\n{session.system_prompt.strip()}\n\n"
+        lead = f"{sys_block}{lead}" if lead else f"{sys_block}{compaction.USER_PROMPT_MARKER}\n"
     attachments = 0 if internal else len(re.findall(r'\[Attached (?:image|audio|media|file) "', text))
     live_usage_ctx: dict[str, int] | None = None
     if not internal:

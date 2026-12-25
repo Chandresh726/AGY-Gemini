@@ -562,6 +562,61 @@ class TestClientIntegration(unittest.TestCase):
             with self.assertRaises(client_mcp.SessionCancelledError):
                 client_mcp.confirm_with_client(str(self.ws), sid="agyg-perm", title="Verify", message="Done?")
 
+    def test_discover_client_tools_scopes_to_active_bridges(self) -> None:
+        cache_file = self.tmp / "tools-cache.json"
+        cache_file.write_text(
+            json.dumps({"updated_at": 1.0, "tools": [{"server": "stale", "name": "stale_tool"}]}),
+            encoding="utf-8",
+        )
+        with mock.patch.object(client_mcp, "TOOLS_CACHE_FILE", cache_file), \
+             mock.patch.object(client_mcp, "active_bridges", return_value={"agyg-1": {"sid": "agyg-1", "mcp_servers": []}}):
+            # Active bridge with no MCP servers must not leak stale cached tools
+            self.assertEqual(client_mcp.discover_client_tools(), [])
+
+        # Multi-bridge union: newest updated wins on name clash, unnamed servers kept,
+        # and a failing server does not abort discovery for healthy servers.
+        bridges = {
+            "old": {
+                "sid": "old", "updated": 10.0,
+                "mcp_servers": [
+                    {"name": "shared", "url": "http://127.0.0.1:1/old"},
+                    {"url": "http://127.0.0.1:2/unnamed"},
+                ],
+            },
+            "new": {
+                "sid": "new", "updated": 20.0,
+                "mcp_servers": [
+                    {"name": "shared", "url": "http://127.0.0.1:1/new"},
+                    {"name": "dead", "url": "http://127.0.0.1:3/dead"},
+                ],
+            },
+        }
+        seen_urls: list[str] = []
+
+        def fake_list(br: dict, *, refresh: bool = False) -> list[dict]:
+            srv = br["mcp_servers"][0]
+            url = str(srv.get("url") or "")
+            seen_urls.append(url)
+            if "dead" in url:
+                raise RuntimeError("unreachable")
+            return [{"server": srv.get("name") or url, "name": f"tool_{url.rsplit('/', 1)[-1]}"}]
+
+        with mock.patch.object(client_mcp, "TOOLS_CACHE_FILE", cache_file), \
+             mock.patch.object(client_mcp, "active_bridges", return_value=bridges), \
+             mock.patch.object(client_mcp, "list_tools", side_effect=fake_list):
+            tools = client_mcp.discover_client_tools()
+        self.assertIn("http://127.0.0.1:1/new", seen_urls)
+        self.assertNotIn("http://127.0.0.1:1/old", seen_urls)
+        self.assertIn("http://127.0.0.1:2/unnamed", seen_urls)
+        self.assertEqual({t["name"] for t in tools}, {"tool_new", "tool_unnamed"})
+
+        # If all active servers return [] or raise RuntimeError, return [] instead of stale cache
+        for effect in ([], RuntimeError("all down")):
+            with mock.patch.object(client_mcp, "TOOLS_CACHE_FILE", cache_file), \
+                 mock.patch.object(client_mcp, "active_bridges", return_value={"agyg-1": {"sid": "agyg-1", "mcp_servers": [{"name": "s1", "url": "http://127.0.0.1:9"}]}}), \
+                 mock.patch.object(client_mcp, "list_tools", side_effect=effect if isinstance(effect, Exception) else None, return_value=None if isinstance(effect, Exception) else effect):
+                self.assertEqual(client_mcp.discover_client_tools(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

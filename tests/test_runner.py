@@ -499,6 +499,52 @@ class TestRunner(unittest.TestCase):
         self.assertIsNone(reloaded3.chat)
         self.assertIsNone(reloaded3.chat_account)
 
+    def test_acquire_concurrency_slot_waits_and_respects_cancel(self) -> None:
+        sess = runner.Session(id="agyg-conc-1", cwd=str(self.ws))
+        sess.run_key = f"{os.getpid()}-agyg-conc-1"
+        marker = self.tmp / "active" / sess.run_key
+        sink = RecordingSink()
+        # First two polls see 2/2 active turns (notified only once), third poll sees 1/2 (plus self) and acquires.
+        calls = iter([
+            {"1-a": str(self.ws), "2-b": str(self.ws)},
+            {"1-a": str(self.ws), "2-b": str(self.ws), sess.run_key: str(self.ws)},
+            {"1-a": str(self.ws), sess.run_key: str(self.ws)},
+        ])
+        with mock.patch.object(config, "CACHE_DIR", self.tmp), \
+             mock.patch.object(config, "max_concurrent_turns", return_value=2), \
+             mock.patch.object(runner, "active_runs", side_effect=lambda: next(calls)), \
+             mock.patch.object(runner.asyncio, "sleep", new=mock.AsyncMock(return_value=None)):
+            acquired = asyncio.run(runner._acquire_concurrency_slot(sess, marker, sink))
+        self.assertTrue(acquired)
+        self.assertTrue(marker.exists())
+        wait_msgs = [p for p in sink.progress_lines if "waiting for a free slot (2/2 active turns)" in p]
+        self.assertEqual(len(wait_msgs), 1)
+
+        # limit <= 0 disables throttling immediately
+        sess0 = runner.Session(id="agyg-conc-0", cwd=str(self.ws))
+        sess0.run_key = f"{os.getpid()}-agyg-conc-0"
+        marker0 = self.tmp / "active" / sess0.run_key
+        with mock.patch.object(config, "CACHE_DIR", self.tmp), \
+             mock.patch.object(config, "max_concurrent_turns", return_value=0):
+            self.assertTrue(asyncio.run(runner._acquire_concurrency_slot(sess0, marker0, RecordingSink())))
+        self.assertTrue(marker0.exists())
+
+        # Cancelling while waiting returns False without creating the marker.
+        sess2 = runner.Session(id="agyg-conc-2", cwd=str(self.ws))
+        sess2.run_key = f"{os.getpid()}-agyg-conc-2"
+        marker2 = self.tmp / "active" / sess2.run_key
+
+        async def _cancel_on_sleep(_delay: float) -> None:
+            sess2.cancelled = True
+
+        with mock.patch.object(config, "CACHE_DIR", self.tmp), \
+             mock.patch.object(config, "max_concurrent_turns", return_value=1), \
+             mock.patch.object(runner, "active_runs", return_value={"1-a": str(self.ws)}), \
+             mock.patch.object(runner.asyncio, "sleep", side_effect=_cancel_on_sleep):
+            acquired2 = asyncio.run(runner._acquire_concurrency_slot(sess2, marker2, RecordingSink()))
+        self.assertFalse(acquired2)
+        self.assertFalse(marker2.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

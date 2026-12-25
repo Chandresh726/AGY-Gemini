@@ -656,6 +656,7 @@ def _recover_google_verification(
             if live_url and not _is_google_verification_url(live_url) and br.eval(_EDITOR_READY_JS) is True:
                 return True
             is_headless = chrome.running_headless()
+            restored_from_minimized = False
             if is_headless is False and (not live_url or _is_google_verification_url(live_url)):
                 try:
                     br.run("tab", "new", target_url)
@@ -665,15 +666,32 @@ def _recover_google_verification(
                         return True
                 except (RuntimeError, subprocess.SubprocessError):
                     pass
+                restored_from_minimized = True
+                _touch_verify_flag()
+                chrome.restore_window(br.target_id)
                 if not interactive:
                     _log_progress("Google verification appeared — opening Chrome on your PC. Complete the check and AGY-Gemini will resume automatically.")
             elif is_headless is True:
-                if not interactive:
-                    _log_progress("Google verification appeared — opening Chrome on your PC. Complete the check and AGY-Gemini will resume automatically.")
-                br.close(close_target=False)
-                chrome.stop_browser()
-                chrome.ensure_browser(visible=True)
-                _touch_verify_flag()
+                busy_msg = (
+                    "Google requires browser verification, but other AGY-Gemini turns are running in headless Chrome. "
+                    "Retry once they finish or run with AGY_GEMINI_HEADLESS=0."
+                )
+                try:
+                    with config.file_lock(config.CACHE_DIR / "browser-tabs.lock", timeout=30):
+                        others = {k: v for k, v in runner.active_runs().items() if k != run_owner}
+                        if others or config.active_tab_targets(exclude_run_key=run_owner):
+                            raise GoogleVerificationError(busy_msg)
+                        with config.file_lock(config.CACHE_DIR / "browser-probe.lock", blocking=False):
+                            if config.active_tab_targets(exclude_run_key=run_owner):
+                                raise GoogleVerificationError(busy_msg)
+                            if not interactive:
+                                _log_progress("Google verification appeared — opening Chrome on your PC. Complete the check and AGY-Gemini will resume automatically.")
+                            br.close(close_target=False)
+                            chrome.stop_browser()
+                            chrome.ensure_browser(visible=True)
+                            _touch_verify_flag()
+                except (BlockingIOError, TimeoutError) as exc:
+                    raise GoogleVerificationError(busy_msg) from exc
                 br.run("tab", "new", target_url)
                 if br.target_id and run_owner:
                     config.register_active_tab(run_owner, br.target_id)
@@ -718,7 +736,10 @@ def _recover_google_verification(
 
                 if answer is True:
                     if verify_status == "ready":
-                        if (config.CACHE_DIR / "verify-visible.flag").exists():
+                        if restored_from_minimized:
+                            (config.CACHE_DIR / "verify-visible.flag").unlink(missing_ok=True)
+                            chrome.minimize_window(br.target_id)
+                        elif (config.CACHE_DIR / "verify-visible.flag").exists():
                             _touch_verify_flag()
                         return True
                     _restore_headless_if_safe(br, target_url, run_owner=run_owner, open_target=False)
@@ -732,13 +753,26 @@ def _recover_google_verification(
                     raise GoogleVerificationError(
                         "Google browser verification was cancelled. Complete verification in Chrome and retry."
                     )
-                _log_progress("Google verification appeared — complete the check in Chrome and AGY-Gemini will resume automatically.")
+                # Modal timed out with no human response: check Chrome once in case the user solved it directly,
+                # rather than stacking another full verify_wait_seconds polling loop on top of modal_timeout.
+                if _check_verification_state(br, target_url, run_owner=run_owner, allow_new_tab=False) == "ready":
+                    if restored_from_minimized:
+                        (config.CACHE_DIR / "verify-visible.flag").unlink(missing_ok=True)
+                        chrome.minimize_window(br.target_id)
+                    elif (config.CACHE_DIR / "verify-visible.flag").exists():
+                        _touch_verify_flag()
+                    return True
+                _restore_headless_if_safe(br, target_url, run_owner=run_owner, open_target=False)
+                return False
 
             deadline = time.monotonic() + wait_s
             while time.monotonic() < deadline:
                 cur = br.run("get", "url", check=False)
                 if cur and not _is_google_verification_url(cur) and br.eval(_EDITOR_READY_JS) is True:
-                    if (config.CACHE_DIR / "verify-visible.flag").exists():
+                    if restored_from_minimized:
+                        (config.CACHE_DIR / "verify-visible.flag").unlink(missing_ok=True)
+                        chrome.minimize_window(br.target_id)
+                    elif (config.CACHE_DIR / "verify-visible.flag").exists():
                         _touch_verify_flag()
                     _log_progress("Google verification completed — resuming automatically.")
                     return True
@@ -898,12 +932,13 @@ def find_task_toggle(br: Browser, account: str = "", wait_s: int | None = None) 
 def _enter_task_mode(br: Browser, task_btn: str) -> None:
     br.run("click", task_btn)
     try:
-        br.wait_fn(_TASK_SELECTED_JS, 8000)
+        br.wait_fn(_TASK_SELECTED_JS, 8000, label="task_mode_selected")
     except (RuntimeError, subprocess.TimeoutExpired):
+        _check_google_verification(br.run("get", "url", check=False))
         _dismiss_apps_promo(br)
         if not br.eval(_TASK_SELECTED_JS):
             br.run("click", br.ref(_TASK_BTN_RE))
-        br.wait_fn(_TASK_SELECTED_JS, 15000)
+        br.wait_fn(_TASK_SELECTED_JS, 15000, label="task_mode_selected")
 
 
 def _resolve_mode_target(model: str, account: str, *, mode: str | None = None) -> tuple[str, str | None]:

@@ -306,7 +306,7 @@ class _StdioSession:
             try:
                 for raw in proc.stdout:
                     lines.put(raw.decode("utf-8", errors="replace"))
-            except OSError:
+            except (OSError, ValueError):
                 pass
             finally:
                 lines.put(None)
@@ -320,7 +320,7 @@ class _StdioSession:
                         err_tail.append(txt)
                         if len(err_tail) > 20:
                             del err_tail[:-20]
-            except OSError:
+            except (OSError, ValueError):
                 pass
 
         threading.Thread(target=_pump_out, daemon=True).start()
@@ -420,7 +420,9 @@ def _stdio_mcp_request(srv: dict[str, Any], method: str, params: dict[str, Any],
 
 def _mcp_request(srv: dict[str, Any], method: str, params: dict[str, Any], timeout: float = 60.0) -> dict[str, Any]:
     stype = str(srv.get("type") or "").strip().lower()
-    if stype in ("http", "sse") or (not stype and srv.get("url")):
+    if stype == "sse":
+        raise RuntimeError("MCP SSE transport is not supported by AGY-Gemini (mcpCapabilities.sse is false); use http or stdio.")
+    if stype == "http" or (not stype and srv.get("url")):
         return _http_mcp_request(srv, method, params, timeout=timeout)
     return _stdio_mcp_request(srv, method, params, timeout=timeout)
 
@@ -483,14 +485,35 @@ def save_cached_client_tools(tools: list[dict[str, Any]]) -> None:
 
 
 def discover_client_tools(*, bridge: dict[str, Any] | None = None, refresh: bool = False) -> list[dict[str, Any]]:
-    br = bridge if bridge is not None else resolve_bridge("")
-    if br and br.get("mcp_servers"):
-        try:
-            if (live := list_tools(br, refresh=refresh)):
-                save_cached_client_tools(live)
-                return live
-        except RuntimeError:
-            pass
+    if bridge is not None:
+        if bridge.get("mcp_servers"):
+            try:
+                if (live := list_tools(bridge, refresh=refresh)):
+                    save_cached_client_tools(live)
+                    return live
+            except RuntimeError:
+                pass
+        return []
+    bridges = active_bridges()
+    if bridges:
+        seen_srvs: dict[str, dict[str, Any]] = {}
+        for br in sorted(bridges.values(), key=lambda e: float(e.get("updated") or 0), reverse=True):
+            for s in br.get("mcp_servers") or ():
+                if isinstance(s, dict):
+                    key = str(s.get("name") or s.get("url") or s.get("command") or "").strip().lower() or _server_cache_key(s)
+                    if key not in seen_srvs:
+                        seen_srvs[key] = s
+        if not seen_srvs:
+            return []
+        live: list[dict[str, Any]] = []
+        for srv in seen_srvs.values():
+            try:
+                live.extend(list_tools({"mcp_servers": [srv]}, refresh=refresh))
+            except RuntimeError:
+                continue
+        if live:
+            save_cached_client_tools(live)
+        return live
     return load_cached_client_tools()
 
 
