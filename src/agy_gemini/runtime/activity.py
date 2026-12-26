@@ -115,7 +115,6 @@ def build_live_pressure(live_usage: dict[str, int], stats: dict[str, int]) -> co
         dom_chars=live_usage["base_dom_chars"],
         max_dom_chars=config.compact_max_dom_chars(),
         turns=live_usage["turns"],
-        max_turns=config.max_turns_per_chat(),
         soft_ratio=config.compact_soft_ratio(),
     )
 

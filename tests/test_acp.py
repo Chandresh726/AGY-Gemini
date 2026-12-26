@@ -551,7 +551,7 @@ class TestACP(unittest.TestCase):
              mock.patch.object(config, "http_health_ok", return_value=True) as health_mock:
             status_out = asyncio.run(st_cmd.handler(s, st_args))
         self.assertIn("agyg-stat1", status_out)
-        self.assertIn("0 / 30", status_out)
+        self.assertIn("**Turns:** 0", status_out)
         self.assertIn("(none", status_out)
         self.assertIn("Compaction:", status_out)
         self.assertIn("fallback `chat/auto`", status_out)

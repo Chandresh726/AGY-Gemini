@@ -115,8 +115,7 @@ async def _handle_status(session: Any, _args: str) -> str:
         session.model = fresh.model
         session.compacted_at = fresh.compacted_at
         session.compacted_through_qid = fresh.compacted_through_qid
-    max_turns = config.max_turns_per_chat()
-    turns_str = f"{session.chat_turns} / {max_turns}" if max_turns > 0 else f"{session.chat_turns} (rollover disabled)"
+    turns_str = str(session.chat_turns)
     ttl = config.chat_ttl_hours()
     ttl_str = f"{ttl:g}h" if ttl > 0 else "disabled"
     pending = chats.pending_count()

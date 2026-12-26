@@ -342,7 +342,6 @@ class ACPServer:
                 "domChars": pressure.dom_chars,
                 "maxDomChars": pressure.max_dom_chars,
                 "turns": pressure.turns,
-                "maxTurns": pressure.max_turns,
             },
         })
 

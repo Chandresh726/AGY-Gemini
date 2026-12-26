@@ -72,7 +72,6 @@ _SETTINGS_SPEC: tuple[_SettingSpec, ...] = (
     _SettingSpec("AGY_GEMINI_HISTORY_CHARS", "int", 6000, doc_default="6000", minimum=0),
     _SettingSpec("AGY_GEMINI_WARM_TAB", "bool", True, doc_default="1"),
     _SettingSpec("AGY_GEMINI_AUTO_ALLOW_ALL", "bool", True, doc_default="1"),
-    _SettingSpec("AGY_GEMINI_MAX_TURNS_PER_CHAT", "int", 30, doc_default="30", minimum=0),
     _SettingSpec("AGY_GEMINI_AUTO_COMPACT", "bool", True, doc_default="1"),
     _SettingSpec("AGY_GEMINI_COMPACT_MODE", "choice", "chat", doc_default="chat", choices=("chat", "task")),
     _SettingSpec("AGY_GEMINI_COMPACT_MODEL", "str", "auto", doc_default="auto"),
@@ -215,10 +214,6 @@ def headless_browser_enabled() -> bool:
 
 def auto_allow_all() -> bool:
     return bool(_get_spec_value("AGY_GEMINI_AUTO_ALLOW_ALL"))
-
-
-def max_turns_per_chat() -> int:
-    return int(_get_spec_value("AGY_GEMINI_MAX_TURNS_PER_CHAT"))
 
 
 def auto_compact_enabled() -> bool:

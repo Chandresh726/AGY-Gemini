@@ -161,7 +161,6 @@ from agy_gemini.core.settings import (  # noqa: F401
     history_chars,
     keep_session_tab_enabled,
     max_concurrent_turns,
-    max_turns_per_chat,
     new_tab_cooldown,
     require_permission_enabled,
     session_tab_ttl,

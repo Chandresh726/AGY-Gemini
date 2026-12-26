@@ -153,7 +153,7 @@ class TestCompaction(unittest.TestCase):
         self.assertIn("Complete all 3 phases", prompt_pin)
         self.assertIn("2 older turn(s) omitted for length", prompt_pin)
 
-    def test_tier1_in_place_compaction_on_max_turns_and_mode_switch(self) -> None:
+    def test_tier1_in_place_compaction_on_mode_switch(self) -> None:
         self._write_turn("q1", "Complete all 3 phases autonomously", "Done phase 1")
         s = runner.Session(
             id="comp-tier1-1",
@@ -276,7 +276,7 @@ class TestCompaction(unittest.TestCase):
         sink = RecordingSink()
         with mock.patch.object(runner, "_run") as m_run, \
              mock.patch.object(config, "auto_compact_enabled", return_value=True):
-            outcome, summary = asyncio.run(runner.compact_session(s, sink, reason="max_turns"))
+            outcome, summary = asyncio.run(runner.compact_session(s, sink, reason="hard_tokens"))
         self.assertEqual((outcome, summary), ("skipped", ""))
         m_run.assert_not_called()
 
@@ -292,7 +292,7 @@ class TestCompaction(unittest.TestCase):
 
         with mock.patch.object(runner, "_run", side_effect=fake_limit_run), \
              mock.patch.object(config, "auto_compact_enabled", return_value=True):
-            outcome, summary = asyncio.run(runner.compact_session(s, sink, reason="max_turns"))
+            outcome, summary = asyncio.run(runner.compact_session(s, sink, reason="hard_tokens"))
         self.assertEqual((outcome, summary), ("failed", ""))
         self.assertEqual(call_count, 1)
 
@@ -434,7 +434,8 @@ class TestCompaction(unittest.TestCase):
             chat="https://gemini.google.com/app/5555666677778888",
             chat_account="owner@example.com",
             chat_mode="task",
-            chat_turns=30,
+            chat_turns=5,
+            chat_est_tokens=620_000,
             qids=["q1", "q2", "q3", "q4", "q5"],
         )
         s.save()
@@ -673,20 +674,29 @@ class TestCompaction(unittest.TestCase):
             self.assertAlmostEqual(config.compact_soft_ratio(), 1.0)
             self.assertAlmostEqual(config.compact_idle_minutes(), 0.0)
 
-        # 2. Disabling all 4 signals yields ratio=0 and never triggers compaction.
+        # 2. Disabling all 3 signals yields ratio=0 and never triggers compaction, even with many turns.
         s_dis = runner.Session(
             id="comp-disabled", cwd=str(self.ws), chat="https://gemini.google.com/app/5555eeee6666ffff",
             chat_turns=99, chat_est_tokens=999_999, chat_tool_calls=999, chat_dom_chars=999_999,
         )
         with mock.patch.object(config, "compact_max_tokens", return_value=0), \
              mock.patch.object(config, "compact_max_tool_calls", return_value=0), \
-             mock.patch.object(config, "compact_max_dom_chars", return_value=0), \
-             mock.patch.object(config, "max_turns_per_chat", return_value=0):
+             mock.patch.object(config, "compact_max_dom_chars", return_value=0):
             trig, reason, pressure = compaction.should_auto_compact(s_dis)
         self.assertFalse(trig)
         self.assertEqual(reason, "")
         self.assertEqual(pressure.percent, 0)
         self.assertEqual(pressure.ratios, {})
+
+        # High turn count alone (with low tokens/tools/DOM) never triggers compaction.
+        s_many_turns = runner.Session(
+            id="comp-many-turns", cwd=str(self.ws), chat="https://gemini.google.com/app/5555eeee6666fffe",
+            chat_turns=99, chat_est_tokens=50_000, chat_tool_calls=5, chat_dom_chars=10_000,
+        )
+        trig_t, reason_t, p_t = compaction.should_auto_compact(s_many_turns)
+        self.assertFalse(trig_t)
+        self.assertEqual(reason_t, "")
+        self.assertNotIn("turns", p_t.ratios)
 
         # 3. Legacy session JSON without new pressure fields loads with zero defaults.
         config.SESS_DIR.mkdir(parents=True, exist_ok=True)
@@ -855,7 +865,8 @@ class TestCompaction(unittest.TestCase):
         self.assertEqual(len(compact_logs), 1)
         self.assertIn("tok=240000/600000", compact_logs[0])
         self.assertIn("tools=64/200", compact_logs[0])
-        self.assertIn("turns=5/30", compact_logs[0])
+        self.assertIn("turns=5", compact_logs[0])
+        self.assertNotIn("turns=5/", compact_logs[0])
 
 
 if __name__ == "__main__":

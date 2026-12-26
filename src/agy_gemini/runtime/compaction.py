@@ -94,7 +94,6 @@ class ContextPressure:
     dom_chars: int
     max_dom_chars: int
     turns: int
-    max_turns: int
     soft_ratio: float
 
     @property
@@ -106,8 +105,6 @@ class ContextPressure:
             out["tool_calls"] = self.tool_calls / self.max_tool_calls
         if self.max_dom_chars > 0:
             out["dom"] = self.dom_chars / self.max_dom_chars
-        if self.max_turns > 0:
-            out["turns"] = self.turns / self.max_turns
         return out
 
     @property
@@ -146,7 +143,6 @@ def compute_pressure(session: Session) -> ContextPressure:
         dom_chars=max(0, int(getattr(session, "chat_dom_chars", 0) or 0)),
         max_dom_chars=config.compact_max_dom_chars(),
         turns=max(0, int(getattr(session, "chat_turns", 0) or 0)),
-        max_turns=config.max_turns_per_chat(),
         soft_ratio=config.compact_soft_ratio(),
     )
 
@@ -198,7 +194,7 @@ def format_pressure_log(pressure: ContextPressure) -> str:
         f"tok={pressure.est_tokens}/{pressure.max_tokens} "
         f"tools={pressure.tool_calls}/{pressure.max_tool_calls} "
         f"dom={pressure.dom_chars}/{pressure.max_dom_chars} "
-        f"turns={pressure.turns}/{pressure.max_turns}"
+        f"turns={pressure.turns}"
     )
 
 
@@ -217,10 +213,7 @@ def format_pressure_line(pressure: ContextPressure) -> str:
         parts.append(f"`{_fmt_compact_num(pressure.dom_chars)}/{_fmt_compact_num(pressure.max_dom_chars)}` DOM")
     elif pressure.dom_chars > 0:
         parts.append(f"`{_fmt_compact_num(pressure.dom_chars)}` DOM")
-    if pressure.max_turns > 0:
-        parts.append(f"`{pressure.turns}/{pressure.max_turns}` turns")
-    else:
-        parts.append(f"`{pressure.turns}` turns")
+    parts.append(f"`{pressure.turns}` turns")
     soft_note = f", soft `{int(round(pressure.soft_ratio * 100))}%`" if pressure.soft_ratio > 0 else ""
     return f"`{pressure.percent}%` ({pressure.zone}{soft_note}) — " + " | ".join(parts)
 
