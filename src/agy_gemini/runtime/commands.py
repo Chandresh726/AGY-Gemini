@@ -10,7 +10,7 @@ from typing import Any
 
 from agy_gemini.browser import usage
 from agy_gemini.core import config
-from agy_gemini.runtime import chats
+from agy_gemini.runtime import chats, skills
 
 LocalHandler = Callable[[Any, str], Awaitable[str]]
 
@@ -46,8 +46,33 @@ def register(cmd: SlashCommand) -> SlashCommand:
     return cmd
 
 
-def available_commands_payload() -> list[dict[str, Any]]:
-    return [cmd.to_acp() for cmd in REGISTRY.values()]
+def available_commands_payload(
+    cwd: str | None = None,
+    *,
+    native_skills: bool = False,
+    sandbox: bool = False,
+) -> list[dict[str, Any]]:
+    entries = [cmd.to_acp() for cmd in REGISTRY.values()]
+    builtin_names = set(REGISTRY.keys())
+    for sk in skills.discover_skills(cwd):
+        if not sk.user_invocable or sk.name.lower() in builtin_names:
+            continue
+        if native_skills:
+            entry: dict[str, Any] = {
+                "type": "skill",
+                "name": sk.name,
+                "description": sk.description,
+                "path": skills.display_path(sk, sandbox=sandbox),
+            }
+        else:
+            entry = {
+                "name": sk.name,
+                "description": sk.description,
+            }
+        if sk.argument_hint:
+            entry["input"] = {"hint": sk.argument_hint}
+        entries.append(entry)
+    return entries
 
 
 def match_local_command(text: str) -> tuple[SlashCommand, str] | None:

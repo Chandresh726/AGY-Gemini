@@ -308,6 +308,12 @@ COMMANDS: dict[str, CommandSpec] = {
         "Also starts automatically when `agy-gemini` runs with no arguments and non-tty stdin.",
         _cmd_acp,
     ),
+    "skills": CommandSpec(
+        "Use", "list discovered Agent Skills (SKILL.md)",
+        "Usage: agy-gemini skills [list] [-C DIR] [--json] [-v]\n\n"
+        "Discover SKILL.md skills across project-local, AGY_GEMINI_SKILLS_DIRS, and user-global roots.",
+        _lazy("cli.commands", "cmd_skills"),
+    ),
     "usage": CommandSpec(
         "Use", "show Gemini session & weekly usage limits (or T3 Code HTTP quota URL/JSON)",
         "Usage: agy-gemini usage [-r|--refresh] [--json | --t3] [--provider-id ID] [--url] [--no-launch]\n\n"

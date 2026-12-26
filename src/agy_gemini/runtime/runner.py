@@ -13,7 +13,7 @@ from pathlib import Path
 
 from agy_gemini.browser import chrome
 from agy_gemini.core import config, winplat
-from agy_gemini.runtime import chats, compaction
+from agy_gemini.runtime import chats, compaction, skills
 
 USAGE_LIMIT_EXIT = 7
 GOOGLE_VERIFICATION_EXIT = 9
@@ -1027,6 +1027,9 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
                 "[Attached External MCP Servers]\n"
                 f"Available via mcp_search / mcp_call: {', '.join(ext_servers)}"
             )
+        is_sandbox = config.server_settings().get("ACCESS") != "full"
+        if (skills_block := skills.format_catalog_section(skills.discover_skills(session.cwd), sandbox=is_sandbox)):
+            preamble.append(skills_block)
         if preamble:
             pre_block = "\n\n".join(preamble) + "\n\n"
             lead = f"{pre_block}{lead}" if lead else f"{pre_block}{compaction.USER_PROMPT_MARKER}\n"

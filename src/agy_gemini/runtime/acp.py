@@ -18,7 +18,7 @@ from agy_gemini.browser import chrome
 from agy_gemini.core import config
 from agy_gemini.core.winplat import utf8_stdio
 from agy_gemini.mcp import client_proxy
-from agy_gemini.runtime import chats, commands, compaction, inbox, runner
+from agy_gemini.runtime import chats, commands, compaction, inbox, runner, skills
 from agy_gemini.runtime.runner import Session, Sink, valid_sid
 
 KIND = {
@@ -259,9 +259,24 @@ async def text_update(sid: str, kind: str, text: str) -> None:
     await notify(sid, {"sessionUpdate": kind, "content": {"type": "text", "text": text}})
 
 
-async def _emit_available_commands(sid: str) -> None:
-    await notify(sid, {"sessionUpdate": "available_commands_update",
-                       "availableCommands": commands.available_commands_payload()})
+def _client_supports_skills() -> bool:
+    sess_caps = _client_capabilities.get("session")
+    if not isinstance(sess_caps, dict):
+        return False
+    cmds_caps = sess_caps.get("commands")
+    return isinstance(cmds_caps, dict) and cmds_caps.get("skill") is not None
+
+
+async def _emit_available_commands(sid: str, cwd: str | None = None) -> None:
+    is_sandbox = config.server_settings().get("ACCESS") != "full"
+    await notify(sid, {
+        "sessionUpdate": "available_commands_update",
+        "availableCommands": commands.available_commands_payload(
+            cwd=cwd,
+            native_skills=_client_supports_skills(),
+            sandbox=is_sandbox,
+        ),
+    })
 
 
 async def call_client(method: str, params: dict | None = None, timeout: float = 60.0):
@@ -460,14 +475,44 @@ def _save_media_blob(kind: str, data_b64: str, mime_type: str = "") -> str | Non
         return None
 
 
-def prompt_text(blocks: list) -> str:
+def prompt_text(blocks: list, *, cwd: str | None = None, sandbox: bool = False) -> str:
     parts = []
+    skill_blocks_seen: set[str] = set()
+    skills_by_name: dict[str, skills.Skill] | None = None
+
+    def _get_skills_map() -> dict[str, skills.Skill]:
+        nonlocal skills_by_name
+        if skills_by_name is None:
+            builtin_names = set(commands.REGISTRY.keys())
+            skills_by_name = {
+                sk.name.lower(): sk
+                for sk in skills.discover_skills(cwd)
+                if sk.name.lower() not in builtin_names
+            }
+        return skills_by_name
+
     for b in blocks or ():
         if not isinstance(b, dict):
             continue
         t = b.get("type")
         if t == "text":
             parts.append(str(b.get("text") or "").strip())
+        elif t == "skill":
+            raw_name = str(b.get("name") or "").strip()
+            if not raw_name:
+                continue
+            sk = _get_skills_map().get(raw_name.lower())
+            if sk is not None and sk.user_invocable:
+                if sk.name.lower() not in skill_blocks_seen:
+                    try:
+                        block_txt = skills.format_invoked_skill(sk, sandbox=sandbox)
+                    except (OSError, ValueError):
+                        parts.append(f"(requested skill unavailable: {raw_name})")
+                    else:
+                        skill_blocks_seen.add(sk.name.lower())
+                        parts.append(block_txt)
+            else:
+                parts.append(f"(requested skill not found: {raw_name})")
         elif t == "resource":
             r = b.get("resource", {})
             if not isinstance(r, dict):
@@ -490,7 +535,28 @@ def prompt_text(blocks: list) -> str:
                     parts.append(saved)
             elif (uri := str(b.get("uri") or "").strip()):
                 parts.append(_image_marker_from_uri(uri) or f"(see {uri})")
-    return "\n\n".join(p for p in parts if p).strip()
+    joined = "\n\n".join(p for p in parts if p).strip()
+    if cwd is not None and joined:
+        if commands.match_local_command(joined) is not None or runner._COMPACT_CMD_PREFIX_RE.match(joined):
+            return joined
+        new_match = runner._NEW_CMD_PREFIX_RE.match(joined)
+        if new_match:
+            prefix = joined[: new_match.end()]
+            rest = joined[new_match.end() :]
+            expanded_rest, _ = skills.expand_skill_mentions(
+                rest,
+                _get_skills_map(),
+                sandbox=sandbox,
+                already_injected=skill_blocks_seen,
+            )
+            return prefix + expanded_rest
+        joined, _ = skills.expand_skill_mentions(
+            joined,
+            _get_skills_map(),
+            sandbox=sandbox,
+            already_injected=skill_blocks_seen,
+        )
+    return joined
 
 
 def _unwrap_tool(rec: dict) -> tuple[str, dict, bool]:
@@ -926,7 +992,7 @@ async def handle(msg: dict) -> None:
             s.save()
             _sync_bridge(s)
             await reply({"sessionId": sid, **payload})
-            await _emit_available_commands(sid)
+            await _emit_available_commands(sid, cwd=s.cwd)
             await _emit_usage_update(sid, compaction.compute_pressure(s))
         elif method in ("session/load", "session/resume", "unstable_resumeSession"):
             sid = p.get("sessionId")
@@ -969,7 +1035,7 @@ async def handle(msg: dict) -> None:
             if (s.mode, s.model, s.thought_level) != before_cfg and Session.exists(s.id):
                 _persist_session_config(s)
             await reply(payload)
-            await _emit_available_commands(s.id)
+            await _emit_available_commands(s.id, cwd=s.cwd)
             await _emit_usage_update(s.id, compaction.compute_pressure(s))
         elif method == "session/list":
             raw_cwd = p.get("cwd")
@@ -1100,7 +1166,8 @@ async def handle(msg: dict) -> None:
             raw_prompt = p.get("prompt")
             if not isinstance(raw_prompt, list):
                 return await reply(error={"code": ACP_INVALID_PARAMS, "message": "prompt must be an array of content blocks"})
-            text = prompt_text(raw_prompt)
+            is_sandbox = config.server_settings().get("ACCESS") != "full"
+            text = prompt_text(raw_prompt, cwd=s.cwd, sandbox=is_sandbox)
             if not text.strip():
                 return await reply({"stopReason": "end_turn"})
             if (local_cmd := commands.match_local_command(text)) is not None:

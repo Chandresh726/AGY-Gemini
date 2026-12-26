@@ -1086,6 +1086,71 @@ def cmd_usage(argv: list[str]) -> int:
     return 0
 
 
+def cmd_skills(argv: list[str]) -> int:
+    from agy_gemini.runtime import skills
+
+    sub = "list"
+    rest = list(argv)
+    if rest and not rest[0].startswith("-"):
+        sub, rest = rest[0], rest[1:]
+    if sub != "list":
+        print(f"unknown skills command {sub!r}; choose list", file=sys.stderr)
+        return 2
+
+    p = argparse.ArgumentParser(prog="agy-gemini skills list", description="List discovered Agent Skills (SKILL.md).")
+    p.add_argument("-C", dest="cwd", default=".", help="project folder (default: current directory)")
+    p.add_argument("--json", action="store_true", help="print discovered skills as JSON")
+    p.add_argument("-v", "--verbose", action="store_true", help="also show scanned search roots")
+    try:
+        args = p.parse_args(rest)
+    except SystemExit as e:
+        return int(e.code) if isinstance(e.code, int) else 2
+
+    cwd = os.path.abspath(args.cwd) if args.cwd else os.getcwd()
+    if not os.path.isdir(cwd):
+        print(f"warning: project directory does not exist: {cwd}", file=sys.stderr)
+    discovered = skills.discover_skills(cwd)
+    is_sandbox = config.server_settings().get("ACCESS") != "full"
+
+    if args.json:
+        payload = [
+            {
+                "name": sk.name,
+                "description": sk.description,
+                "scope": sk.scope,
+                "path": skills.display_path(sk, sandbox=is_sandbox),
+                "host_path": str(sk.skill_file),
+                "user_invocable": sk.user_invocable,
+                "disable_model_invocation": sk.disable_model_invocation,
+                **({"argument_hint": sk.argument_hint} if sk.argument_hint else {}),
+            }
+            for sk in discovered
+        ]
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if not discovered:
+        print("No skills discovered.")
+    else:
+        width = max(len(sk.name) for sk in discovered) + 2
+        for sk in discovered:
+            flags = []
+            if not sk.user_invocable:
+                flags.append("model-only")
+            if sk.disable_model_invocation:
+                flags.append("manual-only")
+            tag = f"[{sk.scope}{', ' + ', '.join(flags) if flags else ''}]"
+            print(f"  {sk.name:<{width}}{tag}  {sk.description}")
+            print(f"  {'':<{width}}{skills.display_path(sk, sandbox=is_sandbox)}")
+
+    if args.verbose or not discovered:
+        print("\nSearch roots (highest precedence first):")
+        for scope, root in skills.skill_search_roots(cwd):
+            exists = "exists" if root.is_dir() else "missing"
+            print(f"  [{scope}] {root} ({exists})")
+    return 0
+
+
 def cmd_version(argv: list[str]) -> int:
     if not argv:
         print(f"AGY-Gemini {VERSION}")

@@ -23,7 +23,7 @@ from pathlib import Path
 
 from agy_gemini.core import config, winplat
 from agy_gemini.mcp import client_proxy, fs_tools, oauth, sandbox
-from agy_gemini.runtime import inbox
+from agy_gemini.runtime import inbox, skills
 
 if sys.stdout is None or sys.stderr is None:
     _log_f = open(config.open_log_file(config.SERVER_LOG, 5 * 1024 * 1024), "a", encoding="utf-8", errors="replace", buffering=1)
@@ -114,7 +114,10 @@ HIDDEN = [
     str(config.STATE_DIR), str(STATE_DIR), str(config.LOGS_DIR), str(config.TMP_DIR), str(config.BROWSER_PROFILE),
     *(os.path.expanduser(p) for p in _split_paths(os.environ.get("AGY_GEMINI_HIDDEN", ""))),
 ]
-UNHIDE = [_U(os.path.expanduser(p)) for p in _split_paths(os.environ.get("AGY_GEMINI_ALLOW", ""))]
+UNHIDE = [
+    _U(config.HOME / "skills"),
+    *(_U(os.path.expanduser(p)) for p in _split_paths(os.environ.get("AGY_GEMINI_ALLOW", ""))),
+]
 READONLY = [_U(p) for p in (
     Path.home() / ".gitconfig", Path.home() / ".ssh",
     Path.home() / "Documents" / "PowerShell", Path.home() / "Documents" / "WindowsPowerShell",
@@ -159,7 +162,8 @@ def _instructions() -> str:
         f"Leave {config.STATE_FOLDER} untouched.\n\n"
         "Use workspace tools (read_file, edit_file, write_file, search, glob, run_command) to inspect, edit, and verify changes. "
         "For multi-step work, call report_progress at key milestones, use update_plan to track steps, and use ask_user only when blocked on a user decision. "
-        "When a task involves an attached external MCP server listed in session context, use mcp_search and mcp_call.\n\n"
+        "When a task involves an attached external MCP server listed in session context, use mcp_search and mcp_call. "
+        "When a task matches a skill in [Available Skills], read its SKILL.md with read_file before proceeding.\n\n"
         'Deliver final answers for [qN | ...] prompts with submit_answer(project="<project>", question_id="<qN>", answer="<Markdown>").'
     )
 
@@ -515,20 +519,50 @@ def _matching_root(full: str) -> tuple[str, str] | None:
     return None
 
 
-def check(full: str, path: str, write: bool = False) -> str:
+def _translate_sandbox_cwd(cwd: str | None) -> str:
+    raw = (cwd or "").strip()
+    if not raw:
+        return _session_default_cwd() or ROOT
+    norm = raw.replace("\\", "/")
+    for prefix, root in _sandbox_roots():
+        if norm == prefix or norm.startswith(prefix + "/"):
+            rel = norm[len(prefix):].lstrip("/")
+            return os.path.realpath(os.path.join(root, *rel.split("/"))) if rel else root
+    return raw
+
+
+def _sandbox_skill_roots(cwd: str | None = None) -> tuple[tuple[str, str], ...]:
+    if FULL:
+        return ()
+    eff_cwd = _translate_sandbox_cwd(cwd)
+    return tuple((skills.sandbox_virtual_root(sk), str(sk.root_dir)) for sk in skills.discover_skills(eff_cwd))
+
+
+def _matching_skill_root(full: str, cwd: str | None = None) -> tuple[str, str] | None:
+    for prefix, root in sorted(_sandbox_skill_roots(cwd), key=lambda pair: len(pair[1]), reverse=True):
+        if config.is_under(full, root):
+            return prefix, root
+    return None
+
+
+def check(full: str, path: str, write: bool = False, cwd: str | None = None) -> str:
     if FULL:
         if _is_hidden(full):
             raise ValueError(f"'{path}' is protected and not accessible")
         if write and _under(full, READONLY):
             raise ValueError(f"'{path}' is protected and read-only")
     elif _matching_root(full) is None:
-        raise ValueError(f"'{path}' is outside the workspace")
+        if _matching_skill_root(full, cwd=cwd) is not None:
+            if write:
+                raise ValueError(f"'{path}' is protected and read-only")
+        else:
+            raise ValueError(f"'{path}' is outside the workspace")
     return full
 
 
-def allowed(full: str, write: bool = False) -> bool:
+def allowed(full: str, write: bool = False, cwd: str | None = None) -> bool:
     try:
-        check(full, full, write)
+        check(full, full, write, cwd=cwd)
         return True
     except ValueError:
         return False
@@ -566,35 +600,47 @@ def resolve(path: str, write: bool = False, cwd: str | None = None) -> str:
             base = HOME
         return check(os.path.realpath(os.path.join(base, p)), path, write)
     p = (path or ".").strip().replace("\\", "/")
-    base, matched = ROOT, False
+    base, matched, matched_skill = ROOT, False, False
     for prefix, root in _sandbox_roots():
         if p == prefix or p.startswith(prefix + "/"):
             p, base, matched = p[len(prefix):].lstrip("/") or ".", root, True
             break
+    if not matched and (p == skills.SKILLS_VIRTUAL_PREFIX or p.startswith(skills.SKILLS_VIRTUAL_PREFIX + "/")):
+        for prefix, root in sorted(_sandbox_skill_roots(cwd), key=lambda pair: len(pair[0]), reverse=True):
+            if p == prefix or p.startswith(prefix + "/"):
+                p, base, matched, matched_skill = p[len(prefix):].lstrip("/") or ".", root, True, True
+                break
+        if not matched:
+            raise ValueError(f"Unknown skill path '{path}'")
+    if matched_skill and write:
+        raise ValueError(f"'{path}' is protected and read-only")
     if not matched and (os.path.isabs(p) or re.match(r"^[A-Za-z]:", p)):
         raise ValueError(f"Absolute paths must be under {', '.join(pfx for pfx, _ in _sandbox_roots())}")
     if not matched and cwd:
         base = resolve(cwd, write=False)
-    return check(os.path.realpath(os.path.join(base, p)), path, write)
+    full = os.path.realpath(os.path.join(base, p))
+    if matched_skill and not config.is_under(full, base):
+        raise ValueError(f"'{path}' escapes its skill directory")
+    return check(full, path, write, cwd=cwd)
 
 
-def open_checked(full: str, flags: int, *, write: bool = False) -> int:
+def open_checked(full: str, flags: int, *, write: bool = False, cwd: str | None = None) -> int:
     fd = os.open(full, flags | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0), 0o666)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError(f"{shown(full)} is not a regular file")
+            raise ValueError(f"{shown(full, cwd=cwd)} is not a regular file")
         if (real := winplat.final_path_by_handle(fd)):
-            check(real, shown(full), write=write)
+            check(real, shown(full, cwd=cwd), write=write, cwd=cwd)
     except BaseException:
         os.close(fd)
         raise
     return fd
 
 
-def shown(full: str) -> str:
+def shown(full: str, cwd: str | None = None) -> str:
     if FULL:
         return str(full)
-    match = _matching_root(full)
+    match = _matching_root(full) or _matching_skill_root(full, cwd=cwd)
     if match is None:
         return SANDBOX_PATH
     rel = os.path.relpath(full, match[1])
@@ -657,7 +703,8 @@ def activity(**rec) -> None:
 
 def _mask_host_paths(msg: str) -> str:
     if not FULL:
-        for prefix, root in sorted(_sandbox_roots(), key=lambda pair: len(pair[1]), reverse=True):
+        all_roots = (*_sandbox_roots(), *_sandbox_skill_roots())
+        for prefix, root in sorted(all_roots, key=lambda pair: len(pair[1]), reverse=True):
             msg = msg.replace(root, prefix).replace(root.replace("\\", "/"), prefix)
     return msg
 
@@ -865,8 +912,8 @@ if not FULL:
     mcp.tool(annotations=READ)(list_files)
 
 
-def _format_read_chunk(full: str, offset: int = 1, limit: int = 2000) -> str:
-    return fs_tools.format_read_chunk(open_checked(full, os.O_RDONLY), offset=offset, limit=limit)
+def _format_read_chunk(full: str, offset: int = 1, limit: int = 2000, cwd: str | None = None) -> str:
+    return fs_tools.format_read_chunk(open_checked(full, os.O_RDONLY, cwd=cwd), offset=offset, limit=limit)
 
 
 @mcp.tool(annotations=READ)
@@ -892,7 +939,7 @@ def read_file(path: str, offset: int = 1, limit: int = 2000, cwd: str | None = N
                     return f"[lines {start}-{start + len(lines) - 1} (editor buffer)]\n{body}{'' if body.endswith(chr(10)) else chr(10)}"
             except RuntimeError:
                 pass
-    return _format_read_chunk(full, offset, limit)
+    return _format_read_chunk(full, offset, limit, cwd=cwd)
 
 
 _best_line_hints = fs_tools.best_line_hints
@@ -941,18 +988,19 @@ def search(pattern: str, path: str = ".", file_glob: str = "*", mode: str = "con
     if mode not in ("content", "files", "count"):
         raise ValueError("mode must be 'content', 'files', or 'count'")
     ctx, cap = max(0, min(int(context or 0), 5)), max(1, min(int(max_results or 200), 2000))
-    match = _matching_root(base) if not FULL else None
+    match = (_matching_root(base) or _matching_skill_root(base, cwd=cwd)) if not FULL else None
     rel_base = match[1] if match else ROOT
+    allow_fn = (lambda p: allowed(p, cwd=cwd)) if cwd else allowed
 
     if (rg_exe := _find_rg()) and (
         rg_out := fs_tools.search_with_rg(
-            rg_exe, base, rel_base, pattern, file_glob, mode, ctx, cap, full=FULL, allowed_fn=allowed,
+            rg_exe, base, rel_base, pattern, file_glob, mode, ctx, cap, full=FULL, allowed_fn=allow_fn,
         )
     ) is not None:
         return rg_out
 
     return fs_tools.search_python(
-        base, rel_base, rx, file_glob, mode, ctx, cap, full=FULL, allowed_fn=allowed,
+        base, rel_base, rx, file_glob, mode, ctx, cap, full=FULL, allowed_fn=allow_fn,
         walker_fn=lambda b: _iter_visible_tree(b, sort=False),
     )
 
@@ -963,16 +1011,17 @@ def glob(pattern: str, path: str = ".", max_results: int = 500, cwd: str | None 
     """Find files matching a glob pattern (supports ** and {a,b} braces), skipping ignored/hidden folders."""
     base = resolve(path, cwd=cwd)
     if not os.path.isdir(base):
-        raise ValueError(f"{shown(base)} is not a directory")
+        raise ValueError(f"{shown(base, cwd=cwd)} is not a directory")
     globs = _expand_brace_globs((pattern or "*").strip().replace("\\", "/"))
     cap = max(1, min(int(max_results or 500), 2000))
-    match = _matching_root(base) if not FULL else None
+    match = (_matching_root(base) or _matching_skill_root(base, cwd=cwd)) if not FULL else None
     rel_base = match[1] if match else base
+    allow_fn = (lambda p: allowed(p, cwd=cwd)) if cwd else allowed
     if (rg_exe := _find_rg()) and (
-        rg_out := fs_tools.glob_with_rg(rg_exe, base, rel_base, globs, cap, full=FULL, allowed_fn=allowed)
+        rg_out := fs_tools.glob_with_rg(rg_exe, base, rel_base, globs, cap, full=FULL, allowed_fn=allow_fn)
     ) is not None:
         return rg_out
-    return fs_tools.glob_python(base, rel_base, globs, cap, full=FULL, allowed_fn=allowed, walker_fn=_iter_visible_tree)
+    return fs_tools.glob_python(base, rel_base, globs, cap, full=FULL, allowed_fn=allow_fn, walker_fn=_iter_visible_tree)
 
 
 @safe
@@ -1185,7 +1234,9 @@ def run_command(command: str, timeout_seconds: int = 120, cwd: str = ".", shell:
 
     workdir = ROOT
     if cwd and cwd.strip() not in (".", SANDBOX_PATH, SANDBOX_PATH + "/"):
-        workdir = resolve(cwd)
+        workdir = resolve(cwd, write=True)
+        if _matching_root(workdir) is None:
+            raise ValueError(f"'{cwd}' is protected and read-only")
         if not os.path.isdir(workdir):
             raise ValueError(f"{shown(workdir)} is not a directory")
     _request_acp_permission("run_command", f"$ {command[:180]}", cwd=workdir)

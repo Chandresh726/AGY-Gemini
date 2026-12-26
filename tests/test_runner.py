@@ -57,6 +57,10 @@ class TestRunner(unittest.TestCase):
         prewarm_patch = mock.patch("agy_gemini.browser.chrome.prewarm_tab", return_value=False)
         prewarm_patch.start()
         self.addCleanup(prewarm_patch.stop)
+        # Keep runner tests isolated from skills installed in the host user profile.
+        skills_patch = mock.patch("agy_gemini.runtime.skills.discover_skills", return_value=[])
+        skills_patch.start()
+        self.addCleanup(skills_patch.stop)
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -132,6 +136,44 @@ class TestRunner(unittest.TestCase):
         captured = json.loads(cap.read_text(encoding="utf-8"))
         self.assertIn("--new", captured["argv"])
         self.assertEqual(captured["stdin"], "Hello Gemini")
+
+    def test_run_turn_injects_available_skills_preamble_on_fresh_chat(self) -> None:
+        from agy_gemini.runtime import skills
+
+        sink = RecordingSink()
+        cap = self.tmp / "capture-skills.json"
+        sk_dir = self.ws / ".agents" / "skills" / "demo"
+        sk_dir.mkdir(parents=True)
+        sk_file = sk_dir / "SKILL.md"
+        sk_file.write_text("---\nname: demo\ndescription: Demo skill\n---\nBody\n", encoding="utf-8")
+        fake_skill = skills.Skill(
+            name="demo",
+            description="Demo skill",
+            skill_file=sk_file,
+            root_dir=sk_dir,
+            scope="project",
+            source_root=sk_dir.parent,
+        )
+        s = runner.Session(id="turn-sk-1", cwd=str(self.ws), model="fast", window="0")
+        env_patch = {
+            "AGY_FAKE_MODE": "answer",
+            "AGY_FAKE_ACTIVITY": str(self.activity),
+            "AGY_FAKE_CAPTURE": str(cap),
+            "AGY_FAKE_QID": "q1",
+            "AGY_GEMINI_ACTIVITY": str(self.activity),
+        }
+        with mock.patch.dict(os.environ, env_patch), \
+             mock.patch.object(config, "BRIDGE_CMD", FAKE_BRIDGE), \
+             mock.patch.object(config, "sandbox_root", return_value=str(self.ws)), \
+             mock.patch("agy_gemini.runtime.skills.discover_skills", return_value=[fake_skill]), \
+             mock.patch.object(runner, "close_tab"):
+            reason = asyncio.run(runner.run_turn(s, "Hello with skills", sink))
+
+        self.assertEqual(reason, "end_turn")
+        captured = json.loads(cap.read_text(encoding="utf-8"))
+        self.assertIn("[Available Skills]", captured["stdin"])
+        self.assertIn("demo: Demo skill", captured["stdin"])
+        self.assertIn("[Current User Request]\nHello with skills", captured["stdin"])
 
     def test_run_turn_failure_reports_exit_code_and_hint(self) -> None:
         sink = RecordingSink()
