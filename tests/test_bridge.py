@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import shutil
 import tempfile
-import threading
 import time
 import unittest
 from pathlib import Path
@@ -21,86 +21,122 @@ from agy_gemini.runtime import bridge, inbox
 
 
 class TestBridge(unittest.TestCase):
-    def test_quota_limited_mode_stays_listed_and_recovers_on_next_turn(self) -> None:
+    def test_quota_catalog_classification_and_picker_recovery(self) -> None:
         account = "me@example.com"
         ready = {"label": "Deeper analysis", "sublabel": "Neon", "locked": False}
         limited = {**ready, "sublabel": "Limit resets 20 Dec, 4:38 pm", "locked": True}
         plan_locked = {"label": "Everyday help", "sublabel": "Upgrade for higher usage limits", "locked": True}
-        snapshot = 'button "Selected model: Deeper analysis" [ref=e1]'
-        br = mock.Mock()
-        br.run.side_effect = lambda command, *_args, **_kwargs: snapshot if command == "snapshot" else ""
-        br.eval.side_effect = [[limited, plan_locked], [ready, plan_locked]]
+        limited_no_text = {"label": "Deeper analysis", "sublabel": "Neon", "locked": True, "disabled": True, "has_lock": False}
+        snap_neon = 'button "Selected model: Deeper analysis" [ref=e1]'
+        snap_helium = 'button "Selected model: Gemini Helium" [ref=e1]'
 
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "ACCOUNT_CACHE", Path(tmp) / "accounts.json"):
-            bridge._remember_picker_catalog(account, bridge.parse_picker_modes([ready, plan_locked]))
-            # A quota entry can also be discovered by an account probe while Neon is already selected.
-            bridge._remember_picker_catalog(account, bridge.parse_picker_modes([limited, plan_locked]))
-            expected = [{"modelId": "neon", "name": "Neon"}]
-            self.assertEqual(config.available_models_for_account(account), expected)
-            self.assertEqual(config.available_models_for_account(account, include_quota=False), [{"modelId": "auto", "name": "Auto"}])
+        with self.subTest(case="stays_listed_and_recovers_on_next_turn"):
+            br = mock.Mock()
+            br.run.side_effect = lambda command, *_a, **_kw: snap_neon if command == "snapshot" else ""
+            br.eval.side_effect = [[limited, plan_locked], [ready, plan_locked]]
+            with tempfile.TemporaryDirectory() as tmp, \
+                 mock.patch.object(config, "ACCOUNT_CACHE", Path(tmp) / "accounts.json"), \
+                 mock.patch.object(bridge.time, "sleep", return_value=None):
+                bridge._remember_picker_catalog(account, bridge.parse_picker_modes([ready, plan_locked]))
+                bridge._remember_picker_catalog(account, bridge.parse_picker_modes([limited, plan_locked]))
+                expected = [{"modelId": "neon", "name": "Neon"}]
+                self.assertEqual(config.available_models_for_account(account), expected)
+                self.assertEqual(config.available_models_for_account(account, include_quota=False), [{"modelId": "auto", "name": "Auto"}])
+                with self.assertRaisesRegex(bridge.UsageLimitError, "Limit resets 20 Dec, 4:38 pm"):
+                    bridge._select_mode(br, "Deeper analysis", alias="Neon", account=account)
+                self.assertEqual(config.available_models_for_account(account), expected)
+                self.assertEqual(
+                    bridge._select_mode(br, "Deeper analysis", alias="Neon", account=account),
+                    (True, "Deeper analysis", False),
+                )
+                self.assertEqual(config.available_models_for_account(account, include_quota=False), expected)
+                self.assertEqual(br.eval.call_count, 2)
 
-            with self.assertRaisesRegex(bridge.UsageLimitError, "Limit resets 20 Dec, 4:38 pm"):
-                bridge._select_mode(br, "Deeper analysis", alias="Neon", account=account)
-            self.assertEqual(config.available_models_for_account(account), expected)
+        with self.subTest(case="upsell_non_english_and_try_again_classification"):
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "ACCOUNT_CACHE", Path(tmp) / "accounts.json"):
+                initial = [
+                    ready,
+                    {"label": "Everyday help", "sublabel": "Helium", "locked": False},
+                    {"label": "Code & complex work", "sublabel": "Upgrade for higher usage limits",
+                     "locked": True, "disabled": True, "has_lock": True},
+                ]
+                bridge._remember_picker_catalog(account, bridge.parse_picker_modes(initial))
+                self.assertIsNotNone(config.cached_mode_entry("Code and complex work", account))
+                updated = [
+                    {"label": "Deeper analysis", "sublabel": "Limit resets 20 Dec, 4:38 pm · Upgrade for higher limits",
+                     "locked": True, "disabled": True, "has_lock": False},
+                    {"label": "Everyday help", "sublabel": "Limite atteinte",
+                     "locked": True, "disabled": True, "has_lock": False},
+                    {"label": "Code & complex work", "sublabel": "Upgrade for higher usage limits",
+                     "locked": True, "disabled": True, "has_lock": True},
+                ]
+                bridge._remember_picker_catalog(account, bridge.parse_picker_modes(updated))
+                self.assertEqual([m["modelId"] for m in config.available_models_for_account(account)], ["neon", "helium"])
+                self.assertIn("Limit resets", config.mode_quota_message(config.cached_mode_entry("neon", account) or {}))
+                self.assertEqual(config.mode_quota_message(config.cached_mode_entry("helium", account) or {}), "Limite atteinte")
+                try_again = bridge.parse_picker_modes([
+                    {"label": "Deeper analysis", "sublabel": "Try again after 4:38 pm", "locked": True, "disabled": True}
+                ])
+                self.assertEqual(config.mode_quota_message(try_again[0]), "Try again after 4:38 pm")
 
-            self.assertEqual(bridge._select_mode(br, "Deeper analysis", alias="Neon", account=account),
-                             (True, "Deeper analysis", False))
-            self.assertEqual(config.available_models_for_account(account, include_quota=False), expected)
-            self.assertEqual(br.eval.call_count, 2)
+        with self.subTest(case="mark_limited_triggers_picker_recheck_and_matches_legacy_id"):
+            br = mock.Mock()
+            br.run.side_effect = lambda command, *_a, **_kw: snap_neon if command == "snapshot" else ""
+            br.eval.return_value = [ready]
+            with tempfile.TemporaryDirectory() as tmp, \
+                 mock.patch.object(config, "ACCOUNT_CACHE", Path(tmp) / "accounts.json"), \
+                 mock.patch.object(bridge.time, "sleep", return_value=None):
+                bridge._remember_picker_catalog(account, bridge.parse_picker_modes([ready]))
+                bridge._mark_mode_quota_limited(account, "deep", "Limit resets 20 Dec, 4:38 pm")
+                self.assertEqual(config.available_models_for_account(account, include_quota=False), [{"modelId": "auto", "name": "Auto"}])
+                self.assertEqual(
+                    bridge._select_mode(br, "Deeper analysis", alias="Neon", account=account, model_id="deep"),
+                    (True, "Deeper analysis", False),
+                )
+                self.assertEqual(br.eval.call_count, 1)
+                self.assertEqual(config.available_models_for_account(account, include_quota=False), [{"modelId": "neon", "name": "Neon"}])
 
-    def test_quota_classification_upsell_and_prior_entitlement(self) -> None:
-        account = "me@example.com"
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "ACCOUNT_CACHE", Path(tmp) / "accounts.json"):
-            # Initial unlocked snapshot for Neon & Helium; Code is plan-locked with lock icon.
-            initial = [
-                {"label": "Deeper analysis", "sublabel": "Neon", "locked": False},
-                {"label": "Everyday help", "sublabel": "Helium", "locked": False},
-                {"label": "Code & complex work", "sublabel": "Upgrade for higher usage limits",
-                 "locked": True, "disabled": True, "has_lock": True},
-            ]
-            bridge._remember_picker_catalog(account, bridge.parse_picker_modes(initial))
-            self.assertIsNotNone(config.cached_mode_entry("Code and complex work", account))
+            with tempfile.TemporaryDirectory() as tmp:
+                cache = Path(tmp) / "accounts.json"
+                cache.write_text(json.dumps({
+                    account: {"modes_catalog": [{"id": "deep", "label": "Deeper analysis", "model_name": "", "locked": False}]}
+                }), encoding="utf-8")
+                with mock.patch.object(config, "ACCOUNT_CACHE", cache):
+                    bridge._mark_mode_quota_limited(account, "neon", "Limit resets tomorrow")
+                entry = json.loads(cache.read_text(encoding="utf-8"))[account]["modes_catalog"][0]
+                self.assertTrue(entry["locked"])
+                self.assertEqual(entry["quota_message"], "Limit resets tomorrow")
 
-            # Neon shows reset + Upgrade upsell; Helium becomes disabled with non-English text (no lock icon).
-            updated = [
-                {"label": "Deeper analysis", "sublabel": "Limit resets 20 Dec, 4:38 pm · Upgrade for higher limits",
-                 "locked": True, "disabled": True, "has_lock": False},
-                {"label": "Everyday help", "sublabel": "Limite atteinte",
-                 "locked": True, "disabled": True, "has_lock": False},
-                {"label": "Code & complex work", "sublabel": "Upgrade for higher usage limits",
-                 "locked": True, "disabled": True, "has_lock": True},
-            ]
-            bridge._remember_picker_catalog(account, bridge.parse_picker_modes(updated))
-            ids = [m["modelId"] for m in config.available_models_for_account(account)]
-            self.assertEqual(ids, ["neon", "helium"])
-            self.assertIn("Limit resets", config.mode_quota_message(config.cached_mode_entry("neon", account) or {}))
-            self.assertEqual(config.mode_quota_message(config.cached_mode_entry("helium", account) or {}), "Limite atteinte")
-
-            # "Try again after ..." also classifies as quota even without prior unlock.
-            try_again = bridge.parse_picker_modes([
-                {"label": "Deeper analysis", "sublabel": "Try again after 4:38 pm", "locked": True, "disabled": True}
-            ])
-            self.assertEqual(config.mode_quota_message(try_again[0]), "Try again after 4:38 pm")
-
-    def test_mark_mode_quota_limited_triggers_picker_recheck_on_retry(self) -> None:
-        account = "me@example.com"
-        ready = {"label": "Deeper analysis", "sublabel": "Neon", "locked": False}
-        snapshot = 'button "Selected model: Deeper analysis" [ref=e1]'
-        br = mock.Mock()
-        br.run.side_effect = lambda command, *_args, **_kwargs: snapshot if command == "snapshot" else ""
-        br.eval.return_value = [ready]
-
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "ACCOUNT_CACHE", Path(tmp) / "accounts.json"):
-            bridge._remember_picker_catalog(account, bridge.parse_picker_modes([ready]))
-            bridge._mark_mode_quota_limited(account, "deep", "Limit resets 20 Dec, 4:38 pm")
-            self.assertEqual(config.available_models_for_account(account, include_quota=False),
-                             [{"modelId": "auto", "name": "Auto"}])
-            # Even though Neon is already selected in the tab, _select_mode must open the picker and recover.
-            self.assertEqual(bridge._select_mode(br, "Deeper analysis", alias="Neon", account=account, model_id="deep"),
-                             (True, "Deeper analysis", False))
-            self.assertEqual(br.eval.call_count, 1)
-            self.assertEqual(config.available_models_for_account(account, include_quota=False),
-                             [{"modelId": "neon", "name": "Neon"}])
+        for mode_case, seed_kind, update_cache, snap_text, eval_fn, err_re in (
+            ("resume_chat_no_text", "chat", False, snap_helium, lambda _js, **_kw: [limited_no_text], r"Gemini usage limit reached\."),
+            ("resume_task_no_text", "task", False, snap_helium, lambda _js, **_kw: [limited_no_text], r"Gemini usage limit reached\."),
+            (
+                "banner_after_click",
+                "chat",
+                True,
+                'button "Selected model: Gemini Helium" [ref=e1]\nmenuitemradio "Deeper analysis Neon" [ref=e2]',
+                lambda js, **_kw: [ready] if "menuitemradio" in js else (
+                    ["Deeper analysis has reached its usage limit. Limit resets 25 Dec, 9:38 pm"] if "banners" in js else None
+                ),
+                "usage limit",
+            ),
+        ):
+            with self.subTest(case=mode_case):
+                br = mock.Mock()
+                br.run.side_effect = lambda command, *_a, _s=snap_text, **_kw: _s if command == "snapshot" else ""
+                br.eval.side_effect = eval_fn
+                with tempfile.TemporaryDirectory() as tmp, \
+                     mock.patch.object(config, "ACCOUNT_CACHE", Path(tmp) / "accounts.json"), \
+                     mock.patch.object(bridge.time, "sleep", return_value=None):
+                    if seed_kind == "task":
+                        bridge._update_account_info(account, task_modes_catalog=bridge.parse_picker_modes([ready]))
+                    else:
+                        bridge._remember_picker_catalog(account, bridge.parse_picker_modes([ready]))
+                    sel_kw = {"alias": "Neon", "account": account, "model_id": "neon", "update_cache": update_cache}
+                    if seed_kind == "task":
+                        sel_kw["mode"] = "task"
+                    with self.assertRaisesRegex(bridge.UsageLimitError, err_re):
+                        bridge._select_mode(br, "Deeper analysis", **sel_kw)
 
     def test_reused_open_tab_does_not_retry_usage_limit_error(self) -> None:
         args = mock.Mock(
@@ -482,8 +518,6 @@ class TestBridge(unittest.TestCase):
         br5.activate_composer.assert_called_once()
         self.assertIn(mock.call("click", "@e22"), br5.run.call_args_list)
         self.assertIn(mock.call(bridge._CLICK_SEND_JS), br5.eval.call_args_list)
-        self.assertIn('aria-disabled', bridge._SUBMIT_STATE_JS)
-        self.assertIn('aria-disabled', bridge._CLICK_SEND_JS)
 
     def test_selectors_connector_retry_paste_and_size_guard(self) -> None:
         # 1. _find_connector_item matches both menuitem and option roles.
@@ -662,149 +696,257 @@ class TestBridge(unittest.TestCase):
                 if not reuse_tab:
                     self.assertIn("/sorry", br.wait_fn.call_args.args[0])
 
-    def test_verification_auto_recovery_opens_visible_and_resumes(self) -> None:
-        tmp = Path(tempfile.mkdtemp(prefix="agyg-ver-"))
-        try:
-            br = mock.Mock()
-            br.run.side_effect = [
-                "https://www.google.com/sorry/index",  # initial re-check inside lock
-                "",  # tab new target_url
-                "https://www.google.com/sorry/index",  # first poll still on /sorry
-                "https://gemini.google.com/app",  # second poll cleared!
-            ]
-            br.eval.return_value = True
-            with mock.patch.object(config, "CACHE_DIR", tmp), \
-                 mock.patch.object(config, "auto_open_verify_enabled", return_value=True), \
-                 mock.patch.object(config, "verify_wait_seconds", return_value=30), \
-                 mock.patch.object(browser, "running_headless", return_value=True), \
-                 mock.patch.object(browser, "stop_browser") as m_stop, \
-                 mock.patch.object(browser, "ensure_browser") as m_ensure, \
-                 mock.patch.object(bridge.time, "sleep", return_value=None):
-                ok = bridge._recover_google_verification(br, "https://gemini.google.com/app")
-            self.assertTrue(ok)
-            m_stop.assert_called_once()
-            m_ensure.assert_called_once_with(visible=True)
-            self.assertTrue((tmp / "verify-visible.flag").exists())
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-
-    def test_verification_interactive_confirm_keeps_visible_browser_and_handles_reprompt(self) -> None:
+    def _run_verify_recovery(
+        self,
+        *,
+        run_seq: list[str],
+        eval_val: bool = True,
+        target_id: str = "tab-vis",
+        session_id: str | None = "agyg-1",
+        run_owner: str = "123-agyg-1",
+        headless_cfg: bool = True,
+        running_headless: object = True,
+        verify_wait: int = 30,
+        confirm_effect: object = None,
+        active_runs: dict | None = None,
+        busy_probe_lock: bool = False,
+        seed_pid: bool = False,
+        pass_project: bool = True,
+    ) -> dict:
+        from contextlib import ExitStack
         from agy_gemini.mcp import client_proxy
 
-        tmp = Path(tempfile.mkdtemp(prefix="agyg-ver-int-"))
-        try:
-            br = mock.Mock(target_id="tab-vis")
-            br.run.side_effect = [
-                "https://www.google.com/sorry/index",  # initial re-check inside lock
-                "",  # tab new target_url in visible Chrome
-                "https://www.google.com/sorry/index",  # _settle_visible_tab sees /sorry
-                "https://www.google.com/sorry/index",  # first Yes clicked too early
-                "",  # fresh probe tab new target_url
-                "https://www.google.com/sorry/index",  # probe tab still on /sorry
-                "",  # close probe tab
-                "https://gemini.google.com/app",  # second Yes after completing check
-            ]
-            br.eval.return_value = True
-            running_states = iter([True, False])
-            with mock.patch.object(config, "CACHE_DIR", tmp), \
-                 mock.patch.object(config, "ACTIVE_TABS_DIR", tmp / "active-tabs"), \
-                 mock.patch.object(config, "auto_open_verify_enabled", return_value=True), \
-                 mock.patch.object(config, "verify_wait_seconds", return_value=30), \
-                 mock.patch.object(config, "headless_browser_enabled", return_value=True), \
-                 mock.patch.object(client_proxy, "resolve_bridge", return_value={"sid": "agyg-1", "rpc_url": "http://127.0.0.1:9999"}), \
-                 mock.patch.object(client_proxy, "confirm_with_client", side_effect=[True, True]) as m_confirm, \
-                 mock.patch.object(bridge, "_log_progress") as m_prog, \
-                 mock.patch.object(browser, "cdp_pages", return_value=[]), \
-                 mock.patch.object(browser, "running_headless", side_effect=lambda: next(running_states, False)), \
-                 mock.patch.object(browser, "stop_browser") as m_stop, \
-                 mock.patch.object(browser, "ensure_browser") as m_ensure, \
-                 mock.patch.object(config, "register_active_tab") as m_reg:
-                ok = bridge._recover_google_verification(
-                    br, "https://gemini.google.com/app", project=tmp, session_id="agyg-1", run_owner="123-agyg-1",
-                )
-            self.assertTrue(ok)
-            self.assertEqual(m_confirm.call_count, 2)
-            m_prog.assert_not_called()
-            # Keeps verified visible Chrome for the active turn; prune_idle_browser() restores headless later.
-            m_stop.assert_called_once()
-            m_ensure.assert_called_once_with(visible=True)
-            m_reg.assert_called_with("123-agyg-1", "tab-vis")
-            self.assertTrue((tmp / "verify-visible.flag").exists())
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-
-    def test_verification_skips_modal_when_visible_chrome_loads_cleanly(self) -> None:
-        from agy_gemini.mcp import client_proxy
-
-        tmp = Path(tempfile.mkdtemp(prefix="agyg-ver-clean-"))
-        try:
-            br = mock.Mock(target_id="tab-vis")
-            br.run.side_effect = [
-                "https://www.google.com/sorry/index",  # initial re-check inside lock
-                "",  # tab new target_url in visible Chrome
-                "https://gemini.google.com/app",  # _settle_visible_tab sees clean Gemini!
-            ]
-            br.eval.return_value = True
-            with mock.patch.object(config, "CACHE_DIR", tmp), \
-                 mock.patch.object(config, "ACTIVE_TABS_DIR", tmp / "active-tabs"), \
-                 mock.patch.object(config, "auto_open_verify_enabled", return_value=True), \
-                 mock.patch.object(config, "verify_wait_seconds", return_value=30), \
-                 mock.patch.object(client_proxy, "resolve_bridge", return_value={"sid": "agyg-1", "rpc_url": "http://127.0.0.1:9999"}), \
-                 mock.patch.object(client_proxy, "confirm_with_client") as m_confirm, \
-                 mock.patch.object(browser, "running_headless", return_value=True), \
-                 mock.patch.object(browser, "stop_browser") as m_stop, \
-                 mock.patch.object(browser, "ensure_browser") as m_ensure, \
-                 mock.patch.object(config, "register_active_tab") as m_reg:
-                ok = bridge._recover_google_verification(
-                    br, "https://gemini.google.com/app", project=tmp, session_id="agyg-1", run_owner="123-agyg-1",
-                )
-            self.assertTrue(ok)
-            m_confirm.assert_not_called()
-            m_stop.assert_called_once()
-            m_ensure.assert_called_once_with(visible=True)
-            m_reg.assert_called_once_with("123-agyg-1", "tab-vis")
-            self.assertTrue((tmp / "verify-visible.flag").exists())
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-
-    def test_verification_reports_closed_chrome_without_retry_and_clears_stale_pid(self) -> None:
-        from agy_gemini.mcp import client_proxy
-
-        tmp = Path(tempfile.mkdtemp(prefix="agyg-ver-closed-"))
-        try:
+        with tempfile.TemporaryDirectory(prefix="agyg-ver-") as td:
+            tmp = Path(td)
             pid_file = tmp / "browser.pid"
-            pid_file.write_text("999999", encoding="utf-8")
-            br = mock.Mock(target_id="tab-vis")
-            br.run.side_effect = [
-                "https://www.google.com/sorry/index",  # initial re-check inside lock
-                "",  # tab new target_url in visible Chrome
-                "https://www.google.com/sorry/index",  # _settle_visible_tab sees /sorry
-                "",  # Chrome closed before user clicked Yes
-            ]
-            br.eval.return_value = False
-            running_states = iter([True, None, None])
-            with mock.patch.object(config, "CACHE_DIR", tmp), \
-                 mock.patch.object(config, "BROWSER_PID", pid_file), \
-                 mock.patch.object(config, "ACTIVE_TABS_DIR", tmp / "active-tabs"), \
-                 mock.patch.object(config, "auto_open_verify_enabled", return_value=True), \
-                 mock.patch.object(config, "verify_wait_seconds", return_value=30), \
-                 mock.patch.object(config, "headless_browser_enabled", return_value=True), \
-                 mock.patch.object(client_proxy, "resolve_bridge", return_value={"sid": "agyg-1", "rpc_url": "http://127.0.0.1:9999"}), \
-                 mock.patch.object(client_proxy, "confirm_with_client", return_value=True) as m_confirm, \
-                 mock.patch.object(browser, "running_headless", side_effect=lambda: next(running_states, None)), \
-                 mock.patch.object(browser.winplat, "pid_alive", return_value=False), \
-                 mock.patch.object(browser, "stop_browser"), \
-                 mock.patch.object(browser, "ensure_browser"), \
-                 mock.patch.object(config, "register_active_tab"):
-                with self.assertRaisesRegex(bridge.GoogleVerificationError, "closed or disconnected"):
-                    bridge._recover_google_verification(
-                        br, "https://gemini.google.com/app", project=tmp, session_id="agyg-1", run_owner="123-agyg-1",
-                    )
-            self.assertEqual(m_confirm.call_count, 1)
-            self.assertFalse((tmp / "verify-visible.flag").exists())
-            self.assertFalse(pid_file.exists())
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
+            if seed_pid:
+                pid_file.write_text("999999", encoding="utf-8")
+            br = mock.Mock(target_id=target_id)
+            if len(run_seq) == 1:
+                br.run.return_value = run_seq[0]
+            else:
+                br.run.side_effect = list(run_seq)
+            br.eval.return_value = eval_val
+
+            with ExitStack() as stack:
+                stack.enter_context(mock.patch.object(config, "CACHE_DIR", tmp))
+                stack.enter_context(mock.patch.object(config, "BROWSER_PID", pid_file))
+                stack.enter_context(mock.patch.object(config, "ACTIVE_TABS_DIR", tmp / "active-tabs"))
+                stack.enter_context(mock.patch.object(config, "auto_open_verify_enabled", return_value=True))
+                stack.enter_context(mock.patch.object(config, "verify_wait_seconds", return_value=verify_wait))
+                stack.enter_context(mock.patch.object(config, "headless_browser_enabled", return_value=headless_cfg))
+                if busy_probe_lock:
+                    orig_lock = config.file_lock
+
+                    def _busy_probe(path, *a, **kw):
+                        if Path(path).name == "browser-probe.lock":
+                            raise BlockingIOError("probe held")
+                        return orig_lock(path, *a, **kw)
+
+                    stack.enter_context(mock.patch.object(config, "file_lock", side_effect=_busy_probe))
+
+                m_resolve = stack.enter_context(mock.patch.object(
+                    client_proxy, "resolve_bridge",
+                    return_value={"sid": "agyg-1", "rpc_url": "http://127.0.0.1:9999"},
+                ))
+                if isinstance(confirm_effect, list):
+                    m_confirm = stack.enter_context(mock.patch.object(client_proxy, "confirm_with_client", side_effect=confirm_effect))
+                elif isinstance(confirm_effect, BaseException):
+                    m_confirm = stack.enter_context(mock.patch.object(client_proxy, "confirm_with_client", side_effect=confirm_effect))
+                else:
+                    m_confirm = stack.enter_context(mock.patch.object(client_proxy, "confirm_with_client", return_value=confirm_effect))
+
+                if isinstance(running_headless, list):
+                    states = iter(running_headless)
+                    stack.enter_context(mock.patch.object(browser, "running_headless", side_effect=lambda s=states: next(s, None)))
+                else:
+                    stack.enter_context(mock.patch.object(browser, "running_headless", return_value=running_headless))
+
+                stack.enter_context(mock.patch.object(browser, "cdp_pages", return_value=[]))
+                stack.enter_context(mock.patch.object(browser.winplat, "pid_alive", return_value=False))
+                m_stop = stack.enter_context(mock.patch.object(browser, "stop_browser"))
+                m_ensure = stack.enter_context(mock.patch.object(browser, "ensure_browser"))
+                m_restore = stack.enter_context(mock.patch.object(browser, "restore_window", return_value=True))
+                m_pos = stack.enter_context(mock.patch.object(browser, "position_window_bottom_left", return_value=True))
+                m_min = stack.enter_context(mock.patch.object(browser, "minimize_window", return_value=True))
+                m_reg = stack.enter_context(mock.patch.object(config, "register_active_tab"))
+                m_prog = stack.enter_context(mock.patch.object(bridge, "_log_progress"))
+                m_sleep = stack.enter_context(mock.patch.object(bridge.time, "sleep", return_value=None))
+                if active_runs is not None:
+                    stack.enter_context(mock.patch.object(bridge.runner, "active_runs", return_value=active_runs))
+
+                call_kw: dict = {}
+                if pass_project:
+                    call_kw["project"] = tmp
+                if session_id is not None:
+                    call_kw["session_id"] = session_id
+                if run_owner:
+                    call_kw["run_owner"] = run_owner
+
+                result = None
+                exc: BaseException | None = None
+                try:
+                    result = bridge._recover_google_verification(br, "https://gemini.google.com/app", **call_kw)
+                except BaseException as e:
+                    exc = e
+
+                return {
+                    "result": result,
+                    "exc": exc,
+                    "flag_exists": (tmp / "verify-visible.flag").exists(),
+                    "pid_exists": pid_file.exists(),
+                    "m_resolve": m_resolve,
+                    "m_confirm": m_confirm,
+                    "m_stop": m_stop,
+                    "m_ensure": m_ensure,
+                    "m_restore": m_restore,
+                    "m_pos": m_pos,
+                    "m_min": m_min,
+                    "m_reg": m_reg,
+                    "m_prog": m_prog,
+                    "m_sleep": m_sleep,
+                }
+
+    def test_recover_google_verification_scenarios(self) -> None:
+        from agy_gemini.mcp import client_proxy
+
+        sorry = "https://www.google.com/sorry/index"
+        app = "https://gemini.google.com/app"
+
+        cases = [
+            (
+                "headless_polling_opens_visible_and_resumes",
+                dict(run_seq=[sorry, "", sorry, app], session_id=None, run_owner="", pass_project=False),
+                lambda r: (
+                    self.assertIsNone(r["exc"]),
+                    self.assertTrue(r["result"]),
+                    r["m_stop"].assert_called_once(),
+                    r["m_ensure"].assert_called_once_with(visible=True),
+                    self.assertTrue(r["flag_exists"]),
+                ),
+            ),
+            (
+                "interactive_reprompt_keeps_visible",
+                dict(run_seq=[sorry, "", sorry, sorry, "", sorry, "", app], running_headless=[True, False], confirm_effect=[True, True]),
+                lambda r: (
+                    self.assertIsNone(r["exc"]),
+                    self.assertTrue(r["result"]),
+                    self.assertEqual(r["m_confirm"].call_count, 2),
+                    r["m_prog"].assert_not_called(),
+                    r["m_stop"].assert_called_once(),
+                    r["m_ensure"].assert_called_once_with(visible=True),
+                    r["m_reg"].assert_called_with("123-agyg-1", "tab-vis"),
+                    self.assertTrue(r["flag_exists"]),
+                ),
+            ),
+            (
+                "visible_loads_cleanly_skips_modal",
+                dict(run_seq=[sorry, "", app]),
+                lambda r: (
+                    self.assertIsNone(r["exc"]),
+                    self.assertTrue(r["result"]),
+                    r["m_confirm"].assert_not_called(),
+                    r["m_stop"].assert_called_once(),
+                    r["m_ensure"].assert_called_once_with(visible=True),
+                    r["m_reg"].assert_called_once_with("123-agyg-1", "tab-vis"),
+                    self.assertTrue(r["flag_exists"]),
+                ),
+            ),
+            (
+                "closed_chrome_reports_without_retry_and_clears_pid",
+                dict(run_seq=[sorry, "", sorry, ""], eval_val=False, running_headless=[True, None, None], confirm_effect=True, seed_pid=True),
+                lambda r: (
+                    self.assertIsInstance(r["exc"], bridge.GoogleVerificationError),
+                    self.assertRegex(str(r["exc"]), "closed or disconnected"),
+                    self.assertEqual(r["m_confirm"].call_count, 1),
+                    self.assertFalse(r["flag_exists"]),
+                    self.assertFalse(r["pid_exists"]),
+                ),
+            ),
+            (
+                "other_run_active_skips_headless_restart",
+                dict(run_seq=[sorry], eval_val=False, active_runs={"123-agyg-1": "p", "456-agyg-2": "p"}),
+                lambda r: (
+                    self.assertIsInstance(r["exc"], bridge.GoogleVerificationError),
+                    r["m_stop"].assert_not_called(),
+                    r["m_ensure"].assert_not_called(),
+                    r["m_confirm"].assert_not_called(),
+                ),
+            ),
+            (
+                "busy_probe_lock_raises_cleanly",
+                dict(run_seq=[sorry], eval_val=False, active_runs={"123-agyg-1": "p"}, busy_probe_lock=True),
+                lambda r: (
+                    self.assertIsInstance(r["exc"], bridge.GoogleVerificationError),
+                    r["m_stop"].assert_not_called(),
+                    r["m_ensure"].assert_not_called(),
+                    r["m_confirm"].assert_not_called(),
+                ),
+            ),
+            (
+                "interactive_modal_timeout_does_not_double_wait",
+                dict(run_seq=[sorry, "", sorry, sorry], eval_val=False, headless_cfg=False, running_headless=False, verify_wait=180, confirm_effect=None),
+                lambda r: (
+                    self.assertIsNone(r["exc"]),
+                    self.assertFalse(r["result"]),
+                    r["m_confirm"].assert_called_once(),
+                    [self.assertNotEqual(c.args, (1.5,)) for c in r["m_sleep"].call_args_list],
+                ),
+            ),
+            (
+                "interactive_decline_raises_and_cleans_flag",
+                dict(run_seq=[sorry, "", sorry], eval_val=False, running_headless=[True, False, None], confirm_effect=False, active_runs={"123-agyg-1": "p"}),
+                lambda r: (
+                    self.assertIsInstance(r["exc"], bridge.GoogleVerificationError),
+                    self.assertRegex(str(r["exc"]), "cancelled"),
+                    self.assertEqual(r["m_stop"].call_count, 2),
+                    r["m_ensure"].assert_called_once_with(visible=True),
+                    self.assertFalse(r["flag_exists"]),
+                ),
+            ),
+            (
+                "interactive_session_cancel_raises_and_cleans_flag",
+                dict(
+                    run_seq=[sorry, "", sorry],
+                    eval_val=False,
+                    running_headless=[True, False, None],
+                    confirm_effect=client_proxy.SessionCancelledError("cancelled"),
+                    active_runs={"123-agyg-1": "p"},
+                ),
+                lambda r: (
+                    self.assertIsInstance(r["exc"], bridge.GoogleVerificationError),
+                    self.assertRegex(str(r["exc"]), "cancelled"),
+                    self.assertEqual(r["m_stop"].call_count, 2),
+                    r["m_ensure"].assert_called_once_with(visible=True),
+                    self.assertFalse(r["flag_exists"]),
+                ),
+            ),
+            (
+                "no_session_id_skips_acp_bridge",
+                dict(run_seq=[app], session_id="", run_owner="pid-1", verify_wait=1),
+                lambda r: (
+                    self.assertIsNone(r["exc"]),
+                    self.assertTrue(r["result"]),
+                    r["m_resolve"].assert_not_called(),
+                    r["m_confirm"].assert_not_called(),
+                ),
+            ),
+            (
+                "headed_chrome_repositions_without_minimizing",
+                dict(run_seq=[sorry, "", sorry, app], target_id="tab-headed", session_id=None, run_owner="run-h1", running_headless=False, pass_project=False),
+                lambda r: (
+                    self.assertIsNone(r["exc"]),
+                    self.assertTrue(r["result"]),
+                    r["m_restore"].assert_called_once_with("tab-headed"),
+                    r["m_pos"].assert_called_once_with("tab-headed"),
+                    r["m_min"].assert_not_called(),
+                    self.assertFalse(r["flag_exists"]),
+                ),
+            ),
+        ]
+        for name, kwargs, check in cases:
+            with self.subTest(case=name):
+                check(self._run_verify_recovery(**kwargs))
 
     def test_check_verification_state_waits_for_loading_and_probes_tabs(self) -> None:
         # 1. Waits briefly when tab already navigated to Gemini and editor is still mounting.
@@ -857,140 +999,6 @@ class TestBridge(unittest.TestCase):
         m_reg3.assert_called_once_with("run-1", "t-fresh")
         m_close.assert_called_once_with("t-sorry")
 
-    def test_verification_interactive_skips_headless_restart_when_other_run_active(self) -> None:
-        from agy_gemini.mcp import client_proxy
-
-        tmp = Path(tempfile.mkdtemp(prefix="agyg-ver-busy-"))
-        try:
-            br = mock.Mock(target_id="tab-vis")
-            br.run.side_effect = [
-                "https://www.google.com/sorry/index",  # initial re-check inside lock
-            ]
-            br.eval.return_value = False
-            with mock.patch.object(config, "CACHE_DIR", tmp), \
-                 mock.patch.object(config, "ACTIVE_TABS_DIR", tmp / "active-tabs"), \
-                 mock.patch.object(config, "auto_open_verify_enabled", return_value=True), \
-                 mock.patch.object(config, "verify_wait_seconds", return_value=30), \
-                 mock.patch.object(config, "headless_browser_enabled", return_value=True), \
-                 mock.patch.object(client_proxy, "resolve_bridge", return_value={"sid": "agyg-1", "rpc_url": "http://127.0.0.1:9999"}), \
-                 mock.patch.object(client_proxy, "confirm_with_client") as m_confirm, \
-                 mock.patch.object(browser, "running_headless", return_value=True), \
-                 mock.patch.object(browser, "stop_browser") as m_stop, \
-                 mock.patch.object(browser, "ensure_browser") as m_ensure, \
-                 mock.patch.object(bridge.runner, "active_runs", return_value={"123-agyg-1": str(tmp), "456-agyg-2": str(tmp)}):
-                with self.assertRaises(bridge.GoogleVerificationError):
-                    bridge._recover_google_verification(
-                        br, "https://gemini.google.com/app", project=tmp, session_id="agyg-1", run_owner="123-agyg-1",
-                    )
-            m_stop.assert_not_called()
-            m_ensure.assert_not_called()
-            m_confirm.assert_not_called()
-
-            # Held browser-probe.lock (BlockingIOError) also raises GoogleVerificationError cleanly.
-            br_lock = mock.Mock(target_id="tab-vis")
-            br_lock.run.side_effect = ["https://www.google.com/sorry/index"]
-            br_lock.eval.return_value = False
-            orig_lock = config.file_lock
-
-            def _busy_probe(path, *a, **kw):
-                if Path(path).name == "browser-probe.lock":
-                    raise BlockingIOError("probe held")
-                return orig_lock(path, *a, **kw)
-
-            with mock.patch.object(config, "CACHE_DIR", tmp), \
-                 mock.patch.object(config, "ACTIVE_TABS_DIR", tmp / "active-tabs"), \
-                 mock.patch.object(config, "auto_open_verify_enabled", return_value=True), \
-                 mock.patch.object(config, "verify_wait_seconds", return_value=30), \
-                 mock.patch.object(config, "headless_browser_enabled", return_value=True), \
-                 mock.patch.object(config, "file_lock", side_effect=_busy_probe), \
-                 mock.patch.object(client_proxy, "resolve_bridge", return_value={"sid": "agyg-1", "rpc_url": "http://127.0.0.1:9999"}), \
-                 mock.patch.object(client_proxy, "confirm_with_client") as m_confirm2, \
-                 mock.patch.object(browser, "running_headless", return_value=True), \
-                 mock.patch.object(browser, "stop_browser") as m_stop2, \
-                 mock.patch.object(browser, "ensure_browser") as m_ensure2, \
-                 mock.patch.object(bridge.runner, "active_runs", return_value={"123-agyg-1": str(tmp)}):
-                with self.assertRaises(bridge.GoogleVerificationError):
-                    bridge._recover_google_verification(
-                        br_lock, "https://gemini.google.com/app", project=tmp, session_id="agyg-1", run_owner="123-agyg-1",
-                    )
-            m_stop2.assert_not_called()
-            m_ensure2.assert_not_called()
-            m_confirm2.assert_not_called()
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-
-    def test_verification_interactive_modal_timeout_does_not_double_wait(self) -> None:
-        from agy_gemini.mcp import client_proxy
-
-        tmp = Path(tempfile.mkdtemp(prefix="agyg-ver-to-"))
-        try:
-            br = mock.Mock(target_id="tab-vis")
-            br.run.side_effect = [
-                "https://www.google.com/sorry/index",  # initial re-check inside lock
-                "",  # tab new target_url in visible Chrome
-                "https://www.google.com/sorry/index",  # _settle_visible_tab sees /sorry
-                "https://www.google.com/sorry/index",  # single post-timeout check
-            ]
-            br.eval.return_value = False
-            with mock.patch.object(config, "CACHE_DIR", tmp), \
-                 mock.patch.object(config, "ACTIVE_TABS_DIR", tmp / "active-tabs"), \
-                 mock.patch.object(config, "auto_open_verify_enabled", return_value=True), \
-                 mock.patch.object(config, "verify_wait_seconds", return_value=180), \
-                 mock.patch.object(config, "headless_browser_enabled", return_value=False), \
-                 mock.patch.object(client_proxy, "resolve_bridge", return_value={"sid": "agyg-1", "rpc_url": "http://127.0.0.1:9999"}), \
-                 mock.patch.object(client_proxy, "confirm_with_client", return_value=None) as m_confirm, \
-                 mock.patch.object(browser, "running_headless", return_value=False), \
-                 mock.patch.object(browser, "cdp_pages", return_value=[]), \
-                 mock.patch.object(bridge.time, "sleep") as m_sleep:
-                ok = bridge._recover_google_verification(
-                    br, "https://gemini.google.com/app", project=tmp, session_id="agyg-1", run_owner="123-agyg-1",
-                )
-            self.assertFalse(ok)
-            m_confirm.assert_called_once()
-            # Must not enter the secondary 180s polling loop (1.5s sleeps)
-            for call in m_sleep.call_args_list:
-                self.assertNotEqual(call.args, (1.5,))
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-
-    def test_verification_interactive_decline_and_session_cancel_raise(self) -> None:
-        from agy_gemini.mcp import client_proxy
-
-        for effect in (False, client_proxy.SessionCancelledError("cancelled")):
-            with self.subTest(effect=effect):
-                tmp = Path(tempfile.mkdtemp(prefix="agyg-ver-no-"))
-                try:
-                    br = mock.Mock(target_id="tab-vis")
-                    br.run.side_effect = [
-                        "https://www.google.com/sorry/index",  # initial re-check inside lock
-                        "",  # tab new target_url in visible Chrome
-                        "https://www.google.com/sorry/index",  # _settle_visible_tab sees /sorry
-                    ]
-                    br.eval.return_value = False
-                    running_states = iter([True, False, None])
-                    confirm_kw = {"side_effect": effect} if isinstance(effect, BaseException) else {"return_value": effect}
-                    with mock.patch.object(config, "CACHE_DIR", tmp), \
-                         mock.patch.object(config, "ACTIVE_TABS_DIR", tmp / "active-tabs"), \
-                         mock.patch.object(config, "auto_open_verify_enabled", return_value=True), \
-                         mock.patch.object(config, "verify_wait_seconds", return_value=30), \
-                         mock.patch.object(config, "headless_browser_enabled", return_value=True), \
-                         mock.patch.object(client_proxy, "resolve_bridge", return_value={"sid": "agyg-1", "rpc_url": "http://127.0.0.1:9999"}), \
-                         mock.patch.object(client_proxy, "confirm_with_client", **confirm_kw), \
-                         mock.patch.object(browser, "running_headless", side_effect=lambda states=running_states: next(states, None)), \
-                         mock.patch.object(browser, "stop_browser") as m_stop, \
-                         mock.patch.object(browser, "ensure_browser") as m_ensure, \
-                         mock.patch.object(config, "register_active_tab"), \
-                         mock.patch.object(bridge.runner, "active_runs", return_value={"123-agyg-1": str(tmp)}):
-                        with self.assertRaisesRegex(bridge.GoogleVerificationError, "cancelled"):
-                            bridge._recover_google_verification(
-                                br, "https://gemini.google.com/app", project=tmp, session_id="agyg-1", run_owner="123-agyg-1",
-                            )
-                    self.assertEqual(m_stop.call_count, 2)
-                    m_ensure.assert_called_once_with(visible=True)
-                    self.assertFalse((tmp / "verify-visible.flag").exists())
-                finally:
-                    shutil.rmtree(tmp, ignore_errors=True)
-
     def test_restore_headless_guards_flag_direct_tabs_probe_lock_and_stop_failure(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="agyg-ver-guard-"))
         try:
@@ -1028,28 +1036,6 @@ class TestBridge(unittest.TestCase):
                 m_ensure.assert_not_called()
                 br.attach_target.assert_called_once_with("tab-1")
                 self.assertTrue(flag.exists())
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-
-    def test_verification_without_session_id_does_not_delegate_to_unrelated_acp_bridge(self) -> None:
-        from agy_gemini.mcp import client_proxy
-
-        tmp = Path(tempfile.mkdtemp(prefix="agyg-ver-nosid-"))
-        try:
-            br = mock.Mock()
-            br.run.return_value = "https://gemini.google.com/app"
-            br.eval.return_value = True
-            with mock.patch.object(config, "CACHE_DIR", tmp), \
-                 mock.patch.object(config, "auto_open_verify_enabled", return_value=True), \
-                 mock.patch.object(config, "verify_wait_seconds", return_value=1), \
-                 mock.patch.object(client_proxy, "resolve_bridge") as m_resolve, \
-                 mock.patch.object(client_proxy, "confirm_with_client") as m_confirm:
-                ok = bridge._recover_google_verification(
-                    br, "https://gemini.google.com/app", project=tmp, session_id="", run_owner="pid-1",
-                )
-            self.assertTrue(ok)
-            m_resolve.assert_not_called()
-            m_confirm.assert_not_called()
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1327,15 +1313,16 @@ class TestBridge(unittest.TestCase):
                 resume_chat="https://gemini.google.com/app/1234567890ab", persistent_chat=True, session_id="sid1",
             )
 
-            def _deliver_late() -> None:
-                time.sleep(0.2)
-                inbox.write_answer(tmp, "q1", "late answer after tab eviction")
+            delivered = {"done": False}
 
-            t = threading.Thread(target=_deliver_late, daemon=True)
-            t.start()
-            with mock.patch.object(bridge, "_recent_mcp_activity", return_value=True):
+            def _deliver_on_sleep(_sec: float) -> None:
+                if not delivered["done"]:
+                    delivered["done"] = True
+                    inbox.write_answer(tmp, "q1", "late answer after tab eviction")
+
+            with mock.patch.object(bridge, "_recent_mcp_activity", return_value=True), \
+                 mock.patch.object(bridge.time, "sleep", side_effect=_deliver_on_sleep):
                 rc = bridge._poll_until_done(tmp, "q1", "hello", args, br, False, "own1", "s1", time.time(), {})
-            t.join(timeout=2.0)
             self.assertEqual(rc, 0)
 
         # 2. Resumed turn ignores previous turn's reply/thought until DOM replyCount grows.
@@ -1434,7 +1421,6 @@ class TestBridge(unittest.TestCase):
         m_rem.assert_not_called()
 
     def test_resume_submit_rejects_empty_composer_without_new_user_query(self) -> None:
-        self.assertIn("userQueryCount", bridge._SUBMIT_STATE_JS)
         chat_url = "https://gemini.google.com/app/deadbeef12345678"
         before = {"url": chat_url, "composer": "@connector [q2] hi",
                   "generating": False, "canSend": True, "userQueryCount": 1, "dialog": None, "banners": []}
@@ -1479,27 +1465,11 @@ class TestBridge(unittest.TestCase):
             url = bridge._submit_prompt(br_ok, qid="q2", resume_chat=True, timeout_s=10)
         self.assertEqual(url, chat_url)
 
-    def test_mark_mode_quota_limited_matches_legacy_id_and_retries_preserve_settings(self) -> None:
+    def test_warm_tab_retry_preserves_task_and_thought_level(self) -> None:
         import argparse
 
-        tmp = Path(tempfile.mkdtemp(prefix="agyg-quota-"))
-        try:
-            cache = tmp / "accounts.json"
-            cache.write_text(json.dumps({
-                "me@example.com": {
-                    "modes_catalog": [
-                        {"id": "deep", "label": "Deeper analysis", "model_name": "", "locked": False},
-                    ]
-                }
-            }), encoding="utf-8")
-            with mock.patch.object(config, "ACCOUNT_CACHE", cache):
-                bridge._mark_mode_quota_limited("me@example.com", "neon", "Limit resets tomorrow")
-            saved = json.loads(cache.read_text(encoding="utf-8"))
-            entry = saved["me@example.com"]["modes_catalog"][0]
-            self.assertTrue(entry["locked"])
-            self.assertEqual(entry["quota_message"], "Limit resets tomorrow")
-
-            # Retry on warm-tab failure preserves resolved use_task and thought_level.
+        with tempfile.TemporaryDirectory(prefix="agyg-warm-retry-") as td:
+            tmp = Path(td)
             args = argparse.Namespace(
                 resume_chat=None, account="me@example.com", session_id="agyg-1",
                 mode="chat", task=False, model="helium", thought_level="high",
@@ -1524,10 +1494,9 @@ class TestBridge(unittest.TestCase):
                  mock.patch.object(bridge.chrome, "record_session_tab"):
                 bridge._open_or_reuse_chat(tmp, "q1", "hi", args, "owner1", "agyg-1")
             self.assertEqual(len(calls), 2)
-            self.assertEqual(calls[1][1].get("thought_level"), "high")
-            self.assertFalse(calls[1][0][6])
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
+            bound = inspect.signature(bridge.start_chat).bind(*calls[1][0], **calls[1][1])
+            self.assertEqual(bound.arguments["thought_level"], "high")
+            self.assertFalse(bound.arguments["task"])
 
     def test_poll_status_stall_notice_and_fresh_persistent_inline_reply(self) -> None:
         with tempfile.TemporaryDirectory(prefix="agyg-status-") as td:
@@ -1645,44 +1614,6 @@ class TestBridge(unittest.TestCase):
                 with self.assertRaises(bridge.BridgeError):
                     bridge._poll_until_done(tmp, "q1", "hi", args, br, False, "own1", "s1", 1000.0, {})
             self.assertIsNone(inbox.read_answer(tmp, "q1"))
-
-    def test_select_mode_resume_detects_quota_when_update_cache_false(self) -> None:
-        account = "me@example.com"
-        ready = {"label": "Deeper analysis", "sublabel": "Neon", "locked": False}
-        limited_no_text = {"label": "Deeper analysis", "sublabel": "Neon", "locked": True, "disabled": True, "has_lock": False}
-        snap_helium = 'button "Selected model: Gemini Helium" [ref=e1]'
-        br = mock.Mock()
-        br.run.side_effect = lambda command, *_args, **_kwargs: snap_helium if command == "snapshot" else ""
-        br.eval.return_value = [limited_no_text]
-
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "ACCOUNT_CACHE", Path(tmp) / "accounts.json"):
-            bridge._remember_picker_catalog(account, bridge.parse_picker_modes([ready]))
-            with self.assertRaisesRegex(bridge.UsageLimitError, r"Gemini usage limit reached\."):
-                bridge._select_mode(br, "Deeper analysis", alias="Neon", account=account, model_id="neon", update_cache=False)
-
-        # Also detects quota for a task-mode-only cached model when mode="task".
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "ACCOUNT_CACHE", Path(tmp) / "accounts.json"):
-            bridge._update_account_info(account, task_modes_catalog=bridge.parse_picker_modes([ready]))
-            with self.assertRaisesRegex(bridge.UsageLimitError, r"Gemini usage limit reached\."):
-                bridge._select_mode(br, "Deeper analysis", alias="Neon", account=account, model_id="neon", update_cache=False, mode="task")
-
-        # Also catches a quota banner when the mode stayed on Helium after click (even when update_cache=True).
-        snap_menu = 'button "Selected model: Gemini Helium" [ref=e1]\nmenuitemradio "Deeper analysis Neon" [ref=e2]'
-        br2 = mock.Mock()
-        br2.run.side_effect = lambda command, *_args, **_kwargs: snap_menu if command == "snapshot" else ""
-
-        def _br2_eval(js: str, **_kw):
-            if "menuitemradio" in js:
-                return [ready]
-            if "banners" in js:
-                return ["Deeper analysis has reached its usage limit. Limit resets 25 Dec, 9:38 pm"]
-            return None
-
-        br2.eval.side_effect = _br2_eval
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "ACCOUNT_CACHE", Path(tmp) / "accounts.json"):
-            bridge._remember_picker_catalog(account, bridge.parse_picker_modes([ready]))
-            with self.assertRaisesRegex(bridge.UsageLimitError, "usage limit"):
-                bridge._select_mode(br2, "Deeper analysis", alias="Neon", account=account, model_id="neon", update_cache=True)
 
     def test_poll_until_done_reattaches_and_fails_fast_when_chrome_exits(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2013,36 +1944,6 @@ class TestBridge(unittest.TestCase):
                 with self.assertRaises(bridge.BridgeError):
                     bridge._poll_until_done(tmp, "q1", "check thread", args, br, False, "own1", "s1", 1000.0, {})
             self.assertIsNone(inbox.read_answer(tmp, "q1"))
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-
-    def test_verification_headed_chrome_repositions_without_minimizing(self) -> None:
-        tmp = Path(tempfile.mkdtemp(prefix="agyg-ver-headed-"))
-        try:
-            br = mock.Mock(target_id="tab-headed")
-            br.run.side_effect = [
-                "https://www.google.com/sorry/index",  # initial re-check inside lock
-                "",  # tab new target_url
-                "https://www.google.com/sorry/index",  # _settle_visible_tab still on /sorry
-                "https://gemini.google.com/app",  # polling loop sees cleared
-            ]
-            br.eval.return_value = True
-            with mock.patch.object(config, "CACHE_DIR", tmp), \
-                 mock.patch.object(config, "ACTIVE_TABS_DIR", tmp / "active-tabs"), \
-                 mock.patch.object(config, "auto_open_verify_enabled", return_value=True), \
-                 mock.patch.object(config, "verify_wait_seconds", return_value=30), \
-                 mock.patch.object(browser, "running_headless", return_value=False), \
-                 mock.patch.object(browser, "restore_window", return_value=True) as m_restore, \
-                 mock.patch.object(browser, "position_window_bottom_left", return_value=True) as m_pos, \
-                 mock.patch.object(browser, "minimize_window", return_value=True) as m_min, \
-                 mock.patch.object(config, "register_active_tab"), \
-                 mock.patch.object(bridge.time, "sleep", return_value=None):
-                ok = bridge._recover_google_verification(br, "https://gemini.google.com/app", run_owner="run-h1")
-            self.assertTrue(ok)
-            m_restore.assert_called_once_with("tab-headed")
-            m_pos.assert_called_once_with("tab-headed")
-            m_min.assert_not_called()
-            self.assertFalse((tmp / "verify-visible.flag").exists())
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

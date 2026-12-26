@@ -80,26 +80,52 @@ class TestCLIDoctor(unittest.TestCase):
         self.assertGreaterEqual(tdata["total"], len(tdata["native"]))
 
     def test_doctor_json_returns_structured_checks(self) -> None:
+        import tempfile
+        from pathlib import Path
         from unittest import mock
         from agy_gemini.browser import chrome as browser
         from agy_gemini.cli import commands
 
-        buf = io.StringIO()
-        with mock.patch.object(commands, "server_health", return_value={"ok": True, "app": "agy-gemini", "mode": "full"}), \
-             mock.patch.object(commands, "tailscale_status", return_value={"exe": None, "funnel": ""}), \
-             mock.patch.object(browser, "cdp_up", return_value=False), \
-             mock.patch.object(config, "http_get", return_value=(200, '{"ok": true, "app": "agy-gemini"}')), \
-             redirect_stdout(buf):
-            rc = doctor.doctor(live=False, as_json=True)
-        self.assertIn(rc, (0, 1))
-        data = json.loads(buf.getvalue())
-        self.assertIsInstance(data, dict)
-        self.assertIn("results", data)
-        self.assertGreater(len(data["results"]), 0)
-        for item in data["results"]:
-            self.assertIn("name", item)
-            self.assertIn("ok", item)
-            self.assertIn("detail", item)
+        with tempfile.TemporaryDirectory(prefix="agyg-doc-") as td:
+            state_dir = Path(td)
+            (state_dir / "passphrase").write_text("secret-pass\n", encoding="utf-8")
+            settings = {
+                "PORT": 8791,
+                "PUBLIC_URL": "http://127.0.0.1:8791",
+                "ACCESS": "full",
+                "WORKSPACE": td,
+                "STATE_DIR": td,
+            }
+            healthy_srv = {
+                "health": {"ok": True, "app": "agy-gemini", "mode": "full", "workspace": "/", "network": True},
+                "pid": 1234,
+                "pid_alive": True,
+                "log": str(state_dir / "server.log"),
+            }
+            dead_srv = {"health": None, "pid": None, "pid_alive": False, "log": str(state_dir / "server.log")}
+
+            with mock.patch.object(config, "server_settings", return_value=settings), \
+                 mock.patch.object(commands, "tailscale_status", return_value={"exe": None, "funnel": ""}), \
+                 mock.patch.object(browser, "browser_binary", return_value="C:/chrome.exe"), \
+                 mock.patch.object(browser, "cdp_version", return_value=(False, "")):
+                buf_ok = io.StringIO()
+                with mock.patch.object(commands, "server_info", return_value=healthy_srv), redirect_stdout(buf_ok):
+                    rc_ok = doctor.doctor(live=False, as_json=True)
+                self.assertEqual(rc_ok, 0)
+                data_ok = json.loads(buf_ok.getvalue())
+                self.assertEqual(data_ok["failed"], 0)
+                self.assertGreater(len(data_ok["results"]), 0)
+                for item in data_ok["results"]:
+                    self.assertIn("name", item)
+                    self.assertIn("ok", item)
+                    self.assertIn("detail", item)
+
+                buf_fail = io.StringIO()
+                with mock.patch.object(commands, "server_info", return_value=dead_srv), redirect_stdout(buf_fail):
+                    rc_fail = doctor.doctor(live=False, as_json=True)
+                self.assertEqual(rc_fail, 1)
+                data_fail = json.loads(buf_fail.getvalue())
+                self.assertGreaterEqual(data_fail["failed"], 1)
 
     def test_config_list_reports_config_env_source_accurately(self) -> None:
         import os

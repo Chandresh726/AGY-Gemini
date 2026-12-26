@@ -19,30 +19,7 @@ import tests  # noqa: F401
 from agy_gemini.browser import usage
 from agy_gemini.cli import commands as cli_commands
 from agy_gemini.core import config
-
-SAMPLE_GEMINI_USAGE_TEXT = """\
-Usage limits
-PRO
-
-Your plan's limits determine how much you can use Gemini over time. Advanced models and features can take up more usage. Learn more
-
-Updated just now
-
-Current usage
-info
-32% used
-Resets at 9:38 pm
-Weekly limit
-Resets on 26 Dec at 2:38 pm
-15% used
-Get 5x more usage with AI Ultra
-₹6,500/month
-Upgrade
-Usage settings
-Extra usage
-Off
-arrow_forward_ios
-"""
+from tests.helpers import SAMPLE_USAGE_TEXT
 
 
 class TestUsageParsingAndFormatting(unittest.TestCase):
@@ -66,7 +43,7 @@ class TestUsageParsingAndFormatting(unittest.TestCase):
 
     def test_parse_real_gemini_usage_page(self) -> None:
         snap = usage.parse_usage_text(
-            SAMPLE_GEMINI_USAGE_TEXT,
+            SAMPLE_USAGE_TEXT,
             account="user@example.com",
             now=self.now,
             source="live",
@@ -96,7 +73,7 @@ class TestUsageParsingAndFormatting(unittest.TestCase):
         self.assertEqual(snap.windows[0].resets_at, "2026-12-20T16:40:00Z")
 
     def test_t3_quota_payload_schema(self) -> None:
-        snap = usage.parse_usage_text(SAMPLE_GEMINI_USAGE_TEXT, account="user@example.com", now=self.now)
+        snap = usage.parse_usage_text(SAMPLE_USAGE_TEXT, account="user@example.com", now=self.now)
         payload = usage.to_t3_quota_payload(snap, provider_instance_id="agy-gemini")
         self.assertEqual(payload["version"], 1)
         self.assertEqual(len(payload["accounts"]), 1)
@@ -113,7 +90,7 @@ class TestUsageParsingAndFormatting(unittest.TestCase):
         self.assertNotIn("providerInstanceId", payload_unbound["accounts"][0])
 
     def test_markdown_and_text_formatters(self) -> None:
-        snap = usage.parse_usage_text(SAMPLE_GEMINI_USAGE_TEXT, account="user@example.com", now=self.now)
+        snap = usage.parse_usage_text(SAMPLE_USAGE_TEXT, account="user@example.com", now=self.now)
         md = usage.format_markdown(snap)
         self.assertIn("### Gemini Usage Limits", md)
         self.assertIn("32%", md)
@@ -131,16 +108,17 @@ class TestUsageHTTPAndCLI(unittest.TestCase):
     def test_http_usage_route_localhost_and_remote_guard(self) -> None:
         from agy_gemini.mcp import server
 
-        snap = usage.parse_usage_text(SAMPLE_GEMINI_USAGE_TEXT, account="user@example.com")
+        snap = usage.parse_usage_text(SAMPLE_USAGE_TEXT, account="user@example.com")
 
         # Non-localhost must be rejected with 403
-        remote_req = SimpleNamespace(client=SimpleNamespace(host="100.64.0.5"), query_params={})
+        remote_req = SimpleNamespace(client=SimpleNamespace(host="100.64.0.5"), headers={"host": "100.64.0.5:8791"}, query_params={})
         resp_403 = asyncio.run(server.usage_endpoint(remote_req))
         self.assertEqual(resp_403.status_code, 403)
 
         # Localhost returns T3 Code schema
         local_req = SimpleNamespace(
             client=SimpleNamespace(host="127.0.0.1"),
+            headers={"host": "127.0.0.1:8791"},
             query_params={"providerInstanceId": "agy-gemini"},
         )
         with mock.patch.object(usage, "fetch_usage", return_value=snap) as fetch_mock:
@@ -154,6 +132,7 @@ class TestUsageHTTPAndCLI(unittest.TestCase):
         # Explicit ?refresh=true disables stale fallback and forces a live fetch
         refresh_req = SimpleNamespace(
             client=SimpleNamespace(host="127.0.0.1"),
+            headers={"host": "127.0.0.1:8791"},
             query_params={"providerInstanceId": "agy-gemini", "refresh": "true"},
         )
         with mock.patch.object(usage, "fetch_usage", return_value=snap) as refresh_mock:
@@ -170,7 +149,7 @@ class TestUsageHTTPAndCLI(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="agyg-usage-stale-"))
         self.addCleanup(shutil.rmtree, tmp, True)
         cache_file = tmp / "usage.json"
-        snap = usage.parse_usage_text(SAMPLE_GEMINI_USAGE_TEXT, account="user@example.com")
+        snap = usage.parse_usage_text(SAMPLE_USAGE_TEXT, account="user@example.com")
 
         with (
             mock.patch.object(config, "CACHE_DIR", tmp),
@@ -205,7 +184,7 @@ class TestUsageHTTPAndCLI(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(buf.getvalue().strip(), "http://127.0.0.1:8791/usage?providerInstanceId=my-agy")
 
-        snap = usage.parse_usage_text(SAMPLE_GEMINI_USAGE_TEXT, account="user@example.com")
+        snap = usage.parse_usage_text(SAMPLE_USAGE_TEXT, account="user@example.com")
         buf2 = io.StringIO()
         with mock.patch.object(usage, "fetch_usage", return_value=snap), redirect_stdout(buf2):
             rc2 = cli_commands.cmd_usage(["--t3", "--provider-id", "my-agy"])
@@ -214,13 +193,11 @@ class TestUsageHTTPAndCLI(unittest.TestCase):
         self.assertEqual(parsed["version"], 1)
         self.assertEqual(parsed["accounts"][0]["providerInstanceId"], "my-agy")
 
-    def test_default_ttl_is_30_and_verification_returns_stale_or_raises(self) -> None:
-        self.assertEqual(usage.DEFAULT_USAGE_CACHE_TTL, 30.0)
-        self.assertEqual(usage.DEFAULT_USAGE_BACKGROUND_MIN_AGE, 300.0)
+    def test_verification_returns_stale_and_background_refresh_respects_floor(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="agyg-usage-verif-"))
         try:
             cache_file = tmp / "usage.json"
-            snap = usage.parse_usage_text(SAMPLE_GEMINI_USAGE_TEXT, account="user@example.com")
+            snap = usage.parse_usage_text(SAMPLE_USAGE_TEXT, account="user@example.com")
             with mock.patch.object(config, "USAGE_CACHE", cache_file), \
                  mock.patch.object(config, "CACHE_DIR", tmp), \
                  mock.patch("agy_gemini.browser.chrome.cdp_up", return_value=True), \

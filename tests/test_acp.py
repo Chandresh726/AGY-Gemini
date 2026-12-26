@@ -6,7 +6,6 @@ import asyncio
 import base64
 import json
 import os
-import sys
 import tempfile
 import time
 import unittest
@@ -17,13 +16,7 @@ import tests  # noqa: F401
 from agy_gemini.browser import usage
 from agy_gemini.core import config
 from agy_gemini.runtime import acp, bridge, commands, runner
-
-FAKE_BRIDGE = [sys.executable, str(Path(__file__).with_name("fake_bridge.py"))]
-
-SAMPLE_USAGE_TEXT = (
-    "Usage limits\nPRO\nCurrent usage\n32% used\nResets at 9:38 pm\n"
-    "Weekly limit\nResets on 26 Dec at 2:38 pm\n15% used\n"
-)
+from tests.helpers import FAKE_BRIDGE, SAMPLE_USAGE_TEXT, make_fake_send, sample_accounts_catalog
 
 
 class TestACP(unittest.TestCase):
@@ -59,10 +52,7 @@ class TestACP(unittest.TestCase):
         self._td.cleanup()
 
     def test_acp_protocol_prompt_and_failure_handling(self) -> None:
-        sent: list[dict] = []
-
-        async def fake_send(msg: dict) -> None:
-            sent.append(msg)
+        sent, fake_send = make_fake_send()
 
         async def flow() -> None:
             await acp.handle({"id": 1, "method": "initialize", "params": {}})
@@ -100,10 +90,7 @@ class TestACP(unittest.TestCase):
         self.assertTrue(any(u["sessionUpdate"] == "agent_message_chunk" and "Ping ACP" in u["content"]["text"] for u in updates))
 
         # Bridge failure returns JSON-RPC error -32603 (not auth_required -32000) without duplicating error into agent_message_chunk.
-        fail_sent: list[dict] = []
-
-        async def fake_fail_send(msg: dict) -> None:
-            fail_sent.append(msg)
+        fail_sent, fake_fail_send = make_fake_send()
 
         async def fail_flow() -> None:
             await acp.handle({"id": 10, "method": "session/new", "params": {"cwd": str(self.ws)}})
@@ -129,32 +116,8 @@ class TestACP(unittest.TestCase):
         ]
         self.assertFalse(any("Bridge failed" in c for c in fail_chunks))
 
-        # Quota error emits ACP -32003 with resetsAt parsed directly from Gemini's wall-clock message.
-        qsink = acp.ACPSink("quota-test")
-        msg = "Neon has reached its Gemini usage limit. Limit resets 20 Dec 2030, 4:38 pm"
-        asyncio.run(qsink.failed(runner.USAGE_LIMIT_EXIT, "Gemini usage limit reached.", [f"[agy-gemini 16:30:00] error: {msg}"], ""))
-        self.assertEqual(qsink.error_message, msg)
-        self.assertEqual(qsink.error_code, -32003)
-        self.assertIsNotNone(qsink.error_data)
-        assert qsink.error_data is not None
-        self.assertRegex(str(qsink.error_data["resetsAt"]), r"^2030-12-20T\d{2}:\d{2}:00Z$")
-
-        # Verification exit keeps -32000 (auth_required), preserves specific error line, and tags reason.
-        vsink = acp.ACPSink("verify-test")
-        vmsg = "Google browser verification was cancelled. Complete verification in Chrome and retry."
-        asyncio.run(vsink.failed(runner.GOOGLE_VERIFICATION_EXIT, runner.GOOGLE_VERIFICATION_HINT, [f"[agy-gemini 16:30:00] error: {vmsg}"], ""))
-        self.assertEqual(vsink.error_message, vmsg)
-        self.assertEqual(vsink.error_code, -32000)
-        self.assertEqual(vsink.error_data, {"reason": "verification_required"})
-        asyncio.run(vsink.failed(runner.GOOGLE_VERIFICATION_EXIT, runner.GOOGLE_VERIFICATION_HINT, [], ""))
-        self.assertEqual(vsink.error_message, runner.GOOGLE_VERIFICATION_HINT)
-        self.assertEqual(vsink.error_code, -32000)
-
     def test_acp_session_lifecycle_title_list_plan_close_delete(self) -> None:
-        sent: list[dict] = []
-
-        async def fake_send(msg: dict) -> None:
-            sent.append(msg)
+        sent, fake_send = make_fake_send()
 
         async def flow() -> None:
             await acp.handle({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "zed-editor"}, "clientCapabilities": {}}})
@@ -205,12 +168,8 @@ class TestACP(unittest.TestCase):
         self.assertFalse(any(u.get("sessionUpdate") == "agent_thought_chunk" and "[plan]" in u["content"]["text"] for u in updates))
         self.assertTrue(any(item.get("title") == "My Plan" for item in by_id[7]["result"]["sessions"]))
 
-    def test_acp_phase2_not_found_title_validation_and_delete_kind(self) -> None:
-        self.assertEqual(acp.KIND["delete_file"], "delete")
-        sent: list[dict] = []
-
-        async def fake_send(msg: dict) -> None:
-            sent.append(msg)
+    def test_acp_phase2_not_found_and_title_validation(self) -> None:
+        sent, fake_send = make_fake_send()
 
         async def flow() -> None:
             # Unknown session returns -32002 across lifecycle/config/prompt methods (and never creates a blank session).
@@ -242,10 +201,7 @@ class TestACP(unittest.TestCase):
             self.assertEqual(by_id[req_id]["error"]["code"], -32602, f"req_id={req_id}")
 
     def test_acp_phase3_pagination_validation_media_and_tool_polish(self) -> None:
-        sent: list[dict] = []
-
-        async def fake_send(msg: dict) -> None:
-            sent.append(msg)
+        sent, fake_send = make_fake_send()
 
         async def flow() -> None:
             # 1. protocolVersion negotiation: echoes 1, caps higher versions to 1.
@@ -331,10 +287,7 @@ class TestACP(unittest.TestCase):
         self.assertIn("SSE", str(ctx.exception))
 
     def test_acp_phase3_fixes_and_phase4_enhancements(self) -> None:
-        sent: list[dict] = []
-
-        async def fake_send(msg: dict) -> None:
-            sent.append(msg)
+        sent, fake_send = make_fake_send()
 
         # Strict cursor decoding rejects bool, float, str, missing offset, non-object, and invalid base64.
         for bad in (
@@ -452,10 +405,7 @@ class TestACP(unittest.TestCase):
         )
 
         # ACPSink.tool_progress emits text/terminal updates and tool_end preserves terminal content.
-        sent: list[dict] = []
-
-        async def fake_send(msg: dict) -> None:
-            sent.append(msg)
+        sent, fake_send = make_fake_send()
 
         async def _run() -> None:
             sink = acp.ACPSink("agyg-prog1")
@@ -482,14 +432,8 @@ class TestACP(unittest.TestCase):
         s = runner.Session(id="agyg-hist1", cwd=str(self.ws), started=True, qids=["../../secret", "q1"])
         s.save()
 
-        sent_load: list[dict] = []
-        sent_resume: list[dict] = []
-
-        async def cap_load(msg: dict) -> None:
-            sent_load.append(msg)
-
-        async def cap_resume(msg: dict) -> None:
-            sent_resume.append(msg)
+        sent_load, cap_load = make_fake_send()
+        sent_resume, cap_resume = make_fake_send()
 
         with mock.patch.object(acp, "send", side_effect=cap_load), mock.patch.object(acp, "_sync_bridge"):
             asyncio.run(acp.handle({"id": 10, "method": "session/load", "params": {"sessionId": "agyg-hist1", "cwd": str(self.ws)}}))
@@ -515,10 +459,7 @@ class TestACP(unittest.TestCase):
         (other_ws / config.STATE_FOLDER / "answers").mkdir(parents=True, exist_ok=True)
         (other_ws / config.STATE_FOLDER / "questions" / "q1.md").write_text("OTHER PROJECT SECRET\n", encoding="utf-8")
         (other_ws / config.STATE_FOLDER / "answers" / "q1.md").write_text("LEAKED\n", encoding="utf-8")
-        sent_other: list[dict] = []
-
-        async def cap_other(msg: dict) -> None:
-            sent_other.append(msg)
+        sent_other, cap_other = make_fake_send()
 
         acp.sessions.pop("agyg-hist1", None)
         with mock.patch.object(acp, "send", side_effect=cap_other), mock.patch.object(acp, "_sync_bridge"):
@@ -532,10 +473,7 @@ class TestACP(unittest.TestCase):
 
         # session/load skips replay when s.proc is active.
         acp.sessions["agyg-hist1"].proc = mock.Mock()
-        sent_active: list[dict] = []
-
-        async def cap_active(msg: dict) -> None:
-            sent_active.append(msg)
+        sent_active, cap_active = make_fake_send()
 
         with mock.patch.object(acp, "send", side_effect=cap_active), mock.patch.object(acp, "_sync_bridge"):
             asyncio.run(acp.handle({"id": 12, "method": "session/load", "params": {"sessionId": "agyg-hist1", "cwd": str(self.ws)}}))
@@ -616,10 +554,7 @@ class TestACP(unittest.TestCase):
         health_mock.assert_called_once_with("http://127.0.0.1:8791/health", 1.5, expect_app="agy-gemini")
 
         # /usage refresh is intercepted in session/prompt without starting an AI turn.
-        sent: list[dict] = []
-
-        async def fake_send(msg: dict) -> None:
-            sent.append(msg)
+        sent, fake_send = make_fake_send()
 
         snap = usage.parse_usage_text(SAMPLE_USAGE_TEXT, account="user@example.com")
         acp.sessions["agyg-usage1"] = runner.Session(id="agyg-usage1", cwd=str(self.ws), model="deep")
@@ -678,28 +613,9 @@ class TestACP(unittest.TestCase):
 
     def test_acp_config_options_cascading_and_in_place_updates(self) -> None:
         cache_file = self.tmp / "accounts.json"
-        cache_file.write_text(json.dumps({
-            "user@example.com": {
-                "task_mode": True,
-                "task_mode_ids": ["helium", "neon"],
-                "thinking_levels": [
-                    {"value": "low", "name": "Low", "description": "Fast and efficient"},
-                    {"value": "medium", "name": "Medium", "description": "Balanced depth"},
-                    {"value": "high", "name": "High", "description": "Extra thorough"},
-                ],
-                "modes_catalog": [
-                    {"id": "auto", "label": "Auto", "model_name": "", "display_name": "Auto", "locked": False},
-                    {"id": "helium", "label": "Everyday help", "model_name": "Helium", "display_name": "Helium", "locked": False},
-                    {"id": "neon", "label": "Deeper analysis", "model_name": "Neon", "display_name": "Neon", "locked": False},
-                    {"id": "carbon", "label": "Code and complex work", "model_name": "Carbon", "display_name": "Carbon", "locked": True, "has_lock": True},
-                ],
-            }
-        }), encoding="utf-8")
+        cache_file.write_text(json.dumps(sample_accounts_catalog()), encoding="utf-8")
 
-        sent: list[dict] = []
-
-        async def fake_send(msg: dict) -> None:
-            sent.append(msg)
+        sent, fake_send = make_fake_send()
 
         async def flow() -> None:
             await acp.handle({"id": 1, "method": "session/new", "params": {"cwd": str(self.ws)}})
@@ -825,10 +741,7 @@ class TestACP(unittest.TestCase):
             asyncio.run(flow())
 
     def test_acp_compaction_update_capability_lifecycle_and_replay(self) -> None:
-        sent: list[dict] = []
-
-        async def fake_send(msg: dict) -> None:
-            sent.append(msg)
+        sent, fake_send = make_fake_send()
 
         async def flow() -> None:
             # 1. Without clientCapabilities.session.compaction, no compaction_update is emitted.
@@ -996,10 +909,7 @@ class TestACP(unittest.TestCase):
             self.assertIsNone(acp._resolve_quota_reset_at("Gemini usage limit reached.", now=now_utc))
 
         # 4. session/prompt wires -32003 (with & without data.resetsAt), -32000 verification, acp.ACP_SESSION_BUSY busy/lock, and -32603 MCP down.
-        sent: list[dict] = []
-
-        async def fake_send(msg: dict) -> None:
-            sent.append(msg)
+        sent, fake_send = make_fake_send()
 
         async def _run() -> None:
             await acp.handle({"id": 1, "method": "session/new", "params": {"cwd": str(self.ws)}})
@@ -1051,11 +961,51 @@ class TestACP(unittest.TestCase):
         self.assertEqual(by_id[6]["error"]["data"], {"reason": "verification_required"})
         self.assertEqual(by_id[6]["error"]["message"], "Verify in Chrome")
 
-    def test_acp_usage_update_and_status_context_pressure(self) -> None:
-        sent: list[dict] = []
+        # 5. ACPSink.failed parameterized coverage for quota (-32003) and verification (-32000) messages.
+        sink_cases = [
+            (
+                "quota_wall_clock",
+                runner.USAGE_LIMIT_EXIT,
+                "Gemini usage limit reached.",
+                ["[agy-gemini 16:30:00] error: Neon has reached its Gemini usage limit. Limit resets 20 Dec 2030, 4:38 pm"],
+                -32003,
+                "Neon has reached its Gemini usage limit. Limit resets 20 Dec 2030, 4:38 pm",
+                r"^2030-12-20T\d{2}:\d{2}:00Z$",
+            ),
+            (
+                "verification_specific",
+                runner.GOOGLE_VERIFICATION_EXIT,
+                runner.GOOGLE_VERIFICATION_HINT,
+                ["[agy-gemini 16:30:00] error: Google browser verification was cancelled. Complete verification in Chrome and retry."],
+                -32000,
+                "Google browser verification was cancelled. Complete verification in Chrome and retry.",
+                None,
+            ),
+            (
+                "verification_fallback_hint",
+                runner.GOOGLE_VERIFICATION_EXIT,
+                runner.GOOGLE_VERIFICATION_HINT,
+                [],
+                -32000,
+                runner.GOOGLE_VERIFICATION_HINT,
+                None,
+            ),
+        ]
+        for label, exit_code, hint, tail, want_code, want_msg, want_reset_re in sink_cases:
+            with self.subTest(case=label):
+                sink = acp.ACPSink(f"err-{label}")
+                asyncio.run(sink.failed(exit_code, hint, tail, ""))
+                self.assertEqual(sink.error_code, want_code)
+                self.assertEqual(sink.error_message, want_msg)
+                if want_reset_re is not None:
+                    self.assertIsNotNone(sink.error_data)
+                    assert sink.error_data is not None
+                    self.assertRegex(str(sink.error_data["resetsAt"]), want_reset_re)
+                else:
+                    self.assertEqual(sink.error_data, {"reason": "verification_required"})
 
-        async def fake_send(obj: dict) -> None:
-            sent.append(obj)
+    def test_acp_usage_update_and_status_context_pressure(self) -> None:
+        sent, fake_send = make_fake_send()
 
         async def flow() -> None:
             await acp.handle({"id": 1, "method": "initialize", "params": {"clientCapabilities": {}}})
@@ -1119,10 +1069,7 @@ class TestACP(unittest.TestCase):
             asyncio.run(flow())
 
     def test_set_title_preserves_live_session_state(self) -> None:
-        sent: list[dict] = []
-
-        async def fake_send(msg: dict) -> None:
-            sent.append(msg)
+        sent, fake_send = make_fake_send()
 
         async def flow() -> None:
             await acp.handle({"id": 1, "method": "session/new", "params": {"cwd": str(self.ws)}})

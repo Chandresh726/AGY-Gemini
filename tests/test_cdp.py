@@ -268,12 +268,21 @@ class TestCDPClient(unittest.TestCase):
             self.assertEqual(len(captured), 1)
             scripts.append((f"poll_state(prefer_all={prefer_all})", captured[0]))
 
-        for name, js in scripts:
-            r = subprocess.run(
-                [node, "-e", "new Function(process.argv[1]);", js],
-                capture_output=True, text=True, timeout=10,
-            )
-            self.assertEqual(r.returncode, 0, f"JS syntax error in {name}:\n{r.stderr}\nJS:\n{js}")
+        checker = (
+            "const fs = require('fs');"
+            "const scripts = JSON.parse(fs.readFileSync(0, 'utf8'));"
+            "const errors = [];"
+            "for (const [name, js] of scripts) {"
+            "  try { new Function(js); } catch (e) { errors.push({name, err: String(e && e.stack || e)}); }"
+            "}"
+            "if (errors.length) { console.error(JSON.stringify(errors)); process.exit(1); }"
+        )
+        r = subprocess.run(
+            [node, "-e", checker],
+            input=json.dumps(scripts),
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(r.returncode, 0, f"JS syntax errors:\n{r.stderr}")
 
     def test_wait_fn_timeout_includes_label(self) -> None:
         sess = cdp.CDPSession.__new__(cdp.CDPSession)
@@ -566,66 +575,70 @@ class TestCDPClient(unittest.TestCase):
         if not node:
             self.skipTest("node not found on PATH")
         harness = r"""
-const body = process.argv[1];
-const mode = process.argv[2];
-const clicked = [];
-function makeBtn(text, opts = {}) {
-  return {
-    innerText: text,
-    disabled: !!opts.disabled,
-    parentElement: null,
-    getAttribute(name) { return name === "aria-disabled" && opts.ariaDisabled ? "true" : null; },
-    click() { clicked.push(text); },
-    querySelectorAll() { return []; },
+const fs = require("fs");
+const items = JSON.parse(fs.readFileSync(0, "utf8"));
+const results = [];
+for (const { body, mode } of items) {
+  const clicked = [];
+  function makeBtn(text, opts = {}) {
+    return {
+      innerText: text,
+      disabled: !!opts.disabled,
+      parentElement: null,
+      getAttribute(name) { return name === "aria-disabled" && opts.ariaDisabled ? "true" : null; },
+      click() { clicked.push(text); },
+      querySelectorAll() { return []; },
+    };
+  }
+  const bodyNode = { tag: "BODY", parentElement: null };
+  const htmlNode = { tag: "HTML", parentElement: null };
+  bodyNode.parentElement = htmlNode;
+  function makeContainer(buttons, parent = bodyNode) {
+    const c = {
+      parentElement: parent,
+      querySelectorAll(sel) { return sel === "button" ? buttons : []; },
+    };
+    for (const b of buttons) b.parentElement = c;
+    return c;
+  }
+  let allBtns = [];
+  if (mode === "paired_ascii") {
+    const b1 = makeBtn("Don't allow");
+    const b2 = makeBtn("Allow");
+    makeContainer([b1, b2]);
+    allBtns = [b1, b2];
+  } else if (mode === "paired_curly") {
+    const b1 = makeBtn("Don\u2019t allow");
+    const b2 = makeBtn("Allow");
+    makeContainer([b1, b2]);
+    allBtns = [b1, b2];
+  } else if (mode === "standalone") {
+    const b1 = makeBtn("Allow");
+    makeContainer([b1]);
+    allBtns = [b1];
+  } else if (mode === "priority") {
+    const b1 = makeBtn("Don't allow");
+    const b2 = makeBtn("Allow");
+    const b3 = makeBtn("Allow once");
+    const b4 = makeBtn("Always allow");
+    makeContainer([b1, b2, b3, b4]);
+    allBtns = [b1, b2, b3, b4];
+  } else if (mode === "disabled") {
+    const b1 = makeBtn("Don't allow");
+    const b2 = makeBtn("Allow", { ariaDisabled: true });
+    makeContainer([b1, b2]);
+    allBtns = [b1, b2];
+  }
+  const document = {
+    body: bodyNode,
+    documentElement: htmlNode,
+    querySelectorAll(sel) { return sel === "button" ? allBtns : []; },
   };
+  const fn = new Function("document", body + "return allowed;");
+  const allowed = fn(document);
+  results.push({ allowed, clicked });
 }
-const bodyNode = { tag: "BODY", parentElement: null };
-const htmlNode = { tag: "HTML", parentElement: null };
-bodyNode.parentElement = htmlNode;
-function makeContainer(buttons, parent = bodyNode) {
-  const c = {
-    parentElement: parent,
-    querySelectorAll(sel) { return sel === "button" ? buttons : []; },
-  };
-  for (const b of buttons) b.parentElement = c;
-  return c;
-}
-let allBtns = [];
-if (mode === "paired_ascii") {
-  const b1 = makeBtn("Don't allow");
-  const b2 = makeBtn("Allow");
-  makeContainer([b1, b2]);
-  allBtns = [b1, b2];
-} else if (mode === "paired_curly") {
-  const b1 = makeBtn("Don\u2019t allow");
-  const b2 = makeBtn("Allow");
-  makeContainer([b1, b2]);
-  allBtns = [b1, b2];
-} else if (mode === "standalone") {
-  const b1 = makeBtn("Allow");
-  makeContainer([b1]);
-  allBtns = [b1];
-} else if (mode === "priority") {
-  const b1 = makeBtn("Don't allow");
-  const b2 = makeBtn("Allow");
-  const b3 = makeBtn("Allow once");
-  const b4 = makeBtn("Always allow");
-  makeContainer([b1, b2, b3, b4]);
-  allBtns = [b1, b2, b3, b4];
-} else if (mode === "disabled") {
-  const b1 = makeBtn("Don't allow");
-  const b2 = makeBtn("Allow", { ariaDisabled: true });
-  makeContainer([b1, b2]);
-  allBtns = [b1, b2];
-}
-const document = {
-  body: bodyNode,
-  documentElement: htmlNode,
-  querySelectorAll(sel) { return sel === "button" ? allBtns : []; },
-};
-const fn = new Function("document", body + "return allowed;");
-const allowed = fn(document);
-console.log(JSON.stringify({ allowed, clicked }));
+console.log(JSON.stringify(results));
 """
         cases = [
             (True, "paired_ascii", "Allow", ["Allow"]),
@@ -636,11 +649,12 @@ console.log(JSON.stringify({ allowed, clicked }));
             (False, "paired_ascii", "", []),
             (False, "priority", "Allow once", ["Allow once"]),
         ]
-        for prefer_all, mode, want_allowed, want_clicked in cases:
-            js_body = browser.Browser._allow_click_js_body(prefer_all)
-            r = subprocess.run([node, "-e", harness, js_body, mode], capture_output=True, text=True, timeout=10)
-            self.assertEqual(r.returncode, 0, f"node failed for {prefer_all}/{mode}: {r.stderr}")
-            got = json.loads(r.stdout.strip())
+        payload = [{"body": browser.Browser._allow_click_js_body(prefer_all), "mode": mode} for prefer_all, mode, _, _ in cases]
+        r = subprocess.run([node, "-e", harness], input=json.dumps(payload), capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 0, f"node failed: {r.stderr}")
+        got_list = json.loads(r.stdout.strip())
+        self.assertEqual(len(got_list), len(cases))
+        for (prefer_all, mode, want_allowed, want_clicked), got in zip(cases, got_list):
             self.assertEqual(got, {"allowed": want_allowed, "clicked": want_clicked}, f"case={prefer_all}/{mode}")
 
     def test_browser_eval_records_and_clears_last_cdp_error(self) -> None:

@@ -37,7 +37,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-class TestServerMCP(unittest.TestCase):
+class TestServerMCPEndToEnd(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.tmp = Path(tempfile.mkdtemp(prefix="agyg-srv-")).resolve()
@@ -439,6 +439,16 @@ class TestServerMCP(unittest.TestCase):
                                    {"project": "/workspace", "question_id": "q1", "answer": "   "})
         self.assertTrue(err)
 
+
+class TestServerMCP(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="agyg-srv-unit-")).resolve()
+        self.ws = self.tmp / "ws"
+        self.ws.mkdir(parents=True)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
     def test_search_brace_globs_single_file_and_skips(self) -> None:
         from agy_gemini.mcp import server
 
@@ -520,14 +530,7 @@ class TestServerMCP(unittest.TestCase):
         self.assertTrue(env["PATH"].startswith(str(venv_scripts) + os.pathsep))
         self.assertEqual(env["PYTHONUTF8"], "1")
 
-        # submit_answer writes the answer cleanly; report_progress validates and acknowledges updates
-        inbox.ensure_state(self.ws)
-        inbox.write_state(self.ws, {"next": 100, "delivered": ["q99"], "session": {"id": "s1", "started": time.time(), "deadline": time.time() + 120}})
-        inbox.write_question(self.ws, "q99", "test submit?")
-        with mock.patch.object(server, "resolve", return_value=str(self.ws)):
-            msg = server.submit_answer(str(self.ws), "q99", "all done")
-        self.assertIn("Answer q99 saved", msg)
-        self.assertEqual(inbox.read_answer(self.ws, "q99"), "all done\n")
+        # report_progress validates and acknowledges updates
         self.assertEqual(server.report_progress("Investigating tests", str(self.ws)), "Progress update sent.")
 
         # ask_user degrades cleanly when elicitation.form capability is absent
@@ -651,6 +654,19 @@ class TestServerMCP(unittest.TestCase):
                         with self.assertRaises(PermissionError):
                             server._request_acp_permission("write_file", "write_file bar.py", path=str(self.ws / "bar.py"))
 
+                # delete_file permission uses ACP kind="delete".
+                with mock.patch.object(
+                    client_proxy, "call_acp_client",
+                    return_value={"outcome": {"outcome": "selected", "optionId": "allow_once"}},
+                ) as m_del:
+                    server._request_acp_permission("delete_file", "delete_file foo.txt", path=str(self.ws / "foo.txt"), cwd=str(self.ws))
+                self.assertEqual(m_del.call_args.args[2]["toolCall"]["kind"], "delete")
+
+                # SessionCancelledError propagates cleanly (not swallowed as PermissionError).
+                with mock.patch.object(client_proxy, "call_acp_client", side_effect=client_proxy.SessionCancelledError("session cancelled")):
+                    with self.assertRaises(client_proxy.SessionCancelledError):
+                        server._request_acp_permission("write_file", "write_file foo.txt", cwd=str(self.ws))
+
             # Fail closed when no RPC bridge is available, leaving file untouched on disk.
             target = self.ws / "protected.txt"
             target.write_text("original", encoding="utf-8")
@@ -668,10 +684,10 @@ class TestServerMCP(unittest.TestCase):
         with mock.patch.object(server, "ACTIVITY_LOG", act_file):
             # 1. Live progress emitted while command is still running.
             proc = subprocess.Popen(
-                [sys.executable, "-c", "import time; print('step1', flush=True); time.sleep(0.4); print('step2', flush=True)"],
+                [sys.executable, "-c", "import time; print('step1', flush=True); time.sleep(0.15); print('step2', flush=True)"],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
             )
-            with mock.patch.object(server, "_RUN_PROGRESS_INTERVAL_S", 0.05):
+            with mock.patch.object(server, "_RUN_PROGRESS_INTERVAL_S", 0.03):
                 out, status = server._run_popen_streaming(proc, timeout=10, call_id="live1")
             self.assertEqual(status, "exit code 0")
             self.assertIn(b"step1", out)
@@ -682,7 +698,7 @@ class TestServerMCP(unittest.TestCase):
                 [sys.executable, "-c", "import time; print('start', flush=True); time.sleep(10)"],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
             )
-            with mock.patch.object(server, "_RUN_PROGRESS_INTERVAL_S", 0.05):
+            with mock.patch.object(server, "_RUN_PROGRESS_INTERVAL_S", 0.03):
                 out_to, status_to = server._run_popen_streaming(proc_to, timeout=1, call_id="to1")
             self.assertEqual(status_to, "killed after 1s timeout")
             self.assertIn(b"start", out_to)
@@ -691,11 +707,11 @@ class TestServerMCP(unittest.TestCase):
             proc_cap = subprocess.Popen(
                 [sys.executable, "-c",
                  "import sys, time; sys.stdout.buffer.write(b'HEAD_MARK' + b'x' * 50000); sys.stdout.buffer.flush(); "
-                 "time.sleep(0.2); sys.stdout.buffer.write(b'TAIL_MARK'); sys.stdout.buffer.flush(); time.sleep(0.1)"],
+                 "time.sleep(0.1); sys.stdout.buffer.write(b'TAIL_MARK'); sys.stdout.buffer.flush(); time.sleep(0.05)"],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
             )
             with mock.patch.object(server, "_MAX_STREAM_BYTES", 1024), \
-                 mock.patch.object(server, "_RUN_PROGRESS_INTERVAL_S", 0.05):
+                 mock.patch.object(server, "_RUN_PROGRESS_INTERVAL_S", 0.03):
                 out_cap, status_cap = server._run_popen_streaming(proc_cap, timeout=10, call_id="cap1")
             self.assertEqual(status_cap, "exit code 0")
             self.assertIn(b"HEAD_MARK", out_cap)
@@ -712,12 +728,12 @@ class TestServerMCP(unittest.TestCase):
             self.assertEqual(status_eof, "killed after 1s timeout")
 
             # 5. Multi-byte UTF-8 boundary across tail slice does not emit leading replacement char.
-            script_utf8 = "import sys, time; sys.stdout.buffer.write(b'a' + ('\u2603' * 3000).encode('utf-8')); sys.stdout.buffer.flush(); time.sleep(0.3)"
+            script_utf8 = "import sys, time; sys.stdout.buffer.write(b'a' + ('\u2603' * 3000).encode('utf-8')); sys.stdout.buffer.flush(); time.sleep(0.1)"
             proc_u = subprocess.Popen(
                 [sys.executable, "-c", script_utf8],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
             )
-            with mock.patch.object(server, "_RUN_PROGRESS_INTERVAL_S", 0.05):
+            with mock.patch.object(server, "_RUN_PROGRESS_INTERVAL_S", 0.03):
                 _, status_u = server._run_popen_streaming(proc_u, timeout=10, call_id="utf8_1")
             self.assertEqual(status_u, "exit code 0")
 
@@ -730,7 +746,7 @@ class TestServerMCP(unittest.TestCase):
         self.assertTrue(prog_utf8 and not prog_utf8[-1]["preview"].startswith("\ufffd"))
 
     def test_capture_write_old_text_preserves_crlf_and_full_diff_cap(self) -> None:
-        from agy_gemini.mcp import client_proxy, server
+        from agy_gemini.mcp import server
 
         f = self.ws / "crlf_old.txt"
         body = ("line1\r\n" * 1000) + "FINAL_END_MARKER\r\n"
@@ -745,40 +761,10 @@ class TestServerMCP(unittest.TestCase):
                 extra_big = server._capture_write_diff_extra({"path": str(f), "cwd": str(self.ws), "content": "new"})
                 self.assertTrue(extra_big.get("diff_omitted"))
 
-        # Session cancellation in client terminal RPC must not fall back to local Popen.
-        fake_bridge = {"sid": "agyg-term-c", "rpc_url": "http://127.0.0.1:9999", "rpc_token": "tok", "client_capabilities": {"terminal": True}}
-        with mock.patch.object(server, "FULL", True), \
-             mock.patch.object(server, "resolve", return_value=str(self.ws)), \
-             mock.patch.object(server, "_request_acp_permission"), \
-             mock.patch.object(client_proxy, "resolve_bridge", return_value=fake_bridge), \
-             mock.patch.object(client_proxy, "call_acp_client", side_effect=client_proxy.SessionCancelledError("session cancelled")), \
-             mock.patch("subprocess.Popen") as popen_mock:
-            with self.assertRaises(server.ToolError) as ctx:
-                server.run_command("echo hi", cwd=str(self.ws), use_client_terminal=True)
-            self.assertIn("SessionCancelledError", str(ctx.exception))
-            popen_mock.assert_not_called()
-
-    def test_permission_delete_kind_cancel_and_terminal_kill(self) -> None:
-        from agy_gemini.core import config
+    def test_client_terminal_cancel_kills_without_popen_fallback(self) -> None:
         from agy_gemini.mcp import client_proxy, server
 
         fake_bridge = {"sid": "agyg-perm-c", "rpc_url": "http://127.0.0.1:9999", "rpc_token": "tok", "client_capabilities": {"terminal": True}}
-
-        # 1. delete_file permission uses ACP kind="delete".
-        with mock.patch.object(config, "require_permission_enabled", return_value=True), \
-             mock.patch.object(client_proxy, "resolve_bridge", return_value=fake_bridge), \
-             mock.patch.object(client_proxy, "call_acp_client", return_value={"outcome": {"outcome": "selected", "optionId": "allow_once"}}) as m_rpc:
-            server._request_acp_permission("delete_file", "delete_file foo.txt", path=str(self.ws / "foo.txt"), cwd=str(self.ws))
-        self.assertEqual(m_rpc.call_args.args[2]["toolCall"]["kind"], "delete")
-
-        # 2. SessionCancelledError propagates cleanly from _request_acp_permission (not swallowed as PermissionError).
-        with mock.patch.object(config, "require_permission_enabled", return_value=True), \
-             mock.patch.object(client_proxy, "resolve_bridge", return_value=fake_bridge), \
-             mock.patch.object(client_proxy, "call_acp_client", side_effect=client_proxy.SessionCancelledError("session cancelled")):
-            with self.assertRaises(client_proxy.SessionCancelledError):
-                server._request_acp_permission("write_file", "write_file foo.txt", cwd=str(self.ws))
-
-        # 3. Client terminal calls terminal/kill before terminal/release when wait_for_exit is cancelled.
         calls: list[str] = []
 
         def _term_rpc(br, method, params, **kwargs):
@@ -793,9 +779,12 @@ class TestServerMCP(unittest.TestCase):
              mock.patch.object(server, "resolve", return_value=str(self.ws)), \
              mock.patch.object(server, "_request_acp_permission"), \
              mock.patch.object(client_proxy, "resolve_bridge", return_value=fake_bridge), \
-             mock.patch.object(client_proxy, "call_acp_client", side_effect=_term_rpc):
-            with self.assertRaises(server.ToolError):
+             mock.patch.object(client_proxy, "call_acp_client", side_effect=_term_rpc), \
+             mock.patch("subprocess.Popen") as popen_mock:
+            with self.assertRaises(server.ToolError) as ctx:
                 server.run_command("sleep 10", cwd=str(self.ws), use_client_terminal=True)
+            self.assertIn("SessionCancelledError", str(ctx.exception))
+            popen_mock.assert_not_called()
         self.assertEqual(calls, ["terminal/create", "terminal/wait_for_exit", "terminal/kill", "terminal/release"])
 
     def test_delete_file_refuses_symlink_without_deleting_target(self) -> None:

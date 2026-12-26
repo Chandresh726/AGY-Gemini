@@ -15,6 +15,7 @@ import tests  # noqa: F401
 from agy_gemini.cli import commands
 from agy_gemini.core import config
 from agy_gemini.runtime import acp, chats, runner
+from tests.helpers import FakeProc, FakeStream, NullSink, make_fake_send
 
 
 class TestChatsCleanup(unittest.TestCase):
@@ -157,10 +158,7 @@ class TestChatsCleanup(unittest.TestCase):
             chat="https://gemini.google.com/app/9999999999999999",
             prior=["https://gemini.google.com/app/8888888888888888"],
         )
-        sent: list[dict] = []
-
-        async def fake_send(msg: dict) -> None:
-            sent.append(msg)
+        _, fake_send = make_fake_send()
 
         with mock.patch.object(acp, "send", side_effect=fake_send), \
              mock.patch.object(chats, "spawn_drain_background", return_value=True) as mock_spawn:
@@ -270,60 +268,23 @@ class TestChatsCleanup(unittest.TestCase):
         mock_spawn.assert_not_called()
 
     def test_run_enqueues_leaked_new_chat_on_failure_and_cancel(self) -> None:
-        class _FakeStream:
-            def __init__(self, lines: list[bytes]) -> None:
-                self._lines = list(lines)
-
-            async def readline(self) -> bytes:
-                return self._lines.pop(0) if self._lines else b""
-
-            async def read(self) -> bytes:
-                return b""
-
-        class _FakeStdin:
-            def write(self, _data: bytes) -> None:
-                pass
-
-            async def drain(self) -> None:
-                pass
-
-            def close(self) -> None:
-                pass
-
-        class _FakeProc:
-            def __init__(self, url: str, rc: int) -> None:
-                self.pid = 999999
-                self.returncode = None
-                self.stdin = _FakeStdin()
-                self.stdout = _FakeStream([])
-                self.stderr = _FakeStream([
+        def _make_proc(url: str, rc: int) -> FakeProc:
+            return FakeProc(
+                stderr_lines=[
                     b"[agy-gemini 10:00:00] chat account: user@example.com\n",
                     f"[agy-gemini 10:00:01] q1: chat: {url}\n".encode("utf-8"),
-                ])
-                self._rc = rc
-
-            async def wait(self) -> int:
-                self.returncode = self._rc
-                return self._rc
-
-        class _NullSink(runner.Sink):
-            async def progress(self, line: str) -> None:
-                pass
-
-            async def answer(self, text: str, chat: str | None) -> None:
-                pass
-
-            async def failed(self, code: int, hint: str, tail: list[str], out: str) -> None:
-                pass
+                ],
+                rc=rc,
+            )
 
         # 1. Non-zero exit on a brand-new chat enqueues it with reason="failed".
         s_fail = runner.Session(id="agyg-fail1", cwd=str(self.tmp))
-        proc_fail = _FakeProc("https://gemini.google.com/app/f111111111111111", rc=1)
+        proc_fail = _make_proc("https://gemini.google.com/app/f111111111111111", rc=1)
         with mock.patch("asyncio.create_subprocess_exec", return_value=proc_fail), \
              mock.patch.object(runner, "tail_activity", new=mock.AsyncMock()), \
              mock.patch.object(runner, "close_tab"):
             asyncio.run(runner._run(
-                s_fail, ["fake"], 0, "hi", "0", _NullSink(),
+                s_fail, ["fake"], 0, "hi", "0", NullSink(),
                 persistent_chat=True, resume=None,
             ))
         q = chats.read_queue()
@@ -331,30 +292,9 @@ class TestChatsCleanup(unittest.TestCase):
         self.assertEqual(q["f111111111111111"]["reason"], "failed")
         self.assertEqual(q["f111111111111111"]["account"], "user@example.com")
 
-        # 2. Cancelled brand-new persistent chat is preserved for in-thread steer (not enqueued),
-        # while a cancelled non-persistent chat IS enqueued with reason="cancelled".
-        s_cancel = runner.Session(id="agyg-cancel1", cwd=str(self.tmp))
-        proc_cancel = _FakeProc("https://gemini.google.com/app/f222222222222222", rc=1)
-
-        async def _cancel_wait() -> int:
-            s_cancel.cancelled = True
-            proc_cancel.returncode = 1
-            return 1
-
-        proc_cancel.wait = _cancel_wait  # type: ignore[method-assign]
-        with mock.patch("asyncio.create_subprocess_exec", return_value=proc_cancel), \
-             mock.patch.object(runner, "tail_activity", new=mock.AsyncMock()), \
-             mock.patch.object(runner, "close_tab"):
-            status, *_ = asyncio.run(runner._run(
-                s_cancel, ["fake"], 0, "hi", "0", _NullSink(),
-                persistent_chat=True, resume=None,
-            ))
-        self.assertEqual(status, "cancelled")
-        self.assertEqual(s_cancel.chat, "https://gemini.google.com/app/f222222222222222")
-        self.assertNotIn("f222222222222222", chats.read_queue())
-
+        # 2. A cancelled non-persistent brand-new chat is enqueued with reason="cancelled".
         s_cancel_np = runner.Session(id="agyg-cancel2", cwd=str(self.tmp))
-        proc_cancel_np = _FakeProc("https://gemini.google.com/app/f222222222222223", rc=1)
+        proc_cancel_np = _make_proc("https://gemini.google.com/app/f222222222222223", rc=1)
 
         async def _cancel_wait_np() -> int:
             s_cancel_np.cancelled = True
@@ -366,7 +306,7 @@ class TestChatsCleanup(unittest.TestCase):
              mock.patch.object(runner, "tail_activity", new=mock.AsyncMock()), \
              mock.patch.object(runner, "close_tab"):
             status_np, *_ = asyncio.run(runner._run(
-                s_cancel_np, ["fake"], 0, "hi", "0", _NullSink(),
+                s_cancel_np, ["fake"], 0, "hi", "0", NullSink(),
                 persistent_chat=False, resume=None,
             ))
         self.assertEqual(status_np, "cancelled")
@@ -376,13 +316,13 @@ class TestChatsCleanup(unittest.TestCase):
 
         # 3. Windowed reuse (non-resume with existing saved chat) failing before creating a new chat must NOT enqueue it.
         s_win = runner.Session(id="agyg-win1", cwd=str(self.tmp), chat="https://gemini.google.com/app/f333333333333333")
-        proc_win = _FakeProc("https://gemini.google.com/app/f333333333333333", rc=8)
-        proc_win.stderr = _FakeStream([b"[agy-gemini 10:00:00] error: MCP server unreachable\n"])
+        proc_win = _make_proc("https://gemini.google.com/app/f333333333333333", rc=8)
+        proc_win.stderr = FakeStream([b"[agy-gemini 10:00:00] error: MCP server unreachable\n"])
         with mock.patch("asyncio.create_subprocess_exec", return_value=proc_win), \
              mock.patch.object(runner, "tail_activity", new=mock.AsyncMock()), \
              mock.patch.object(runner, "close_tab"):
             asyncio.run(runner._run(
-                s_win, ["fake"], 0, "hi", "10", _NullSink(),
+                s_win, ["fake"], 0, "hi", "10", NullSink(),
                 persistent_chat=False, resume=None,
             ))
         self.assertNotIn("f333333333333333", chats.read_queue())

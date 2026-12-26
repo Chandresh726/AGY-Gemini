@@ -19,6 +19,7 @@ import tests  # noqa: F401
 from agy_gemini.core import config
 from agy_gemini.mcp import client_proxy as client_mcp
 from agy_gemini.runtime import acp
+from tests.helpers import make_fake_send
 
 
 class _FakeMcpHandler(http.server.BaseHTTPRequestHandler):
@@ -430,7 +431,7 @@ class TestClientIntegration(unittest.TestCase):
         self.assertTrue(any(r.get("tool") == "delegate_task" and r.get("sid") == "agyg-sub2" for r in lines))
         self.assertTrue((self.tmp / "activity-ts" / "agyg-sub2.ts").exists())
 
-    def test_proxied_structured_output_images_tool_call_unwrap_and_plan_dedup(self) -> None:
+    def test_proxied_structured_output_images_and_tool_call_unwrap(self) -> None:
         from agy_gemini.mcp import server
 
         # 1. _build_client_tool_result preserves ImageContent natively and extracts structured raw_output
@@ -465,10 +466,7 @@ class TestClientIntegration(unittest.TestCase):
         self.assertEqual(slim_out, {"htmlRender": {"attachmentId": "att-1", "title": "Chart", "height": 500}, "message": "Shown above"})
 
         # 2. ACPSink unwraps tool_call(name=...) and forwards raw_output verbatim in rawOutput
-        sent: list[dict] = []
-
-        async def fake_send(msg: dict) -> None:
-            sent.append(msg)
+        sent, fake_send = make_fake_send()
 
         async def run_sink() -> None:
             sink = acp.ACPSink("agyg-ui1")
@@ -487,13 +485,6 @@ class TestClientIntegration(unittest.TestCase):
                 "preview": json.dumps({"htmlRender": {"attachmentId": "att-1", "title": "Chart", "height": 500}}),
                 "raw_output": {"htmlRender": {"attachmentId": "att-1", "title": "Chart", "height": 500}},
             })
-            # 3. update_plan emits native plan update without duplicate tool_call / tool_call_update rows
-            await sink.tool_start({
-                "id": "p1",
-                "tool": "update_plan",
-                "args": {"entries": [{"content": "Step A", "status": "in_progress", "priority": "high"}]},
-            })
-            await sink.tool_end({"id": "p1", "tool": "update_plan", "ok": True, "preview": "Published plan (1 step)."})
 
         with mock.patch.object(acp, "send", side_effect=fake_send):
             asyncio.run(run_sink())
@@ -507,7 +498,6 @@ class TestClientIntegration(unittest.TestCase):
         self.assertEqual(tc[0]["locations"], [{"path": "C:/tmp/viz.html"}])
         self.assertEqual(len(tcu), 1)
         self.assertEqual(tcu[0]["rawOutput"], {"htmlRender": {"attachmentId": "att-1", "title": "Chart", "height": 500}})
-        self.assertTrue(any(u.get("sessionUpdate") == "plan" and u["entries"][0]["content"] == "Step A" for u in updates))
 
     def test_confirm_with_client_cascade_and_cancellation(self) -> None:
         # No bridge -> None

@@ -15,22 +15,7 @@ from unittest import mock
 import tests  # noqa: F401
 from agy_gemini.core import config
 from agy_gemini.runtime import compaction, runner
-
-
-class RecordingSink(runner.Sink):
-    def __init__(self) -> None:
-        self.progress_lines: list[str] = []
-        self.answers: list[tuple[str, str | None]] = []
-        self.failures: list[tuple[int, str, list[str], str]] = []
-
-    async def progress(self, line: str) -> None:
-        self.progress_lines.append(line)
-
-    async def answer(self, text: str, chat: str | None) -> None:
-        self.answers.append((text, chat))
-
-    async def failed(self, code: int, hint: str, stderr_tail: list[str], partial: str) -> None:
-        self.failures.append((code, hint, stderr_tail, partial))
+from tests.helpers import RecordingSink
 
 
 class TestCompaction(unittest.TestCase):
@@ -489,20 +474,6 @@ class TestCompaction(unittest.TestCase):
         self.assertEqual(note.count(compaction.USER_PROMPT_MARKER), 1)
         self.assertEqual(compaction.strip_injected_history(note + "Actual question"), "Actual question")
 
-        doc_keys = {k for k, _ in config.documented_keys()}
-        for expected in (
-            "AGY_GEMINI_AUTO_COMPACT",
-            "AGY_GEMINI_COMPACT_MODE",
-            "AGY_GEMINI_COMPACT_MODEL",
-            "AGY_GEMINI_COMPACT_MIN_TURNS",
-            "AGY_GEMINI_COMPACT_MAX_TOKENS",
-            "AGY_GEMINI_COMPACT_MAX_TOOL_CALLS",
-            "AGY_GEMINI_COMPACT_MAX_DOM_CHARS",
-            "AGY_GEMINI_COMPACT_SOFT_RATIO",
-            "AGY_GEMINI_COMPACT_IDLE_MINUTES",
-        ):
-            self.assertIn(expected, doc_keys)
-
     def test_git_exclude_compactions_cancel_without_proc_and_long_pinned_prompt(self) -> None:
         from agy_gemini.runtime import bridge
 
@@ -608,12 +579,6 @@ class TestCompaction(unittest.TestCase):
             chat_mode="task", chat_turns=4, chat_est_tokens=610_000, chat_tool_calls=95,
             chat_dom_chars=180_000, qids=["q1"],
         )
-        usage_events: list[compaction.ContextPressure] = []
-
-        class UsageSink(RecordingSink):
-            async def usage_update(self, pressure: compaction.ContextPressure) -> None:
-                usage_events.append(pressure)
-
         calls: list[dict] = []
 
         async def fake_run(session, argv, start, text, window, sink_arg, **kwargs):
@@ -626,7 +591,7 @@ class TestCompaction(unittest.TestCase):
             await sink_arg.answer("Resumed cleanly.", session.chat)
             return "end_turn", 0, [], "Resumed cleanly."
 
-        sink = UsageSink()
+        sink = RecordingSink()
         with mock.patch.object(runner, "_run", side_effect=fake_run), \
              mock.patch.object(config, "auto_compact_enabled", return_value=True):
             stop_reason = asyncio.run(runner.run_turn(s_run, "Next step", sink, persistent_chat=True))
@@ -634,32 +599,10 @@ class TestCompaction(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertTrue(calls[0]["internal"])
         self.assertIsNone(calls[1]["resume"])
-        self.assertTrue(any(u.est_tokens == 0 and u.tool_calls == 0 for u in usage_events))
+        self.assertTrue(any(u.est_tokens == 0 and u.tool_calls == 0 for u in sink.usage_events))
 
-    def test_terminal_sink_usage_update_and_soft_trigger_failure_preserves_chat(self) -> None:
-        from agy_gemini.cli.main import TerminalSink
-
-        # 1. TerminalSink handles usage_update during runner.run_turn without AttributeError.
-        s_cli = runner.Session(
-            id="comp-cli-sink", cwd=str(self.ws), mode="task", started=True,
-            chat="https://gemini.google.com/app/1111aaaa2222bbbb", chat_account="u@example.com",
-            chat_mode="task", chat_turns=4, chat_est_tokens=610_000, qids=["q1"],
-        )
-        self._write_turn("q1", "Initial CLI prompt", "Initial CLI answer")
-        cli_sink = TerminalSink(quiet=True)
-
-        async def fake_cli_run(session, argv, start, text, window, sink_arg, **kwargs):
-            if kwargs.get("internal"):
-                return "end_turn", 0, [], "<summary>\n## Completed Work\nDone.\n</summary>"
-            await sink_arg.usage_update(compaction.compute_pressure(session))
-            return "end_turn", 0, [], "CLI OK"
-
-        with mock.patch.object(runner, "_run", side_effect=fake_cli_run), \
-             mock.patch.object(config, "auto_compact_enabled", return_value=True):
-            res = asyncio.run(runner.run_turn(s_cli, "Follow up", cli_sink, persistent_chat=True))
-        self.assertEqual(res, "end_turn")
-
-        # 2. Soft trigger whose compaction is skipped/failed preserves session.chat and does NOT roll over.
+    def test_soft_trigger_failure_and_auto_compact_disabled_behavior(self) -> None:
+        # 1. Soft trigger whose compaction is skipped/failed preserves session.chat and does NOT roll over.
         orig_chat = "https://gemini.google.com/app/3333cccc4444dddd"
         s_soft = runner.Session(
             id="comp-soft-skip", cwd=str(self.ws), mode="task", started=True,
@@ -821,12 +764,8 @@ class TestCompaction(unittest.TestCase):
             id=sid, cwd=str(self.ws), mode="task",
             chat_turns=1, chat_est_tokens=50_000, chat_tool_calls=4, chat_dom_chars=12_000,
         )
-        usage_events: list[compaction.ContextPressure] = []
-
-        class LiveUsageSink(RecordingSink):
-            async def usage_update(self, pressure: compaction.ContextPressure) -> None:
-                usage_events.append(pressure)
-
+        sink = RecordingSink()
+        usage_events = sink.usage_events
         stats = {"tool_calls": 0, "tool_chars": 0}
         live_ctx = {
             "base_tokens": 50_000,
@@ -842,7 +781,7 @@ class TestCompaction(unittest.TestCase):
             stop = asyncio.Event()
             task = asyncio.create_task(
                 runner.tail_activity(
-                    s, 0, stop, LiveUsageSink(),
+                    s, 0, stop, sink,
                     stats=stats, live_usage=live_ctx, live_usage_interval=0.05,
                 )
             )

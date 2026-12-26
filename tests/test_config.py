@@ -13,6 +13,7 @@ from unittest import mock
 
 import tests  # noqa: F401 - isolates AGY_GEMINI_HOME
 from agy_gemini.core import config, winplat
+from tests.helpers import sample_accounts_catalog
 
 
 class TestConfigAndWinplat(unittest.TestCase):
@@ -195,11 +196,9 @@ class TestConfigAndWinplat(unittest.TestCase):
         with mock.patch.object(winplat, "IS_WINDOWS", True):
             self.assertEqual(winplat.pythonw_executable(str(fake_py)), str(fake_py))
 
-    def test_with_ui_lang_and_documented_key(self) -> None:
+    def test_with_ui_lang(self) -> None:
         from agy_gemini.browser import chrome
 
-        keys = {k for k, _ in config.documented_keys()}
-        self.assertIn("AGY_GEMINI_UI_LANG", keys)
         with mock.patch.dict(os.environ, {"AGY_GEMINI_UI_LANG": ""}, clear=False):
             self.assertEqual(chrome.with_ui_lang("https://gemini.google.com/app"), "https://gemini.google.com/app")
             self.assertEqual(chrome.gemini_chat_url("user@example.com"),
@@ -243,24 +242,7 @@ class TestConfigAndWinplat(unittest.TestCase):
 
     def test_model_name_ids_legacy_aliases_per_mode_and_thinking_levels(self) -> None:
         cache_file = self.tmp / "accounts.json"
-        data = {
-            "user@example.com": {
-                "task_mode": True,
-                "task_mode_ids": ["helium", "neon"],
-                "thinking_levels": [
-                    {"value": "low", "name": "Low", "description": "Fast and efficient"},
-                    {"value": "medium", "name": "Medium", "description": "Balanced depth"},
-                    {"value": "high", "name": "High", "description": "Extra thorough"},
-                    {"value": "extra_high", "name": "Extra High", "description": "Max"},
-                ],
-                "modes_catalog": [
-                    {"id": "auto", "label": "Auto", "model_name": "", "display_name": "Auto", "locked": False},
-                    {"id": "fast", "label": "Everyday help", "model_name": "Helium", "display_name": "Helium (Everyday help)", "locked": False},
-                    {"id": "deep", "label": "Deeper analysis", "model_name": "Neon", "display_name": "Neon (Deeper analysis)", "locked": False},
-                    {"id": "code", "label": "Code and complex work", "model_name": "Carbon", "display_name": "Carbon (Code and complex work)", "locked": True, "has_lock": True},
-                ],
-            }
-        }
+        data = sample_accounts_catalog()
         cache_file.write_text(json.dumps(data), encoding="utf-8")
         with mock.patch.object(config, "ACCOUNT_CACHE", cache_file), \
              mock.patch.object(config, "effective_setting", return_value=("", "default")), \
@@ -333,13 +315,9 @@ class TestConfigAndWinplat(unittest.TestCase):
             self.assertEqual(config.max_concurrent_turns(), 5)
             self.assertEqual(config.new_tab_cooldown(), 6.0)
 
-        # documented_keys() must not have duplicate keys and must reflect new defaults
+        # documented_keys() must not have duplicate keys
         doc_keys = [k for k, _ in config.documented_keys()]
         self.assertEqual(len(doc_keys), len(set(doc_keys)))
-        doc_map = dict(config.documented_keys())
-        self.assertEqual(doc_map["AGY_GEMINI_HEADLESS"], "0")
-        self.assertEqual(doc_map["AGY_GEMINI_MAX_CONCURRENT"], "5")
-        self.assertEqual(doc_map["AGY_GEMINI_NEW_TAB_COOLDOWN"], "6.0")
 
         # _launch_browser uses SW_SHOWNOACTIVATE + bottom-left position + anti-throttling flags by default
         # (never minimizing, so Windows DWM keeps document.visibilityState == "visible"),

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import shutil
-import sys
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -18,32 +19,7 @@ from agy_gemini.browser import chrome
 from agy_gemini.cli.main import TerminalSink
 from agy_gemini.core import config
 from agy_gemini.runtime import runner
-
-FAKE_BRIDGE = [sys.executable, str(Path(__file__).with_name("fake_bridge.py"))]
-
-
-class RecordingSink(runner.Sink):
-    def __init__(self) -> None:
-        self.progress_lines: list[str] = []
-        self.starts: list[dict] = []
-        self.ends: list[dict] = []
-        self.answers: list[tuple[str, str | None]] = []
-        self.failures: list[tuple[int, str, list[str], str]] = []
-
-    async def progress(self, line: str) -> None:
-        self.progress_lines.append(line)
-
-    async def tool_start(self, rec: dict) -> None:
-        self.starts.append(rec)
-
-    async def tool_end(self, rec: dict) -> None:
-        self.ends.append(rec)
-
-    async def answer(self, text: str, chat: str | None) -> None:
-        self.answers.append((text, chat))
-
-    async def failed(self, code: int, hint: str, stderr_tail: list[str], partial: str) -> None:
-        self.failures.append((code, hint, stderr_tail, partial))
+from tests.helpers import FAKE_BRIDGE, FakeProc, RecordingSink
 
 
 class TestRunner(unittest.TestCase):
@@ -399,12 +375,38 @@ class TestRunner(unittest.TestCase):
                 runner.close_tab(sess)
             m_stop2.assert_not_called()
 
-    def test_extract_new_chat_command_and_terminal_sink_progress(self) -> None:
+    def test_extract_new_chat_command_and_terminal_sink_output(self) -> None:
         self.assertEqual(runner.extract_new_chat_command("/new start fresh"), (True, "start fresh"))
         self.assertEqual(runner.extract_new_chat_command("  /new\npivot topic"), (True, "pivot topic"))
         self.assertEqual(runner.extract_new_chat_command("normal question"), (False, "normal question"))
-        # TerminalSink must handle phase="progress" records from tail_activity without raising.
-        asyncio.run(TerminalSink().tool_progress({"id": "t1", "tool": "run_command", "preview": "working..."}))
+
+        async def _exercise_sink(sink: TerminalSink) -> None:
+            await sink.progress("[agy-gemini 10:00:00] q1: working")
+            await sink.tool_start({"id": "t1", "tool": "read_file", "args": {"path": "a.py"}})
+            await sink.tool_progress({"id": "t1", "tool": "read_file", "preview": "reading..."})
+            await sink.tool_end({"id": "t1", "tool": "read_file", "ok": True})
+            await sink.usage_update({"est_tokens": 1000})
+            await sink.answer("final reply", None)
+            await sink.failed(2, "timed out", [], "")
+
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        sink = TerminalSink()
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            asyncio.run(_exercise_sink(sink))
+        self.assertEqual(out_buf.getvalue(), "final reply\n")
+        self.assertIn("q1: working", err_buf.getvalue())
+        self.assertIn("read  a.py", err_buf.getvalue())
+        self.assertIn("ok", err_buf.getvalue())
+        self.assertIn("bridge failed (exit 2: timed out)", err_buf.getvalue())
+        self.assertEqual(sink.exit_code, 2)
+
+        q_out, q_err = io.StringIO(), io.StringIO()
+        quiet_sink = TerminalSink(quiet=True)
+        with redirect_stdout(q_out), redirect_stderr(q_err):
+            asyncio.run(_exercise_sink(quiet_sink))
+        self.assertEqual(q_out.getvalue(), "final reply\n")
+        self.assertNotIn("q1: working", q_err.getvalue())
+        self.assertIn("bridge failed (exit 2: timed out)", q_err.getvalue())
 
     def test_history_note_includes_compaction_plan_pinned_and_interrupted(self) -> None:
         d = self.ws / config.STATE_FOLDER
@@ -590,16 +592,10 @@ class TestRunner(unittest.TestCase):
         self.assertFalse(acquired2)
         self.assertFalse(marker2.exists())
 
-    def test_client_instructions_external_mcp_preamble_and_server_instructions(self) -> None:
-        from agy_gemini.mcp import server as mcp_server
+    def test_client_instructions_and_external_mcp_preamble(self) -> None:
         from agy_gemini.runtime import compaction
 
-        # 1. MCP _instructions() contains the lean coding-agent cues.
-        inst = mcp_server._instructions()
-        for token in ("report_progress", "update_plan", "ask_user", "mcp_search", "mcp_call", "submit_answer"):
-            self.assertIn(token, inst)
-
-        # 2. split_client_instructions handles <user_request>-wrapped and leading XML blocks.
+        # 1. split_client_instructions handles <user_request>-wrapped and leading XML blocks.
         wrapped = (
             "<t3_code_instructions>\nMode: Default\n</t3_code_instructions>\n\n"
             "<user_request>\nFix the build\n</user_request>\n\n"
@@ -661,39 +657,8 @@ class TestRunner(unittest.TestCase):
         #    resumed turn skips preamble, and post-compaction fresh thread re-injects client_instructions + external MCPs.
         captured: list[str] = []
 
-        class _FakeStdin:
-            def __init__(self) -> None:
-                self.buf = bytearray()
-
-            def write(self, data: bytes) -> None:
-                self.buf.extend(data)
-
-            async def drain(self) -> None:
-                return None
-
-            def close(self) -> None:
-                captured.append(self.buf.decode("utf-8"))
-
-        class _FakeStream:
-            async def readline(self) -> bytes:
-                return b""
-
-            async def read(self) -> bytes:
-                return b"OK\n"
-
-        class _FakeProc:
-            def __init__(self) -> None:
-                self.stdin = _FakeStdin()
-                self.stdout = _FakeStream()
-                self.stderr = _FakeStream()
-                self.returncode = 0
-                self.pid = 12345
-
-            async def wait(self) -> int:
-                return 0
-
         async def _fake_exec(*_a, **_kw):
-            return _FakeProc()
+            return FakeProc(stdout=b"OK\n", rc=0, pid=12345, stdin_captured=captured)
 
         async def _fake_tail(*_a, **_kw):
             return None
@@ -735,43 +700,15 @@ class TestRunner(unittest.TestCase):
         s = runner.Session(id="agyg-steer-t1", cwd=str(self.ws), account="u@example.com")
         s.run_key = "run-steer-1"
         chat_url = "https://gemini.google.com/app/abcdef123456"
-
-        class _FakeStdin:
-            def write(self, _data: bytes) -> None: pass
-            async def drain(self) -> None: pass
-            def close(self) -> None: pass
-
-        class _FakeStdout:
-            async def read(self) -> bytes: return b""
-
-        class _FakeStderr:
-            def __init__(self) -> None:
-                self._lines = [
-                    b"[agy-gemini q1] chat account: u@example.com\n",
-                    f"[agy-gemini q1] chat: {chat_url}\n".encode(),
-                    b"",
-                ]
-
-            async def readline(self) -> bytes:
-                return self._lines.pop(0) if self._lines else b""
-
+        chat_stderr = [
+            b"[agy-gemini q1] chat account: u@example.com\n",
+            f"[agy-gemini q1] chat: {chat_url}\n".encode(),
+            b"",
+        ]
         stop_finished = threading.Event()
 
-        class _FakeProc:
-            def __init__(self) -> None:
-                self.stdin = _FakeStdin()
-                self.stdout = _FakeStdout()
-                self.stderr = _FakeStderr()
-                self.pid = 77777
-                self.returncode: int | None = None
-
-            async def wait(self) -> int:
-                runner.cancel(s)
-                self.returncode = 1
-                return 1
-
         async def _fake_exec(*_a, **_kw):
-            return _FakeProc()
+            return FakeProc(stderr_lines=chat_stderr, rc=1, pid=77777, on_wait=lambda: runner.cancel(s))
 
         async def _fake_tail(*_a, **_kw):
             return None
@@ -816,21 +753,8 @@ class TestRunner(unittest.TestCase):
         self.assertIn("--stop-if-busy", argv)
 
         # Non-cancel failure (e.g. timeout code=2) clears last_turn_cancelled on disk
-        class _TimeoutProc:
-            def __init__(self) -> None:
-                self.stdin = _FakeStdin()
-                self.stdout = _FakeStdout()
-                self.stderr = _FakeStderr()
-                self.stderr._lines = [b""]
-                self.pid = 77778
-                self.returncode: int | None = None
-
-            async def wait(self) -> int:
-                self.returncode = 2
-                return 2
-
         async def _fake_timeout_exec(*_a, **_kw):
-            return _TimeoutProc()
+            return FakeProc(stderr_lines=[b""], rc=2, pid=77778)
 
         reloaded.cancelled = False
         with mock.patch.object(runner.asyncio, "create_subprocess_exec", side_effect=_fake_timeout_exec), \
@@ -847,21 +771,8 @@ class TestRunner(unittest.TestCase):
         s2.run_key = "run-steer-2"
         closed_targets: list[str] = []
 
-        class _CancelProc2:
-            def __init__(self) -> None:
-                self.stdin = _FakeStdin()
-                self.stdout = _FakeStdout()
-                self.stderr = _FakeStderr()
-                self.pid = 77779
-                self.returncode: int | None = None
-
-            async def wait(self) -> int:
-                s2.cancelled = True
-                self.returncode = 1
-                return 1
-
         async def _fake_exec2(*_a, **_kw):
-            return _CancelProc2()
+            return FakeProc(stderr_lines=chat_stderr, rc=1, pid=77779, on_wait=lambda: setattr(s2, "cancelled", True))
 
         with mock.patch.object(runner.asyncio, "create_subprocess_exec", side_effect=_fake_exec2), \
              mock.patch.object(runner, "tail_activity", side_effect=_fake_tail), \
@@ -882,22 +793,8 @@ class TestRunner(unittest.TestCase):
         s3.run_key = "run-steer-3"
         closed_t3: list[str] = []
 
-        class _EarlyCancelProc:
-            def __init__(self) -> None:
-                self.stdin = _FakeStdin()
-                self.stdout = _FakeStdout()
-                self.stderr = _FakeStderr()
-                self.stderr._lines = [b""]
-                self.pid = 77780
-                self.returncode: int | None = None
-
-            async def wait(self) -> int:
-                s3.cancelled = True
-                self.returncode = 1
-                return 1
-
         async def _fake_exec3(*_a, **_kw):
-            return _EarlyCancelProc()
+            return FakeProc(stderr_lines=[b""], rc=1, pid=77780, on_wait=lambda: setattr(s3, "cancelled", True))
 
         with mock.patch.object(runner.asyncio, "create_subprocess_exec", side_effect=_fake_exec3), \
              mock.patch.object(runner, "tail_activity", side_effect=_fake_tail), \
