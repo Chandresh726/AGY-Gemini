@@ -82,6 +82,67 @@ class TestCompaction(unittest.TestCase):
         self.assertEqual(compaction.extract_summary("too short"), "")
         self.assertEqual(compaction.extract_summary("<analysis>only analysis</analysis>"), "")
 
+        # Rendered Gemini DOM innerText strips <analysis>/<summary> tags and `## ` prefixes.
+        rendered_dom = (
+            "Chronological scratchpad before summary.\n\n"
+            "Primary Request, User Goals & Stopping Criteria\n"
+            "Ship v1.1.16 with compaction and MCP rollover fixes.\n\n"
+            "Completed Work, Files & Repo State\n"
+            "Updated compaction.py and bridge.py on main.\n\n"
+            "Immediate Next Action\n"
+            "Run full test suite and publish release."
+        )
+        dom_summary = compaction.extract_summary(rendered_dom)
+        self.assertNotIn("Chronological scratchpad", dom_summary)
+        self.assertIn("## Primary Request, User Goals & Stopping Criteria", dom_summary)
+        self.assertIn("Ship v1.1.16 with compaction and MCP rollover fixes.", dom_summary)
+        self.assertIn("## Immediate Next Action", dom_summary)
+
+        # Single bare heading or heading-only skeleton without body text is rejected.
+        self.assertEqual(compaction.extract_summary("Immediate Next Action\nWaiting for confirmation."), "")
+        self.assertEqual(
+            compaction.extract_summary("Primary Request, User Goals & Stopping Criteria\nImmediate Next Action"),
+            "",
+        )
+        # Heading-only Markdown `## ` line with zero body text is also rejected.
+        self.assertEqual(compaction.extract_summary("## Primary Request, User Goals & Stopping Criteria"), "")
+        # Duplicate heading with `&` vs `and` does not count as 2 distinct headings.
+        self.assertEqual(
+            compaction.extract_summary(
+                "Active Plan & Remaining Work\nStep 1 is pending.\n\nActive Plan and Remaining Work\nStep 2 is pending."
+            ),
+            "",
+        )
+        # Bare rendered summary containing a quoted `## Errors` line later keeps earlier sections intact.
+        dom_with_quoted_md = (
+            "Scratchpad line.\n\n"
+            "Primary Request, User Goals & Stopping Criteria\n"
+            "Preserve all earlier rendered DOM sections.\n\n"
+            "Completed Work, Files & Repo State\n"
+            "Quoted diff line:\n## Errors\nFixed extraction precedence."
+        )
+        dom_quoted_out = compaction.extract_summary(dom_with_quoted_md)
+        self.assertNotIn("Scratchpad line.", dom_quoted_out)
+        self.assertIn("## Primary Request, User Goals & Stopping Criteria", dom_quoted_out)
+        self.assertIn("Preserve all earlier rendered DOM sections.", dom_quoted_out)
+        self.assertIn("## Completed Work, Files & Repo State", dom_quoted_out)
+
+        # Untagged analysis preamble before a Markdown `## ` heading is stripped, and bold/### variants normalize.
+        md_with_preamble = "Chronological check.\n\n## Completed Work, Files & Repo State\nFinished Phase 1 and Phase 2."
+        md_out = compaction.extract_summary(md_with_preamble)
+        self.assertNotIn("Chronological check.", md_out)
+        self.assertTrue(md_out.startswith("## Completed Work, Files & Repo State"))
+
+        bold_and_h3 = (
+            "**Primary Request, User Goals & Stopping Criteria**\n"
+            "Ship the patch release cleanly.\n\n"
+            "### Immediate Next Action\n"
+            "Tag v1.1.16 and restart the server."
+        )
+        bold_out = compaction.extract_summary(bold_and_h3)
+        self.assertIn("## Primary Request, User Goals & Stopping Criteria", bold_out)
+        self.assertIn("## Immediate Next Action", bold_out)
+
     def test_build_transcript_prompt_includes_prior_plan_and_interrupted_turns(self) -> None:
         self._write_turn("q1", "Complete all 3 phases", "Starting phase 1")
         self._write_turn("q2", "Run phase 2 tests", None)

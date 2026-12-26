@@ -1936,6 +1936,83 @@ class TestBridge(unittest.TestCase):
                 code3 = bridge._poll_until_done(tmp, "q3", "compact", args, br3, False, "own1", "s3", 3000.0, {})
             self.assertEqual(code3, 1)
             self.assertIsNone(inbox.read_answer(tmp, "q3"))
+
+            # 4. Rendered Gemini DOM innerText summary (stripped tags & `## ` prefixes) exits early cleanly.
+            (qdir / "q4.md").write_text("compact", encoding="utf-8")
+            with inbox.lock(tmp):
+                inbox.write_state(tmp, {
+                    "delivered": [],
+                    "session": {"id": "s4", "chat": app_url, "started": 4000.0, "hb": 4000.0},
+                })
+            t_now4 = [4005.0]
+            br4 = mock.Mock(target_id="T4")
+            br4.run.return_value = app_url
+            br4.poll_state.return_value = {
+                "url": app_url, "allowed": "", "generating": False, "thought": "",
+                "reply": (
+                    "Primary Request, User Goals & Stopping Criteria\n"
+                    "Ship v1.1.16.\n\n"
+                    "Completed Work, Files & Repo State\n"
+                    "Updated compaction.py and bridge.py cleanly."
+                ),
+                "status": "", "thoughtCount": 0, "replyCount": 1, "responseCount": 1, "banners": [],
+            }
+            with mock.patch.dict(os.environ, {"AGY_GEMINI_INTERNAL_COMPACT": "1"}), \
+                 mock.patch.object(bridge, "_recent_mcp_activity", return_value=False), \
+                 mock.patch.object(bridge.time, "time", side_effect=lambda: t_now4[0]), \
+                 mock.patch.object(bridge.time, "sleep", side_effect=lambda s: t_now4.__setitem__(0, t_now4[0] + s)):
+                code4 = bridge._poll_until_done(tmp, "q4", "compact", args, br4, False, "own1", "s4", 4000.0, {})
+            self.assertEqual(code4, 0)
+            self.assertLess(t_now4[0] - 4000.0, 60.0)
+            self.assertIn("Updated compaction.py and bridge.py cleanly.", inbox.read_answer(tmp, "q4") or "")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_no_tools_re_detects_terminated_mcp_session_and_triggers_rollover(self) -> None:
+        pat = bridge.no_tools_re("AGY-Gemini")
+        # Direct session-state phrasings
+        self.assertIsNotNone(pat.search("MCP session with server terminated."))
+        self.assertIsNotNone(pat.search("MCP session expired while running the tool."))
+        self.assertIsNotNone(pat.search("MCP session disconnected unexpectedly."))
+        # Passive/past-tense session loss phrasings
+        self.assertIsNotNone(pat.search("The AGY-Gemini session was closed unexpectedly."))
+        self.assertIsNotNone(pat.search("The MCP session has been lost after restart."))
+        # Active-verb phrasing tested independently (without parenthetical error string)
+        self.assertIsNotNone(pat.search("Restarting agy-gemini serve terminated this thread's active MCP session."))
+        # Negative cases: normal replies discussing MCP sessions must not false-positive
+        self.assertIsNone(pat.search("All tests passed and the server is healthy."))
+        self.assertIsNone(pat.search("Fixed the terminated MCP session bug and all tests passed."))
+        self.assertIsNone(pat.search("Added tests for when the AGY-Gemini session is closed."))
+
+        tmp = Path(tempfile.mkdtemp(prefix="agy-bridge-mcp-term-"))
+        try:
+            qdir = tmp / config.STATE_FOLDER / "questions"
+            qdir.mkdir(parents=True, exist_ok=True)
+            app_url = "https://gemini.google.com/app/deadmcp11223344"
+            (qdir / "q1.md").write_text("check thread", encoding="utf-8")
+            with inbox.lock(tmp):
+                inbox.write_state(tmp, {
+                    "delivered": [],
+                    "session": {"id": "s1", "chat": app_url, "started": 1000.0, "hb": 1000.0},
+                })
+            args = SimpleNamespace(
+                queue_only=False, timeout=300.0, window=0.0, session_id="agyg-mcp1",
+                persistent_chat=True, resume_chat=app_url, mode="task", task=True, model="neon", account="",
+            )
+            br = mock.Mock(target_id="T1")
+            br.run.return_value = app_url
+            br.poll_state.return_value = {
+                "url": app_url, "allowed": "", "generating": False, "thought": "",
+                "reply": "I can't check the logs because restarting agy-gemini serve terminated this thread's active MCP session (MCP session with server terminated).",
+                "status": "", "thoughtCount": 0, "replyCount": 1, "responseCount": 1, "banners": [],
+            }
+            t_now = [1070.0]
+            with mock.patch.object(bridge, "_recent_mcp_activity", return_value=False), \
+                 mock.patch.object(bridge.time, "time", side_effect=lambda: t_now[0]), \
+                 mock.patch.object(bridge.time, "sleep", side_effect=lambda s: t_now.__setitem__(0, t_now[0] + s)):
+                with self.assertRaises(bridge.BridgeError):
+                    bridge._poll_until_done(tmp, "q1", "check thread", args, br, False, "own1", "s1", 1000.0, {})
+            self.assertIsNone(inbox.read_answer(tmp, "q1"))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

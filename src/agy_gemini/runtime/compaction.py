@@ -329,6 +329,19 @@ _SCHEMA_HEADING_RE = re.compile(
     r"(?m)^##\s+(?:Primary Request|Key Technical|Completed Work|Errors|Active Plan|Active Delegates|User Preferences|Immediate Next Action)\b",
     re.I,
 )
+_RENDERED_SCHEMA_HEADING_RE = re.compile(
+    r"(?m)^[ \t]*(?:#{1,3}[ \t]+)?(?:\*\*)?(?P<title>"
+    r"Primary Request,[ \t]*User Goals[ \t]*(?:&|and)[ \t]*Stopping Criteria"
+    r"|Key Technical Concepts[ \t]*(?:&|and)[ \t]*Decisions"
+    r"|Completed Work,[ \t]*Files[ \t]*(?:&|and)[ \t]*Repo State"
+    r"|Errors,[ \t]*Fixes[ \t]*(?:&|and)[ \t]*Rejected Approaches"
+    r"|Active Plan[ \t]*(?:&|and)[ \t]*Remaining Work"
+    r"|Active Delegates[ \t]*/[ \t]*Thread IDs"
+    r"|User Preferences,[ \t]*Corrections[ \t]*(?:&|and)[ \t]*Constraints"
+    r"|Immediate Next Action"
+    r")(?:\*\*)?[ \t]*$",
+    re.I,
+)
 
 _SCHEMA_INSTRUCTIONS = """\
 Wrap your brief chronological verification scratchpad in <analysis>...</analysis> \
@@ -437,6 +450,10 @@ def build_transcript_prompt(
     return "\n\n".join(parts)
 
 
+def _canonical_heading_key(title: str) -> str:
+    return re.sub(r"[ \t]+", " ", title.strip().casefold()).replace(" and ", " & ")
+
+
 def extract_summary(raw_text: str) -> str:
     """Strip <analysis> scratchpad and extract the <summary> body (or schema-verified fallback)."""
     text = (raw_text or "").strip()
@@ -447,10 +464,23 @@ def extract_summary(raw_text: str) -> str:
     if m:
         body = m.group(1).strip()
         return body if len(body) >= MIN_SUMMARY_CHARS else ""
-    # Tagless fallback: require at least one expected compaction schema heading so refusals/errors are rejected.
+    # Tagless fallback: require at least one Markdown `## ` schema heading, or >=2 distinct
+    # rendered DOM headings (Gemini Web strips `<summary>` tags and `## ` prefixes in innerText).
     cleaned = re.sub(r"</?(?:analysis|summary)\b[^>]*>", "", stripped, flags=re.I).strip()
-    if len(cleaned) >= MIN_SUMMARY_CHARS and _SCHEMA_HEADING_RE.search(cleaned):
-        return cleaned
+    md_match = _SCHEMA_HEADING_RE.search(cleaned)
+    rendered = list(_RENDERED_SCHEMA_HEADING_RE.finditer(cleaned))
+    distinct = {_canonical_heading_key(match.group("title")) for match in rendered}
+    if len(distinct) >= 2 and (md_match is None or rendered[0].start() < md_match.start()):
+        sliced = cleaned[rendered[0].start():].strip()
+        normalized = _RENDERED_SCHEMA_HEADING_RE.sub(lambda match: f"## {match.group('title')}", sliced)
+        body_without_headings = _RENDERED_SCHEMA_HEADING_RE.sub("", normalized).strip()
+        if len(body_without_headings) >= MIN_SUMMARY_CHARS:
+            return normalized
+    if md_match:
+        body = cleaned[md_match.start():].strip()
+        body_without_headings = re.sub(r"(?m)^##[^\n]*$", "", body).strip()
+        if len(body_without_headings) >= MIN_SUMMARY_CHARS:
+            return body
     return ""
 
 

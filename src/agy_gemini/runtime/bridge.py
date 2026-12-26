@@ -145,7 +145,10 @@ def no_tools_re(name: str | None = None) -> re.Pattern:
         r"tool calls? remaining|no (\S+ ){0,3}tool( call)?s? (are |is )?(available|accessible)"
         r"|(tool execution|tools?\b[^.]{0,80}?) (isn't|is not|aren't|are not) available"
         rf"|(can't|cannot|can not|unable to) (access|reach|use) (the )?(vm|({conn})(.?mcp)?|workspace|project|tools)"
-        rf"|don't have access to (a |the )?(vm|{conn}|tools)",
+        rf"|don't have access to (a |the )?(vm|{conn}|tools)"
+        rf"|({conn})[ \t]+session[ \t]+(?:with[ \t]+server[ \t]+)?(?:terminated|expired|disconnected)\b"
+        rf"|({conn})[ \t]+session\b[^.\n]{{0,40}}?(?:was|has[ \t]+been|got)[ \t]+(?:terminated|expired|closed|disconnected|lost)\b"
+        rf"|terminated[ \t]+(?:this|the|your)[ \t]+(?:thread's[ \t]+|conversation's[ \t]+|chat's[ \t]+)?(?:active[ \t]+|current[ \t]+)?({conn})[ \t]+session\b",
         re.I,
     )
 
