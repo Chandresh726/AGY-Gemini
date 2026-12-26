@@ -43,7 +43,7 @@ VISIBLE_DIALOG_JS = (
     'const dialog=d?{heading:(h?.innerText||"").trim(),text:(d.innerText||"").trim().slice(0,240)}:null;'
 )
 BANNERS_JS = (
-    'const banners=generating?[]:[...document.querySelectorAll(\'[role="alert"],[role="status"],'
+    'const banners=(typeof generating!=="undefined"&&generating)?[]:[...document.querySelectorAll(\'[role="alert"],[role="status"],'
     '.mat-mdc-snack-bar-container,.mdc-snackbar,[class*="toast"],[class*="banner"],[class*="limit"]\')]'
     '.filter(el=>{if(el.closest("header,nav"))return false;'
     'const r=el.getBoundingClientRect(),s=getComputedStyle(el);'
@@ -147,9 +147,24 @@ def cdp_pages(port: int | None = None) -> list[dict]:
     return [t for t in data if isinstance(t, dict) and t.get("type") == "page"] if isinstance(data, list) else []
 
 
-def close_cdp_target(target_id: str, port: int | None = None) -> None:
-    if target_id:
-        cdp.close_tab(port if port is not None else config.cdp_port(), target_id, timeout=2.5)
+def close_cdp_target(target_id: str, port: int | None = None) -> bool:
+    if not target_id:
+        return False
+    p = port if port is not None else config.cdp_port()
+    try:
+        with config.file_lock(config.STATE_DIR / "chrome-close.lock", timeout=5.0):
+            pages = cdp_pages(p)
+            if not pages:
+                return False
+            if len(pages) == 1 and str(pages[0].get("id") or "") == target_id:
+                # Never close the last remaining tab in Chrome (closing it exits the browser process).
+                try:
+                    cdp.create_tab(p, "about:blank", timeout=5.0)
+                except cdp.CDPError:
+                    return False
+            return cdp.close_tab(p, target_id, timeout=2.5)
+    except (OSError, TimeoutError):
+        return False
 
 
 def forget_session_tab(chat_url: str | None) -> None:
@@ -418,11 +433,14 @@ class Browser:
         return True
 
     def close(self, *, close_target: bool = False) -> None:
+        tid = self.target_id or (self._cdp.target_id if self._cdp is not None else "")
         if self._cdp is not None:
-            self._cdp.close(close_target=close_target)
+            self._cdp.close(close_target=False)
             self._cdp = None
-            if close_target:
-                self.target_id = ""
+        if close_target:
+            if tid:
+                close_cdp_target(tid, self.port)
+            self.target_id = ""
 
     def activate_composer(self) -> None:
         if self._cdp is None:
@@ -453,7 +471,7 @@ class Browser:
                 try:
                     self._cdp = cdp.CDPSession(self.port, tid, ws, timeout=min(float(timeout), 20.0))
                 except Exception:
-                    cdp.close_tab(self.port, tid)
+                    close_cdp_target(tid, self.port)
                     raise
                 self.target_id = tid
                 return ""
@@ -872,35 +890,32 @@ def prune_idle_tabs() -> None:
                         tabs.pop(cid, None)
                         changed = True
                     elif tid not in protected and now - ts > ttl:
-                        if len(open_ids) <= 1:
-                            try:
-                                anchor_id, _ = cdp.create_tab(config.cdp_port(), "about:blank", timeout=5.0)
-                                open_ids.add(anchor_id)
-                            except Exception:
-                                continue
-                        close_cdp_target(tid)
-                        open_ids.discard(tid)
-                        tabs.pop(cid, None)
-                        changed = True
+                        if close_cdp_target(tid):
+                            open_ids.discard(tid)
+                            tabs.pop(cid, None)
+                            changed = True
                 if changed:
                     write_session_tabs(tabs)
     except (OSError, TimeoutError, ValueError):
         pass
-    with config.file_lock(config.WARM_TAB_FILE.with_suffix(".lock")):
-        pages, state = cdp_pages(), read_warm_state()
-        if state.get("busy") and winplat.pid_alive(int(state.get("pid") or 0)):
-            return
-        prewarming = _prewarm_in_progress()
-        empty = [p for p in pages if p.get("url") == "about:blank" or _is_blank_gemini_url(str(p.get("url") or ""))]
-        keep = next((p for p in empty if p.get("id") == state.get("target_id")), None)
-        if not keep and len(empty) == len(pages):
-            keep = next((p for p in empty if p.get("url") == "about:blank"), None) or next(iter(empty), None)
-        for tab in empty:
-            tid = str(tab.get("id") or "")
-            if prewarming and _is_blank_gemini_url(str(tab.get("url") or "")):
-                continue
-            if tab is not keep and tid not in protected:
-                close_cdp_target(tid)
+    try:
+        with config.file_lock(config.WARM_TAB_FILE.with_suffix(".lock")):
+            pages, state = cdp_pages(), read_warm_state()
+            if state.get("busy") and winplat.pid_alive(int(state.get("pid") or 0)):
+                return
+            prewarming = _prewarm_in_progress()
+            empty = [p for p in pages if p.get("url") == "about:blank" or _is_blank_gemini_url(str(p.get("url") or ""))]
+            keep = next((p for p in empty if p.get("id") == state.get("target_id")), None)
+            if not keep and len(empty) == len(pages):
+                keep = next((p for p in empty if p.get("url") == "about:blank"), None) or next(iter(empty), None)
+            for tab in empty:
+                tid = str(tab.get("id") or "")
+                if prewarming and _is_blank_gemini_url(str(tab.get("url") or "")):
+                    continue
+                if tab is not keep and tid not in protected:
+                    close_cdp_target(tid)
+    except (OSError, TimeoutError):
+        pass
 
 
 def _prewarm_in_progress() -> bool:

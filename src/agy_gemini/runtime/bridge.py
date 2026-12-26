@@ -359,13 +359,13 @@ def _select_mode(br: Browser, want: str, alias: str | None = None, account: str 
         alias = item.group(1).split()[-1]
     try:
         br.run("click", "@" + item.group(2)) if item else br.run("find", "text", want, "click")
-    except RuntimeError:
+    except RuntimeError as e:
         br.run("press", "Escape", check=False)
         if prior and not prior.get("locked") and not config.mode_is_plan_locked(selected or {}):
             banners = br.eval("(()=>{" + chrome.BANNERS_JS + "return banners;})()", retry=True)
             if isinstance(banners, list) and (limit_msg := extract_limit_message(*banners)):
                 _mark_mode_quota_limited(account, model_id or want, limit_msg)
-                raise UsageLimitError(f"{prior.get('display_name') or want} has reached its Gemini usage limit. {limit_msg}")
+                raise UsageLimitError(f"{prior.get('display_name') or want} has reached its Gemini usage limit. {limit_msg}") from e
         return False, current, False
     try:
         br.wait_fn("!document.querySelector('[role=\"menuitemradio\"]') || !!document.querySelector('[role=\"dialog\"],[role=\"alertdialog\"]')", 2500)
@@ -714,7 +714,7 @@ def _recover_google_verification(
             if live_url and not _is_google_verification_url(live_url) and br.eval(_EDITOR_READY_JS) is True:
                 return True
             is_headless = chrome.running_headless()
-            restored_from_minimized = False
+            restored_headed_window = False
             if is_headless is False and (not live_url or _is_google_verification_url(live_url)):
                 try:
                     br.run("tab", "new", target_url)
@@ -724,7 +724,7 @@ def _recover_google_verification(
                         return True
                 except (RuntimeError, subprocess.SubprocessError):
                     pass
-                restored_from_minimized = True
+                restored_headed_window = True
                 _touch_verify_flag()
                 chrome.restore_window(br.target_id)
                 if not interactive:
@@ -794,9 +794,9 @@ def _recover_google_verification(
 
                 if answer is True:
                     if verify_status == "ready":
-                        if restored_from_minimized:
+                        if restored_headed_window:
                             (config.CACHE_DIR / "verify-visible.flag").unlink(missing_ok=True)
-                            chrome.minimize_window(br.target_id)
+                            chrome.position_window_bottom_left(br.target_id)
                         elif (config.CACHE_DIR / "verify-visible.flag").exists():
                             _touch_verify_flag()
                         return True
@@ -814,9 +814,9 @@ def _recover_google_verification(
                 # Modal timed out with no human response: check Chrome once in case the user solved it directly,
                 # rather than stacking another full verify_wait_seconds polling loop on top of modal_timeout.
                 if _check_verification_state(br, target_url, run_owner=run_owner, allow_new_tab=False) == "ready":
-                    if restored_from_minimized:
+                    if restored_headed_window:
                         (config.CACHE_DIR / "verify-visible.flag").unlink(missing_ok=True)
-                        chrome.minimize_window(br.target_id)
+                        chrome.position_window_bottom_left(br.target_id)
                     elif (config.CACHE_DIR / "verify-visible.flag").exists():
                         _touch_verify_flag()
                     return True
@@ -827,9 +827,9 @@ def _recover_google_verification(
             while time.monotonic() < deadline:
                 cur = br.run("get", "url", check=False)
                 if cur and not _is_google_verification_url(cur) and br.eval(_EDITOR_READY_JS) is True:
-                    if restored_from_minimized:
+                    if restored_headed_window:
                         (config.CACHE_DIR / "verify-visible.flag").unlink(missing_ok=True)
-                        chrome.minimize_window(br.target_id)
+                        chrome.position_window_bottom_left(br.target_id)
                     elif (config.CACHE_DIR / "verify-visible.flag").exists():
                         _touch_verify_flag()
                     _log_progress("Google verification completed — resuming automatically.")
@@ -1651,7 +1651,11 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                     from agy_gemini.runtime import compaction
 
                     is_compact_reply = bool(compaction.extract_summary(reply))
-                no_tools = False if is_compact_reply else bool(no_tools_re().search(reply[:600]))
+                if is_compact_reply:
+                    no_tools = False
+                else:
+                    pat = no_tools_re()
+                    no_tools = bool(pat.search(reply[:4000]) or (len(reply) > 4000 and pat.search(reply[-800:])))
                 if no_tools:
                     log(f"{qid}: model says it has no tools in that chat: {reply[:160]!r}")
                 if reply and not no_tools and not _is_permission_prompt_reply(reply) and (

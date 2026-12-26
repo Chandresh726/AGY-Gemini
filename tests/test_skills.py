@@ -12,6 +12,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401
 from agy_gemini.cli import commands as cli_commands
 from agy_gemini.core import config
 from agy_gemini.mcp import server as mcp_server
@@ -409,6 +410,12 @@ class CLISkillsTests(unittest.TestCase):
             self.assertEqual(len(data), 1)
             self.assertEqual(data[0]["name"], "cli-test")
             self.assertEqual(data[0]["scope"], "project")
+
+    def test_funnel_targets_port_requires_funnel_on(self) -> None:
+        self.assertFalse(cli_commands.funnel_targets_port({"funnel_on": False, "funnel_ports": [8765]}, 8765))
+        self.assertFalse(cli_commands.funnel_targets_port({"funnel_ports": [8765]}, 8765))
+        self.assertTrue(cli_commands.funnel_targets_port({"funnel_on": True, "funnel_ports": [8765]}, 8765))
+        self.assertFalse(cli_commands.funnel_targets_port({"funnel_on": True, "funnel_ports": [9000]}, 8765))
 
 
 if __name__ == "__main__":

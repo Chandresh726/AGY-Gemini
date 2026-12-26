@@ -38,6 +38,7 @@ if IS_WINDOWS:
         ("IsWindowVisible", [wt.HWND], wt.BOOL),
         ("IsIconic", [wt.HWND], wt.BOOL),
         ("ShowWindow", [wt.HWND, ctypes.c_int], wt.BOOL),
+        ("SystemParametersInfoW", [wt.UINT, wt.UINT, ctypes.c_void_p, wt.UINT], wt.BOOL),
     ):
         getattr(_user32, _fn).argtypes = _args
         getattr(_user32, _fn).restype = _res

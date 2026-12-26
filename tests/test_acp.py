@@ -1118,6 +1118,40 @@ class TestACP(unittest.TestCase):
         with mock.patch.object(acp, "send", side_effect=fake_send), mock.patch.object(acp, "_sync_bridge"):
             asyncio.run(flow())
 
+    def test_set_title_preserves_live_session_state(self) -> None:
+        sent: list[dict] = []
+
+        async def fake_send(msg: dict) -> None:
+            sent.append(msg)
+
+        async def flow() -> None:
+            await acp.handle({"id": 1, "method": "session/new", "params": {"cwd": str(self.ws)}})
+            sid = next(m["result"]["sessionId"] for m in sent if m.get("id") == 1)
+            live = acp.sessions[sid]
+            stop_thread = object()
+            stop_abort = object()
+            live.cancelled = True
+            live._stop_sent = True
+            live._stop_thread = stop_thread  # type: ignore[assignment]
+            live._stop_abort = stop_abort  # type: ignore[assignment]
+            live.run_key = "1234-agyg-live"
+
+            await acp.handle({"id": 2, "method": "session/set_title", "params": {"sessionId": sid, "title": "Renamed Mid-Turn"}})
+
+            self.assertIs(acp.sessions[sid], live)
+            self.assertEqual(live.title, "Renamed Mid-Turn")
+            self.assertTrue(live.cancelled)
+            self.assertTrue(live._stop_sent)
+            self.assertIs(live._stop_thread, stop_thread)
+            self.assertIs(live._stop_abort, stop_abort)
+            self.assertEqual(live.run_key, "1234-agyg-live")
+            saved = config.read_json(config.SESS_DIR / f"{sid}.json", None)
+            self.assertIsInstance(saved, dict)
+            self.assertEqual(saved["title"], "Renamed Mid-Turn")
+
+        with mock.patch.object(acp, "send", side_effect=fake_send), mock.patch.object(acp, "_sync_bridge"):
+            asyncio.run(flow())
+
 
 if __name__ == "__main__":
     unittest.main()

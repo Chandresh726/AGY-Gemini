@@ -356,7 +356,7 @@ class TestConfigAndWinplat(unittest.TestCase):
                  mock.patch.object(chrome, "cdp_up", return_value=True), \
                  mock.patch.object(chrome, "minimize_window", return_value=True) as m_min, \
                  mock.patch.object(chrome.winplat, "work_area", return_value=(0, 0, 1920, 1040)), \
-                 mock.patch.object(chrome.winplat, "popen_detached", side_effect=lambda cmd, **kw: launched.append((cmd, kw)) or mock.Mock(pid=1234)):
+                 mock.patch.object(chrome.winplat, "popen_detached", side_effect=lambda cmd, _launched=launched, **kw: _launched.append((cmd, kw)) or mock.Mock(pid=1234)):
                 chrome._launch_browser(visible=vis)
             self.assertEqual(len(launched), 1)
             cmd, kw = launched[0]

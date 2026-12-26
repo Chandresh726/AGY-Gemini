@@ -962,11 +962,11 @@ async def handle(msg: dict) -> None:
                     },
                 },
             })
-            return
+            return None
         if not _initialized:
             if mid is not None:
                 return await reply(error={"code": ACP_INVALID_REQUEST, "message": "connection not initialized; call initialize first"})
-            return
+            return None
         if "sessionId" in p and not valid_sid(p["sessionId"]):
             return await reply(error={"code": ACP_INVALID_PARAMS, "message": "invalid sessionId"})
         if method == "authenticate":
@@ -1115,12 +1115,14 @@ async def handle(msg: dict) -> None:
             if not title:
                 return await reply(error={"code": ACP_INVALID_PARAMS, "message": "title must be a non-empty string"})
             with config.file_lock(config.SESS_DIR / f"{s.id}.meta.lock", timeout=5):
-                if Session.exists(s.id):
-                    prev_mcp, prev_kind, prev_proc = s.mcp_servers, s.client_kind, s.proc
-                    s = sessions[s.id] = Session.load(s.id, s.cwd)
-                    s.mcp_servers, s.client_kind, s.proc = prev_mcp, prev_kind, prev_proc
-                s.title = title
-                s.save()
+                disk = config.read_json(config.SESS_DIR / f"{s.id}.json", None)
+                if isinstance(disk, dict):
+                    disk["title"] = title
+                    config.write_private(config.SESS_DIR / f"{s.id}.json", json.dumps(disk), fsync=False)
+                    s.title = title
+                else:
+                    s.title = title
+                    s.save()
             await reply({})
             await notify(s.id, {"sessionUpdate": "session_info_update", "title": title, "updatedAt": _utc_iso()})
         elif method == "session/set_config_option":

@@ -753,7 +753,7 @@ def is_junction_or_symlink(path: Path | str) -> bool:
 def private_dir(path: Path | str) -> Path:
     p = Path(path)
     p.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if p.is_symlink() or not p.is_dir():
+    if is_junction_or_symlink(p) or not p.is_dir():
         raise OSError(f"{p} is not a plain folder")
     if os.name != "nt":
         try:

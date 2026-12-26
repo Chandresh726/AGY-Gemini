@@ -1289,6 +1289,8 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
         if retained_work:
             await sink.usage_update(compaction.compute_pressure(session))
         await _close_if_needed()
+        if not need_close and session.run_key:
+            await asyncio.to_thread(chrome.release_warm_tab, owner=session.run_key, discard=False)
         return "cancelled", code, err_tail, answer
     if code == 0:
         session.started = True

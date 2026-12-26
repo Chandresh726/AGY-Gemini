@@ -255,7 +255,7 @@ def run(command: str, cwd: str, timeout: float = 120.0, *, allow_network: bool =
     active_rx = [p for p in (extra_rx or ()) if p and os.path.isdir(p)]
     for rx_dir in active_rx:
         grant_rx(rx_dir)
-    sysroot = os.environ.get("SystemRoot", r"C:\Windows")
+    sysroot = os.environ.get("SYSTEMROOT", r"C:\Windows")
     comspec = os.environ.get("COMSPEC", os.path.join(sysroot, "System32", "cmd.exe"))
     if not os.path.isfile(comspec):
         comspec = os.path.join(sysroot, "System32", "cmd.exe")
@@ -328,50 +328,90 @@ def run(command: str, cwd: str, timeout: float = 120.0, *, allow_network: bool =
 
     if not ok:
         raise ctypes.WinError(err)
-    _kernel32.CloseHandle(in_w)
 
-    job = _kernel32.CreateJobObjectW(None, None)
+    job = None
     job_ok = False
-    if job:
-        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        if _kernel32.SetInformationJobObject(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS, ctypes.byref(info), ctypes.sizeof(info)):
-            job_ok = bool(_kernel32.AssignProcessToJobObject(job, pi.hProcess))
-        if not job_ok:
+    exited = False
+    out_r_owned, err_r_owned = True, True
+    threads: list[threading.Thread] = []
+    bufs: dict[str, bytearray] = {"out": bytearray(), "err": bytearray()}
+    truncated: dict[str, bool] = {"out": False, "err": False}
+    buf_lock = threading.Lock()
+    try:
+        _kernel32.CloseHandle(in_w)
+        in_w = None
+
+        job = _kernel32.CreateJobObjectW(None, None)
+        if job:
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if _kernel32.SetInformationJobObject(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS, ctypes.byref(info), ctypes.sizeof(info)):
+                job_ok = bool(_kernel32.AssignProcessToJobObject(job, pi.hProcess))
+            if not job_ok:
+                _kernel32.CloseHandle(job)
+                job = None
+        _kernel32.ResumeThread(pi.hThread)
+
+        def reader(handle, key):
+            chunk, n = ctypes.create_string_buffer(65536), wt.DWORD()
+            try:
+                while _kernel32.ReadFile(handle, chunk, 65536, ctypes.byref(n), None) and n.value:
+                    with buf_lock:
+                        room = MAX_STREAM_BYTES - len(bufs[key])
+                        if room > 0:
+                            bufs[key] += chunk.raw[:min(n.value, room)]
+                        if n.value > room:
+                            truncated[key] = True
+            finally:
+                _kernel32.CloseHandle(handle)
+
+        t_out = threading.Thread(target=reader, args=(out_r, "out"), daemon=True)
+        t_err = threading.Thread(target=reader, args=(err_r, "err"), daemon=True)
+        out_r_owned = False
+        try:
+            t_out.start()
+        except Exception:
+            out_r_owned = True
+            raise
+        threads.append(t_out)
+        err_r_owned = False
+        try:
+            t_err.start()
+        except Exception:
+            err_r_owned = True
+            raise
+        threads.append(t_err)
+
+        timed_out = _kernel32.WaitForSingleObject(pi.hProcess, max(1, int(timeout * 1000))) == WAIT_TIMEOUT
+        if timed_out:
+            _kernel32.TerminateJobObject(job, 1) if job_ok else _kernel32.TerminateProcess(pi.hProcess, 1)
+            _kernel32.WaitForSingleObject(pi.hProcess, 3000)
+        exited = True
+        code = wt.DWORD()
+        if not _kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(code)):
+            code.value = 1
+    finally:
+        if in_w:
+            _kernel32.CloseHandle(in_w)
+        if not exited and not job_ok:
+            _kernel32.TerminateProcess(pi.hProcess, 1)
+            _kernel32.WaitForSingleObject(pi.hProcess, 2000)
+        if job:
             _kernel32.CloseHandle(job)
-            job = None
-    _kernel32.ResumeThread(pi.hThread)
+        for t in threads:
+            t.join(2.0)
+        if out_r_owned:
+            _kernel32.CloseHandle(out_r)
+        if err_r_owned:
+            _kernel32.CloseHandle(err_r)
+        _kernel32.CloseHandle(pi.hProcess)
+        _kernel32.CloseHandle(pi.hThread)
 
-    bufs, truncated = {"out": bytearray(), "err": bytearray()}, {"out": False, "err": False}
-
-    def reader(handle, key):
-        chunk, n = ctypes.create_string_buffer(65536), wt.DWORD()
-        while _kernel32.ReadFile(handle, chunk, 65536, ctypes.byref(n), None) and n.value:
-            room = MAX_STREAM_BYTES - len(bufs[key])
-            if room > 0:
-                bufs[key] += chunk.raw[:min(n.value, room)]
-            if n.value > room:
-                truncated[key] = True
-        _kernel32.CloseHandle(handle)
-
-    threads = [threading.Thread(target=reader, args=(out_r, "out"), daemon=True),
-               threading.Thread(target=reader, args=(err_r, "err"), daemon=True)]
-    for t in threads:
-        t.start()
-
-    timed_out = _kernel32.WaitForSingleObject(pi.hProcess, max(1, int(timeout * 1000))) == WAIT_TIMEOUT
-    if timed_out:
-        _kernel32.TerminateJobObject(job, 1) if job_ok else _kernel32.TerminateProcess(pi.hProcess, 1)
-        _kernel32.WaitForSingleObject(pi.hProcess, 3000)
-    code = wt.DWORD()
-    if not _kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(code)):
-        code.value = 1
-    if job:
-        _kernel32.CloseHandle(job)
-    for t in threads:
-        t.join(2.0)
-    _kernel32.CloseHandle(pi.hProcess)
-    _kernel32.CloseHandle(pi.hThread)
-    out = bufs["out"].decode("utf-8", errors="replace") + ("\n... (output truncated) ..." if truncated["out"] else "")
-    err_txt = bufs["err"].decode("utf-8", errors="replace") + ("\n... (output truncated) ..." if truncated["err"] else "")
+    with buf_lock:
+        out_bytes = bytes(bufs["out"])
+        err_bytes = bytes(bufs["err"])
+        out_trunc = truncated["out"]
+        err_trunc = truncated["err"]
+    out = out_bytes.decode("utf-8", errors="replace") + ("\n... (output truncated) ..." if out_trunc else "")
+    err_txt = err_bytes.decode("utf-8", errors="replace") + ("\n... (output truncated) ..." if err_trunc else "")
     return int(code.value), out, err_txt, timed_out

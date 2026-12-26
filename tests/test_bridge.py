@@ -976,7 +976,7 @@ class TestBridge(unittest.TestCase):
                          mock.patch.object(config, "headless_browser_enabled", return_value=True), \
                          mock.patch.object(client_proxy, "resolve_bridge", return_value={"sid": "agyg-1", "rpc_url": "http://127.0.0.1:9999"}), \
                          mock.patch.object(client_proxy, "confirm_with_client", **confirm_kw), \
-                         mock.patch.object(browser, "running_headless", side_effect=lambda: next(running_states, None)), \
+                         mock.patch.object(browser, "running_headless", side_effect=lambda states=running_states: next(states, None)), \
                          mock.patch.object(browser, "stop_browser") as m_stop, \
                          mock.patch.object(browser, "ensure_browser") as m_ensure, \
                          mock.patch.object(config, "register_active_tab"), \
@@ -2015,6 +2015,72 @@ class TestBridge(unittest.TestCase):
             self.assertIsNone(inbox.read_answer(tmp, "q1"))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_verification_headed_chrome_repositions_without_minimizing(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="agyg-ver-headed-"))
+        try:
+            br = mock.Mock(target_id="tab-headed")
+            br.run.side_effect = [
+                "https://www.google.com/sorry/index",  # initial re-check inside lock
+                "",  # tab new target_url
+                "https://www.google.com/sorry/index",  # _settle_visible_tab still on /sorry
+                "https://gemini.google.com/app",  # polling loop sees cleared
+            ]
+            br.eval.return_value = True
+            with mock.patch.object(config, "CACHE_DIR", tmp), \
+                 mock.patch.object(config, "ACTIVE_TABS_DIR", tmp / "active-tabs"), \
+                 mock.patch.object(config, "auto_open_verify_enabled", return_value=True), \
+                 mock.patch.object(config, "verify_wait_seconds", return_value=30), \
+                 mock.patch.object(browser, "running_headless", return_value=False), \
+                 mock.patch.object(browser, "restore_window", return_value=True) as m_restore, \
+                 mock.patch.object(browser, "position_window_bottom_left", return_value=True) as m_pos, \
+                 mock.patch.object(browser, "minimize_window", return_value=True) as m_min, \
+                 mock.patch.object(config, "register_active_tab"), \
+                 mock.patch.object(bridge.time, "sleep", return_value=None):
+                ok = bridge._recover_google_verification(br, "https://gemini.google.com/app", run_owner="run-h1")
+            self.assertTrue(ok)
+            m_restore.assert_called_once_with("tab-headed")
+            m_pos.assert_called_once_with("tab-headed")
+            m_min.assert_not_called()
+            self.assertFalse((tmp / "verify-visible.flag").exists())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_terminated_mcp_session_detected_beyond_600_chars(self) -> None:
+        for prefix_len in (800, 4500):
+            with self.subTest(prefix_len=prefix_len):
+                tmp = Path(tempfile.mkdtemp(prefix="agy-bridge-mcp-long-"))
+                try:
+                    qdir = tmp / config.STATE_FOLDER / "questions"
+                    qdir.mkdir(parents=True, exist_ok=True)
+                    app_url = "https://gemini.google.com/app/deadmcp55667788"
+                    (qdir / "q1.md").write_text("check thread", encoding="utf-8")
+                    with inbox.lock(tmp):
+                        inbox.write_state(tmp, {
+                            "delivered": [],
+                            "session": {"id": "s1", "chat": app_url, "started": 1000.0, "hb": 1000.0},
+                        })
+                    args = SimpleNamespace(
+                        queue_only=False, timeout=300.0, window=0.0, session_id="agyg-mcp2",
+                        persistent_chat=True, resume_chat=app_url, mode="task", task=True, model="neon", account="",
+                    )
+                    long_reply = ("A" * prefix_len) + "\n\nMCP session with server terminated."
+                    br = mock.Mock(target_id="T1")
+                    br.run.return_value = app_url
+                    br.poll_state.return_value = {
+                        "url": app_url, "allowed": "", "generating": False, "thought": "",
+                        "reply": long_reply,
+                        "status": "", "thoughtCount": 0, "replyCount": 1, "responseCount": 1, "banners": [],
+                    }
+                    t_now = [1070.0]
+                    with mock.patch.object(bridge, "_recent_mcp_activity", return_value=False), \
+                         mock.patch.object(bridge.time, "time", side_effect=lambda tn=t_now: tn[0]), \
+                         mock.patch.object(bridge.time, "sleep", side_effect=lambda s, tn=t_now: tn.__setitem__(0, tn[0] + s)):
+                        with self.assertRaises(bridge.BridgeError):
+                            bridge._poll_until_done(tmp, "q1", "check thread", args, br, False, "own1", "s1", 1000.0, {})
+                    self.assertIsNone(inbox.read_answer(tmp, "q1"))
+                finally:
+                    shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

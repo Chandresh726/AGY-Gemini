@@ -77,15 +77,15 @@ class TestServerMCP(unittest.TestCase):
         env["AGY_GEMINI_SERVER_ENV"] = str(server_env)
         env["PYTHONUTF8"] = "1"
         cls.log_path = cls.tmp / "server.log"
-        cls.log_fh = open(cls.log_path, "wb")
-        cls.proc = subprocess.Popen(
-            [sys.executable, "-m", "agy_gemini.mcp.server"],
-            stdout=cls.log_fh,
-            stderr=cls.log_fh,
-            stdin=subprocess.DEVNULL,
-            env=env,
-            creationflags=winplat.no_window_flags(),
-        )
+        with open(cls.log_path, "wb") as log_fh:
+            cls.proc = subprocess.Popen(
+                [sys.executable, "-m", "agy_gemini.mcp.server"],
+                stdout=log_fh,
+                stderr=log_fh,
+                stdin=subprocess.DEVNULL,
+                env=env,
+                creationflags=winplat.no_window_flags(),
+            )
         cls.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
         deadline = time.monotonic() + 20
@@ -101,7 +101,6 @@ class TestServerMCP(unittest.TestCase):
             time.sleep(0.15)
         log_text = ""
         try:
-            cls.log_fh.flush()
             log_text = cls.log_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             pass
@@ -116,8 +115,6 @@ class TestServerMCP(unittest.TestCase):
                 cls.proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 cls.proc.kill()
-        if getattr(cls, "log_fh", None):
-            cls.log_fh.close()
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     @classmethod
@@ -800,6 +797,132 @@ class TestServerMCP(unittest.TestCase):
             with self.assertRaises(server.ToolError):
                 server.run_command("sleep 10", cwd=str(self.ws), use_client_terminal=True)
         self.assertEqual(calls, ["terminal/create", "terminal/wait_for_exit", "terminal/kill", "terminal/release"])
+
+    def test_delete_file_refuses_symlink_without_deleting_target(self) -> None:
+        from agy_gemini.core import config
+        from agy_gemini.mcp import server
+
+        target = self.ws / "real_target.txt"
+        target.write_text("keep me\n", encoding="utf-8")
+        link = self.ws / "link_to_target.txt"
+        created_real_symlink = False
+        try:
+            os.symlink(target, link)
+            created_real_symlink = True
+        except OSError:
+            link.write_text("fallback\n", encoding="utf-8")
+
+        try:
+            with mock.patch.object(server, "FULL", False), \
+                 mock.patch.object(server, "ROOT", str(self.ws)), \
+                 mock.patch.object(server, "EXTRA_ROOTS", ()), \
+                 mock.patch.object(server, "_request_acp_permission"):
+                if created_real_symlink:
+                    with self.assertRaisesRegex(server.ToolError, "refusing to delete symlink/junction"):
+                        server.delete_file(str(link.name))
+                else:
+                    real_realpath = os.path.realpath
+                    # Simulate a symlink whose realpath resolves to target.
+                    with mock.patch.object(config, "is_junction_or_symlink", side_effect=lambda p: Path(p).name == link.name), \
+                         mock.patch.object(os.path, "realpath", side_effect=lambda p, **kw: str(target) if Path(p).name == link.name else real_realpath(p, **kw)):
+                        with self.assertRaisesRegex(server.ToolError, "refusing to delete symlink/junction"):
+                            server.delete_file(str(link.name))
+            self.assertTrue(target.exists())
+            self.assertEqual(target.read_text(encoding="utf-8"), "keep me\n")
+        finally:
+            if link.exists() or link.is_symlink():
+                link.unlink()
+            if target.exists():
+                target.unlink()
+
+    def test_direct_loopback_guard_blocks_forwarded_headers_on_usage_and_health(self) -> None:
+        from agy_gemini.mcp import server
+
+        class _FakeClient:
+            def __init__(self, host: str) -> None:
+                self.host = host
+
+        class _FakeReq:
+            def __init__(self, host: str, headers: dict[str, str]) -> None:
+                self.client = _FakeClient(host)
+                self.headers = headers
+                self.query_params: dict[str, str] = {}
+
+        fwd_req = _FakeReq("127.0.0.1", {"host": "127.0.0.1:8765", "x-forwarded-for": "203.0.113.9"})
+        self.assertFalse(server._is_direct_loopback(fwd_req))
+        self.assertEqual(asyncio.run(server.usage_endpoint(fwd_req)).status_code, 403)
+        health_fwd = json.loads(asyncio.run(server.health(fwd_req)).body.decode("utf-8"))
+        self.assertNotIn("workspace", health_fwd)
+
+        class _MultiHeaders:
+            def __init__(self, pairs: list[tuple[str, str]]) -> None:
+                self._pairs = pairs
+
+            def items(self):
+                return list(self._pairs)
+
+        dup_fwd_req = _FakeReq("127.0.0.1", _MultiHeaders([("host", "127.0.0.1:8765"), ("x-forwarded-for", "203.0.113.9"), ("x-forwarded-for", "")]))
+        self.assertFalse(server._is_direct_loopback(dup_fwd_req))
+        dup_host_req = _FakeReq("127.0.0.1", _MultiHeaders([("host", "evil.example.com"), ("host", "127.0.0.1:8765")]))
+        self.assertFalse(server._is_direct_loopback(dup_host_req))
+
+        direct_req = _FakeReq("127.0.0.1", {"host": "127.0.0.1:8765"})
+        self.assertTrue(server._is_direct_loopback(direct_req))
+        health_direct = json.loads(asyncio.run(server.health(direct_req)).body.decode("utf-8"))
+        self.assertIn("workspace", health_direct)
+
+    def test_oauth_provider_survives_malformed_record_and_checks_refresh_scopes(self) -> None:
+        from mcp.server.auth.provider import TokenError
+        from agy_gemini.mcp import oauth
+
+        store = self.tmp / "oauth_malformed.json"
+        store.write_text(json.dumps({
+            "clients": {
+                "good-client": {
+                    "client_id": "good-client",
+                    "redirect_uris": ["https://example.com/cb"],
+                    "token_endpoint_auth_method": "none",
+                },
+                "bad-client": {"not_a_valid_field": 123},
+            },
+            "access": {
+                "good-at": {
+                    "token": "good-at",
+                    "client_id": "good-client",
+                    "scopes": ["workspace"],
+                    "expires_at": int(time.time()) + 3600,
+                },
+                "bad-at": "corrupt",
+            },
+            "refresh": {
+                "good-rt": {
+                    "token": "good-rt",
+                    "client_id": "good-client",
+                    "scopes": ["workspace"],
+                    "expires_at": int(time.time()) + 3600,
+                },
+            },
+        }), encoding="utf-8")
+
+        prov = oauth.Provider(store, public_url="https://example.ts.net")
+        self.assertIn("good-client", prov.clients)
+        self.assertNotIn("bad-client", prov.clients)
+        self.assertIn("good-at", prov.access)
+        self.assertNotIn("bad-at", prov.access)
+        self.assertIn("good-rt", prov.refresh)
+
+        client = prov.clients["good-client"]
+        rt = prov.refresh["good-rt"]
+        with self.assertRaises(TokenError):
+            asyncio.run(prov.exchange_refresh_token(client, rt, ["workspace", "admin"]))
+        # Refresh token remains intact after rejected scope escalation
+        self.assertIn("good-rt", prov.refresh)
+        tok = asyncio.run(prov.exchange_refresh_token(client, rt, ["workspace"]))
+        self.assertTrue(tok.access_token)
+        # Reusing the same refresh token must fail with invalid_grant
+        with self.assertRaises(TokenError):
+            asyncio.run(prov.exchange_refresh_token(client, rt, ["workspace"]))
+        self.assertNotIn("good-rt", prov.refresh)
 
 
 if __name__ == "__main__":

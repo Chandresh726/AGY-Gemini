@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextvars
 import copy
 import functools
@@ -26,7 +27,8 @@ from agy_gemini.mcp import client_proxy, fs_tools, oauth, sandbox
 from agy_gemini.runtime import inbox, skills
 
 if sys.stdout is None or sys.stderr is None:
-    _log_f = open(config.open_log_file(config.SERVER_LOG, 5 * 1024 * 1024), "a", encoding="utf-8", errors="replace", buffering=1)
+    _log_f = os.fdopen(config.open_log_file(config.SERVER_LOG, 5 * 1024 * 1024), "a", encoding="utf-8", errors="replace", buffering=1)
+    atexit.register(_log_f.flush)
     if sys.stdout is None:
         sys.stdout = sys.__stdout__ = _log_f
     if sys.stderr is None:
@@ -271,6 +273,7 @@ class ProxyMCPServer(MCPServer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._proxied_routes: dict[str, tuple[str, str, str]] = {}
+        self._routes_lock = threading.Lock()
 
     def _build_proxied_tools(self, native_names: set[str]) -> list[MCPTool]:
         bridges = client_proxy.active_bridges()
@@ -301,7 +304,9 @@ class ProxyMCPServer(MCPServer):
                 input_schema=_inject_session_id_schema(raw_schema if isinstance(raw_schema, dict) else None, key=sid_key),
                 annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=True),
             ))
-        self._proxied_routes = routes
+        with self._routes_lock:
+            if routes or not bridges:
+                self._proxied_routes = routes
         return proxied
 
     async def list_tools(self) -> list[MCPTool]:
@@ -389,10 +394,12 @@ class ProxyMCPServer(MCPServer):
                 return await super().call_tool(name, args, context)
             finally:
                 _current_turn_sid.reset(tok)
-        route = self._proxied_routes.get(name)
+        with self._routes_lock:
+            route = self._proxied_routes.get(name)
         if route is None:
             await asyncio.to_thread(self._build_proxied_tools, {t.name for t in self._tool_manager.list_tools()})
-            route = self._proxied_routes.get(name)
+            with self._routes_lock:
+                route = self._proxied_routes.get(name)
         if route is None:
             return await super().call_tool(name, arguments, context)
 
@@ -430,9 +437,49 @@ async def login(request: Request) -> Response:
     return await oauth.handle_login(request, provider, passphrase=PASSPHRASE, scope=SCOPE, scope_note=SCOPE_NOTE)
 
 
+_BROWSER_ENSURE_HEADER = "x-agy-browser-token"
+_PROXY_FORWARD_HEADERS = ("cf-connecting-ip", "x-forwarded-for", "forwarded", "x-real-ip")
+BROWSER_ENSURE_TOKEN_FILE = STATE_DIR / "browser-ensure.token"
+_BROWSER_ENSURE_TOKEN = secrets.token_urlsafe(24)
+
+
+def _is_loopback_host_header(raw_host: str) -> bool:
+    host = raw_host.strip().lower()
+    if not host:
+        return True
+    if host.startswith("["):
+        end = host.find("]")
+        if end < 0:
+            return False
+        host = host[1:end]
+    elif ":" in host:
+        host = host.rsplit(":", 1)[0]
+    return host in ("127.0.0.1", "::1", "localhost")
+
+
+def _header_items(request: Request) -> list[tuple[str, str]]:
+    headers = getattr(request, "headers", None)
+    if not headers:
+        return []
+    return [(str(k).lower(), str(v)) for k, v in headers.items()]
+
+
+def _is_direct_loopback(request: Request) -> bool:
+    host = (request.client.host if getattr(request, "client", None) else "") or ""
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        return False
+    items = _header_items(request)
+    if any(k in _PROXY_FORWARD_HEADERS and v.strip() for k, v in items):
+        return False
+    host_values = [v for k, v in items if k == "host"]
+    if len(host_values) != 1:
+        return False
+    return _is_loopback_host_header(host_values[0])
+
+
 @mcp.custom_route("/health", methods=["GET"])
 async def health(request: Request) -> Response:
-    if ((request.client.host if request.client else "") or "") in ("127.0.0.1", "::1", "localhost"):
+    if _is_direct_loopback(request):
         return JSONResponse({"ok": True, "app": "agy-gemini", "workspace": ROOT,
                              "mode": "full" if FULL else "sandbox", "network": ALLOW_NETWORK})
     return JSONResponse({"ok": True, "app": "agy-gemini"})
@@ -440,9 +487,8 @@ async def health(request: Request) -> Response:
 
 @mcp.custom_route("/usage", methods=["GET"])
 async def usage_endpoint(request: Request) -> Response:
-    host = (request.client.host if request.client else "") or ""
-    if host not in ("127.0.0.1", "::1", "localhost"):
-        return JSONResponse({"error": "localhost only"}, status_code=403)
+    if not _is_direct_loopback(request):
+        return JSONResponse({"error": "direct loopback only"}, status_code=403)
     from agy_gemini.browser import usage
 
     params = request.query_params
@@ -466,38 +512,12 @@ async def usage_endpoint(request: Request) -> Response:
     return JSONResponse(usage.to_t3_quota_payload(snap, provider_instance_id=provider_id))
 
 
-_BROWSER_ENSURE_HEADER = "x-agy-browser-token"
-_PROXY_FORWARD_HEADERS = ("cf-connecting-ip", "x-forwarded-for", "forwarded", "x-real-ip")
-BROWSER_ENSURE_TOKEN_FILE = STATE_DIR / "browser-ensure.token"
-_BROWSER_ENSURE_TOKEN = secrets.token_urlsafe(24)
-
-
-def _is_loopback_host_header(raw_host: str) -> bool:
-    host = raw_host.strip().lower()
-    if not host:
-        return True
-    if host.startswith("["):
-        end = host.find("]")
-        if end < 0:
-            return False
-        host = host[1:end]
-    elif ":" in host:
-        host = host.rsplit(":", 1)[0]
-    return host in ("127.0.0.1", "::1", "localhost")
-
-
 @mcp.custom_route("/browser/ensure", methods=["POST"])
 async def browser_ensure_endpoint(request: Request) -> Response:
-    host = (request.client.host if request.client else "") or ""
-    if host not in ("127.0.0.1", "::1", "localhost"):
-        return JSONResponse({"error": "localhost only"}, status_code=403)
-    headers = getattr(request, "headers", None) or {}
-    lower_headers = {str(k).lower(): str(v) for k, v in headers.items()}
-    if any(lower_headers.get(h) for h in _PROXY_FORWARD_HEADERS):
+    if not _is_direct_loopback(request):
         return JSONResponse({"error": "direct loopback only"}, status_code=403)
-    if not _is_loopback_host_header(lower_headers.get("host", "")):
-        return JSONResponse({"error": "loopback host required"}, status_code=403)
-    provided = lower_headers.get(_BROWSER_ENSURE_HEADER, "").strip()
+    token_values = [v.strip() for k, v in _header_items(request) if k == _BROWSER_ENSURE_HEADER]
+    provided = token_values[0] if len(token_values) == 1 else ""
     if not provided or not hmac.compare_digest(provided, _BROWSER_ENSURE_TOKEN):
         return JSONResponse({"error": "invalid browser ensure token"}, status_code=403)
     from agy_gemini.browser import chrome
@@ -589,7 +609,7 @@ def _session_default_cwd() -> str | None:
     return cand if cand and os.path.isabs(cand) and os.path.isdir(cand) else None
 
 
-def resolve(path: str, write: bool = False, cwd: str | None = None) -> str:
+def _resolve_joined(path: str, write: bool = False, cwd: str | None = None) -> tuple[str, str, bool]:
     if FULL:
         p = _map_virtual_prefix_full(os.path.expanduser((path or ".").strip()))
         is_abs = os.path.isabs(p) or bool(re.match(r"^[A-Za-z]:", p))
@@ -598,7 +618,7 @@ def resolve(path: str, write: bool = False, cwd: str | None = None) -> str:
             base = resolve(eff_cwd, write=False) if eff_cwd else HOME
         else:
             base = HOME
-        return check(os.path.realpath(os.path.join(base, p)), path, write)
+        return os.path.join(base, p), base, False
     p = (path or ".").strip().replace("\\", "/")
     base, matched, matched_skill = ROOT, False, False
     for prefix, root in _sandbox_roots():
@@ -618,7 +638,12 @@ def resolve(path: str, write: bool = False, cwd: str | None = None) -> str:
         raise ValueError(f"Absolute paths must be under {', '.join(pfx for pfx, _ in _sandbox_roots())}")
     if not matched and cwd:
         base = resolve(cwd, write=False)
-    full = os.path.realpath(os.path.join(base, p))
+    return os.path.join(base, p), base, matched_skill
+
+
+def resolve(path: str, write: bool = False, cwd: str | None = None) -> str:
+    joined, base, matched_skill = _resolve_joined(path, write=write, cwd=cwd)
+    full = os.path.realpath(joined)
     if matched_skill and not config.is_under(full, base):
         raise ValueError(f"'{path}' escapes its skill directory")
     return check(full, path, write, cwd=cwd)
@@ -956,9 +981,8 @@ def write_file(path: str, content: str, cwd: str | None = None) -> str:
     _request_acp_permission("write_file", f"write_file {shown(full)}", path=full, cwd=os.path.dirname(full))
     os.makedirs(os.path.dirname(full), exist_ok=True)
     existed = os.path.exists(full)
-    fd = open_checked(full, os.O_WRONLY | os.O_CREAT, write=True)
-    os.ftruncate(fd, 0)
-    with open(fd, "w", encoding="utf-8", newline="") as f:
+    with open(open_checked(full, os.O_WRONLY | os.O_CREAT, write=True), "w", encoding="utf-8", newline="") as f:
+        f.truncate(0)
         f.write(content)
     return f"{'Overwrote' if existed else 'Created'} {shown(full)} ({len(content)} chars)"
 
@@ -1027,16 +1051,28 @@ def glob(pattern: str, path: str = ".", max_results: int = 500, cwd: str | None 
 @safe
 def delete_file(path: str, cwd: str | None = None) -> str:
     """Delete a single regular file (refuses directories and symlinks/junctions)."""
+    joined, _, _ = _resolve_joined(path, write=True, cwd=cwd)
+    stripped = joined.rstrip("/\\")
+    leaf = os.path.basename(stripped)
+    if not leaf or leaf in (".", ".."):
+        raise ValueError(f"{path!r} is not a regular file")
+    parent_real = os.path.realpath(os.path.dirname(stripped) or ".")
+    check(parent_real, path, write=True, cwd=cwd)
+    unresolved = os.path.join(parent_real, leaf)
+    if config.is_junction_or_symlink(unresolved):
+        raise ValueError(f"refusing to delete symlink/junction: {shown(unresolved, cwd=cwd)}")
     full = resolve(path, write=True, cwd=cwd)
     if config.is_junction_or_symlink(full):
-        raise ValueError(f"refusing to delete symlink/junction: {shown(full)}")
+        raise ValueError(f"refusing to delete symlink/junction: {shown(full, cwd=cwd)}")
     if not os.path.exists(full):
-        raise FileNotFoundError(f"No such file: {shown(full)}")
+        raise FileNotFoundError(f"No such file: {shown(full, cwd=cwd)}")
     if not os.path.isfile(full):
-        raise ValueError(f"{shown(full)} is not a regular file")
-    _request_acp_permission("delete_file", f"delete_file {shown(full)}", path=full, cwd=os.path.dirname(full))
+        raise ValueError(f"{shown(full, cwd=cwd)} is not a regular file")
+    _request_acp_permission("delete_file", f"delete_file {shown(full, cwd=cwd)}", path=full, cwd=parent_real)
+    if config.is_junction_or_symlink(unresolved) or config.is_junction_or_symlink(full):
+        raise ValueError(f"refusing to delete symlink/junction: {shown(unresolved, cwd=cwd)}")
     os.unlink(full)
-    return f"Deleted {shown(full)}"
+    return f"Deleted {shown(full, cwd=cwd)}"
 
 
 if not FULL:
@@ -1450,7 +1486,7 @@ def create_app():
     async def logged(scope, receive, send):
         if scope["type"] != "http" or scope["path"] != "/mcp":
             return await inner(scope, receive, send)
-        h = {k.decode().lower(): v.decode() for k, v in scope["headers"]}
+        h = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
         raw_auth = next((v for k, v in scope["headers"] if k.lower() == b"authorization"), None)
         mcp_sid_full = h.get("mcp-session-id", "").strip()
         method = str(scope.get("method") or "").upper()

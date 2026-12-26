@@ -263,7 +263,7 @@ class TestCDPClient(unittest.TestCase):
             captured: list[str] = []
             br = browser.Browser(session="test-js-check")
             with mock.patch.object(browser.config, "auto_allow_all", return_value=prefer_all), \
-                 mock.patch.object(br, "eval", side_effect=lambda js, **kw: captured.append(js) or {}):
+                 mock.patch.object(br, "eval", side_effect=lambda js, _cap=captured, **kw: _cap.append(js) or {}):
                 br.poll_state()
             self.assertEqual(len(captured), 1)
             scripts.append((f"poll_state(prefer_all={prefer_all})", captured[0]))
@@ -765,6 +765,49 @@ console.log(JSON.stringify({ allowed, clicked }));
                 self.assertEqual(n, 1)
                 m_create.assert_called_once()
                 self.assertEqual(events, ["create_blank", "close:T1"])
+
+    def test_banners_js_standalone_eval_without_generating(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found on PATH")
+        harness = (
+            'const el = { closest: () => null, getBoundingClientRect: () => ({ width: 100, height: 24 }), innerText: "Usage limit reached" };'
+            'globalThis.document = { querySelectorAll: () => [el] };'
+            'globalThis.getComputedStyle = () => ({ visibility: "visible", display: "block" });'
+            'const res1 = (()=>{' + browser.BANNERS_JS + 'return banners;})();'
+            'const res2 = (()=>{const generating = true;' + browser.BANNERS_JS + 'return banners;})();'
+            'console.log(JSON.stringify({ res1, res2 }));'
+        )
+        r = subprocess.run([node, "-e", harness], capture_output=True, text=True, timeout=10)
+        self.assertEqual(r.returncode, 0, f"BANNERS_JS runtime error:\n{r.stderr}")
+        out = json.loads(r.stdout.strip())
+        self.assertEqual(out["res1"], ["Usage limit reached"])
+        self.assertEqual(out["res2"], [])
+
+    def test_close_cdp_target_opens_blank_anchor_before_closing_last_tab(self) -> None:
+        events: list[str] = []
+        with mock.patch.object(browser, "cdp_pages", return_value=[{"id": "T1", "url": "https://gemini.google.com/app"}]), \
+             mock.patch.object(cdp, "create_tab", side_effect=lambda port, url, **kw: events.append(f"create:{url}") or ("T-BLANK", "ws://127.0.0.1/b")) as m_create, \
+             mock.patch.object(cdp, "close_tab", side_effect=lambda port, tid, **kw: events.append(f"close:{tid}") or True):
+            self.assertTrue(browser.close_cdp_target("T1", port=9444))
+            m_create.assert_called_once()
+            self.assertEqual(events, ["create:about:blank", "close:T1"])
+
+        # If creating the anchor tab fails, refuse to close the last tab and return False.
+        with mock.patch.object(browser, "cdp_pages", return_value=[{"id": "T1", "url": "https://gemini.google.com/app"}]), \
+             mock.patch.object(cdp, "create_tab", side_effect=cdp.CDPError("boom")), \
+             mock.patch.object(cdp, "close_tab") as m_close:
+            self.assertFalse(browser.close_cdp_target("T1", port=9444))
+            m_close.assert_not_called()
+
+        # Browser.close(close_target=True) routes through close_cdp_target.
+        br = browser.Browser(session="test-safe-close")
+        br.target_id = "T1"
+        br._cdp = mock.Mock(target_id="T1")
+        with mock.patch.object(browser, "close_cdp_target", return_value=True) as m_safe_close:
+            br.close(close_target=True)
+        m_safe_close.assert_called_once_with("T1", br.port)
+        self.assertEqual(br.target_id, "")
 
 
 if __name__ == "__main__":

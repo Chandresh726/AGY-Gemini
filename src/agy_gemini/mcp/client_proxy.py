@@ -32,6 +32,8 @@ _STDIO_POOL: dict[str, "_StdioSession"] = {}
 _STDIO_POOL_TTL_S = 300.0
 _STDIO_POOL_LOCK = threading.Lock()
 _BRIDGES_CACHE: tuple[str, int, int, float, dict[str, dict[str, Any]]] | None = None
+_BRIDGES_CACHE_GEN = 0
+_BRIDGES_CACHE_LOCK = threading.Lock()
 _BRIDGES_PID_TTL_S = 2.0
 
 _MCP_INIT_MSG = {
@@ -56,7 +58,7 @@ def register_bridge(
     client_capabilities: dict[str, Any] | None = None, mcp_servers: list[dict[str, Any]] | None = None,
     rpc_url: str = "", rpc_token: str = "",
 ) -> None:
-    global _BRIDGES_CACHE
+    global _BRIDGES_CACHE, _BRIDGES_CACHE_GEN
     if not sid:
         return
     with config.file_lock(BRIDGES_LOCK):
@@ -68,11 +70,13 @@ def register_bridge(
             "updated": time.time(),
         }
         config.write_private(BRIDGES_FILE, json.dumps(data), fsync=False)
-        _BRIDGES_CACHE = None
+        with _BRIDGES_CACHE_LOCK:
+            _BRIDGES_CACHE = None
+            _BRIDGES_CACHE_GEN += 1
 
 
 def unregister_bridge(sid: str) -> None:
-    global _BRIDGES_CACHE
+    global _BRIDGES_CACHE, _BRIDGES_CACHE_GEN
     if not sid:
         return
     try:
@@ -87,23 +91,33 @@ def unregister_bridge(sid: str) -> None:
             if sid in data:
                 data.pop(sid, None)
                 config.write_private(BRIDGES_FILE, json.dumps(data), fsync=False)
-                _BRIDGES_CACHE = None
+                with _BRIDGES_CACHE_LOCK:
+                    _BRIDGES_CACHE = None
+                    _BRIDGES_CACHE_GEN += 1
     except OSError:
         pass
 
 
 def active_bridges() -> dict[str, dict[str, Any]]:
-    global _BRIDGES_CACHE
+    global _BRIDGES_CACHE, _BRIDGES_CACHE_GEN
+    with _BRIDGES_CACHE_LOCK:
+        gen = _BRIDGES_CACHE_GEN
     try:
         st = BRIDGES_FILE.stat()
     except OSError:
-        _BRIDGES_CACHE = None
+        with _BRIDGES_CACHE_LOCK:
+            _BRIDGES_CACHE = None
+            _BRIDGES_CACHE_GEN += 1
         return {}
-    now, key_path, cached = time.monotonic(), str(BRIDGES_FILE), _BRIDGES_CACHE
+    now, key_path = time.monotonic(), str(BRIDGES_FILE)
+    with _BRIDGES_CACHE_LOCK:
+        cached = _BRIDGES_CACHE
     if cached and cached[0] == key_path and cached[1] == st.st_mtime_ns and cached[2] == st.st_size and (now - cached[3]) < _BRIDGES_PID_TTL_S:
         return dict(cached[4])
     alive = _prune_dead(_read_raw_bridges())
-    _BRIDGES_CACHE = (key_path, st.st_mtime_ns, st.st_size, now, alive)
+    with _BRIDGES_CACHE_LOCK:
+        if _BRIDGES_CACHE_GEN == gen:
+            _BRIDGES_CACHE = (key_path, st.st_mtime_ns, st.st_size, now, alive)
     return dict(alive)
 
 
@@ -176,11 +190,13 @@ def _http_post_raw(url: str, headers: dict[str, str], payload: dict[str, Any], t
         raise RuntimeError(f"{label} error: {e.reason}") from e
 
 
-def _parse_mcp_http_body(body: str, content_type: str) -> dict[str, Any]:
+def _parse_mcp_http_body(body: str, content_type: str, *, request_id: Any = None) -> dict[str, Any]:
     text = (body or "").strip()
     if not text:
         return {}
     if "text/event-stream" in (content_type or "").lower() or text.startswith(("event:", "data:")):
+        id_match: dict[str, Any] | None = None
+        rpc_resp: dict[str, Any] | None = None
         last: dict[str, Any] = {}
         for line in text.splitlines():
             if line.startswith("data:"):
@@ -189,8 +205,21 @@ def _parse_mcp_http_body(body: str, content_type: str) -> dict[str, Any]:
                     try:
                         if isinstance(parsed := json.loads(payload), dict):
                             last = parsed
+                            if (
+                                request_id is not None
+                                and type(parsed.get("id")) is type(request_id)
+                                and parsed.get("id") == request_id
+                                and ("result" in parsed or "error" in parsed)
+                            ):
+                                id_match = parsed
+                            elif "result" in parsed or "error" in parsed:
+                                rpc_resp = parsed
                     except ValueError:
                         pass
+        if id_match is not None:
+            return id_match
+        if rpc_resp is not None:
+            return rpc_resp
         if last:
             return last
     try:
@@ -203,7 +232,7 @@ def _parse_mcp_http_body(body: str, content_type: str) -> dict[str, Any]:
 def _http_post_jsonrpc(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float) -> tuple[dict[str, Any], str]:
     req_headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", **headers}
     body, ct, sid = _http_post_raw(url, req_headers, payload, timeout, f"MCP ({url})")
-    return _parse_mcp_http_body(body, ct), sid
+    return _parse_mcp_http_body(body, ct, request_id=payload.get("id")), sid
 
 
 def _http_session_key(url: str, base_headers: dict[str, str]) -> tuple[str, tuple[tuple[str, str], ...]]:
@@ -408,14 +437,24 @@ class _StdioSession:
 
 def _cleanup_stdio_pool(*, force: bool = False) -> None:
     now = time.monotonic()
-    stale: list[_StdioSession] = []
+    stale: list[tuple[_StdioSession, bool]] = []
     with _STDIO_POOL_LOCK:
         for key in list(_STDIO_POOL):
             sess = _STDIO_POOL[key]
             if force or not sess.is_alive() or (now - sess.last_used) > _STDIO_POOL_TTL_S:
-                stale.append(_STDIO_POOL.pop(key))
-    for sess in stale:
-        sess.close()
+                locked = sess.lock.acquire(blocking=False)
+                if not locked and not force:
+                    continue
+                if force or not sess.is_alive() or (now - sess.last_used) > _STDIO_POOL_TTL_S:
+                    stale.append((_STDIO_POOL.pop(key), locked))
+                elif locked:
+                    sess.lock.release()
+    for sess, locked in stale:
+        try:
+            sess.close()
+        finally:
+            if locked:
+                sess.lock.release()
 
 
 atexit.register(_cleanup_stdio_pool, force=True)

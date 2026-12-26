@@ -27,7 +27,7 @@ flowchart LR
 - **ACP + CLI** — Use interactively from any ACP-compatible editor (`agy-gemini acp`, with ready-made snippets for generic ACP, T3 Code, and Zed) or directly in your terminal (`agy-gemini ask`).
 - **Dynamic model discovery** — Reads available models live from your Gemini web UI picker instead of hardcoding model tiers.
 - **Local MCP server** — Streamable HTTP server with OAuth 2.1 + PKCE, file/search/shell tools, structured `submit_answer` delivery, and optional **Windows AppContainer** sandboxing (`ACCESS=sandbox` or `ACCESS=full`).
-- **Session & browser lifecycle** — Headless Chromium by default, optional warm tab preloading, persistent per-session conversations, automatic background cleanup of retired Gemini web chats, and automatic visible-browser recovery if Google verification appears.
+- **Session & browser lifecycle** — Headed bottom-left non-focus-stealing Chromium by default (`AGY_GEMINI_HEADLESS=0`; opt-in headless via `AGY_GEMINI_HEADLESS=1`), optional warm tab preloading, persistent per-session conversations, automatic background cleanup of retired Gemini web chats, and automatic visible-browser recovery if Google verification appears.
 
 ## Quick Start
 

@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import html
 import json
+import logging
 import secrets
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -24,8 +26,9 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from agy_gemini.core import config
 
+_LOG = logging.getLogger(__name__)
 FAIL_WINDOW, FAIL_LIMIT = 900, 10
-MAX_CLIENTS, MAX_PENDING = 100, 100
+MAX_CLIENTS, MAX_PENDING, MAX_CODES = 100, 100, 100
 
 LOGIN_PAGE = """<!doctype html><meta name=viewport content="width=device-width,initial-scale=1">
 <title>Authorize AGY-Gemini</title>
@@ -69,32 +72,45 @@ class Provider:
         self.pending: dict[str, tuple[str, AuthorizationParams, float]] = {}
         self.failures: dict[str, int] = {}
         self.failed_at: list[float] = []
+        self._lock = threading.Lock()
         data = config.read_json(path, None)
         if isinstance(data, dict):
-            try:
-                for attr, model in _STORE_MODELS:
-                    setattr(self, attr, {k: model.model_validate(v) for k, v in data[attr].items()})
-            except (ValueError, KeyError, TypeError):
-                pass
+            for attr, model in _STORE_MODELS:
+                raw_map = data.get(attr)
+                if not isinstance(raw_map, dict):
+                    continue
+                loaded = {}
+                for k, v in raw_map.items():
+                    try:
+                        loaded[k] = model.model_validate(v)
+                    except (ValueError, KeyError, TypeError) as exc:
+                        _LOG.warning("Skipping malformed OAuth %s entry %r: %s", attr, k, exc)
+                setattr(self, attr, loaded)
 
-    def _save(self) -> None:
+    def _save_locked(self) -> None:
         now = time.time()
         self.access = {k: v for k, v in self.access.items() if not v.expires_at or v.expires_at > now}
         self.refresh = {k: v for k, v in self.refresh.items() if not v.expires_at or v.expires_at > now}
         payload = {attr: {k: v.model_dump(mode="json") for k, v in getattr(self, attr).items()} for attr, _ in _STORE_MODELS}
         config.write_private(self.path, json.dumps(payload))
 
+    def _save(self) -> None:
+        with self._lock:
+            self._save_locked()
+
     async def get_client(self, client_id: str):
-        return self.clients.get(client_id)
+        with self._lock:
+            return self.clients.get(client_id)
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
-        if len(self.clients) >= MAX_CLIENTS:
-            live = {t.client_id for t in (*self.access.values(), *self.refresh.values())}
-            idle = sorted((c for c in self.clients if c not in live), key=lambda c: self.clients[c].client_id_issued_at or 0)
-            for cid in idle[: len(self.clients) - MAX_CLIENTS + 1]:
-                del self.clients[cid]
-        self.clients[client_info.client_id] = client_info
-        self._save()
+        with self._lock:
+            if len(self.clients) >= MAX_CLIENTS:
+                live = {t.client_id for t in (*self.access.values(), *self.refresh.values())}
+                idle = sorted((c for c in self.clients if c not in live), key=lambda c: self.clients[c].client_id_issued_at or 0)
+                for cid in idle[: len(self.clients) - MAX_CLIENTS + 1]:
+                    del self.clients[cid]
+            self.clients[client_info.client_id] = client_info
+            self._save_locked()
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         now = time.time()
@@ -113,15 +129,19 @@ class Provider:
         code = self.codes.get(authorization_code)
         return code if code and code.client_id == client.client_id and code.expires_at > time.time() else None
 
-    def _issue(self, client_id: str, scopes: list[str], resource: str | None) -> OAuthToken:
+    def _issue_locked(self, client_id: str, scopes: list[str], resource: str | None) -> OAuthToken:
         now = int(time.time())
         at, rt = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         self.access[at] = AccessToken(token=at, client_id=client_id, scopes=scopes,
                                       expires_at=now + self.access_ttl, resource=resource, subject="owner")
         self.refresh[rt] = RefreshToken(token=rt, client_id=client_id, scopes=scopes,
                                         expires_at=now + self.refresh_ttl, resource=resource, subject="owner")
-        self._save()
+        self._save_locked()
         return OAuthToken(access_token=at, expires_in=self.access_ttl, scope=" ".join(scopes), refresh_token=rt)
+
+    def _issue(self, client_id: str, scopes: list[str], resource: str | None) -> OAuthToken:
+        with self._lock:
+            return self._issue_locked(client_id, scopes, resource)
 
     async def exchange_authorization_code(self, client, authorization_code: AuthorizationCode) -> OAuthToken:
         if self.codes.pop(authorization_code.code, None) is None:
@@ -129,21 +149,28 @@ class Provider:
         return self._issue(client.client_id, authorization_code.scopes, authorization_code.resource)
 
     async def load_refresh_token(self, client, refresh_token: str):
-        rt = self.refresh.get(refresh_token)
+        with self._lock:
+            rt = self.refresh.get(refresh_token)
         return rt if rt and rt.client_id == client.client_id and (not rt.expires_at or rt.expires_at > time.time()) else None
 
     async def exchange_refresh_token(self, client, refresh_token: RefreshToken, scopes: list[str]) -> OAuthToken:
-        self.refresh.pop(refresh_token.token, None)
-        return self._issue(client.client_id, scopes or refresh_token.scopes, refresh_token.resource)
+        if scopes and not set(scopes).issubset(set(refresh_token.scopes)):
+            raise TokenError("invalid_scope", "requested scopes exceed refresh token grant")
+        with self._lock:
+            if self.refresh.pop(refresh_token.token, None) is None:
+                raise TokenError("invalid_grant", "refresh token already used")
+            return self._issue_locked(client.client_id, scopes or refresh_token.scopes, refresh_token.resource)
 
     async def load_access_token(self, token: str):
-        at = self.access.get(token)
+        with self._lock:
+            at = self.access.get(token)
         return at if at and (not at.expires_at or at.expires_at > time.time()) else None
 
     async def revoke_token(self, token) -> None:
-        self.access.pop(token.token, None)
-        self.refresh.pop(token.token, None)
-        self._save()
+        with self._lock:
+            self.access.pop(token.token, None)
+            self.refresh.pop(token.token, None)
+            self._save_locked()
 
 
 def render_login_page(provider: Provider, req: str, scope_note: str, error: str = "", status: int = 200) -> HTMLResponse:
@@ -177,9 +204,11 @@ async def handle_login(request: Request, provider: Provider, *, passphrase: str,
         return HTMLResponse(f"Too many failed attempts. Login is locked for about {wait} more minutes.", 429)
     if not secrets.compare_digest(str(form.get("passphrase", "")), passphrase):
         provider.failed_at.append(now)
-        provider.failures[req] = provider.failures.get(req, 0) + 1
-        if provider.failures[req] >= 5:
+        attempts = provider.failures.get(req, 0) + 1
+        provider.failures[req] = attempts
+        if attempts >= 5:
             provider.pending.pop(req, None)
+            provider.failures.pop(req, None)
             return HTMLResponse("Too many attempts. Start again from your chat app.", 403)
         await asyncio.sleep(1)
         if req not in provider.pending:
@@ -189,6 +218,8 @@ async def handle_login(request: Request, provider: Provider, *, passphrase: str,
     provider.pending.pop(req, None)
     provider.failures.pop(req, None)
     provider.codes = {k: v for k, v in provider.codes.items() if v.expires_at > now}
+    while len(provider.codes) >= MAX_CODES:
+        provider.codes.pop(next(iter(provider.codes)), None)
     code = secrets.token_urlsafe(32)
     provider.codes[code] = AuthorizationCode(
         code=code, scopes=params.scopes or [scope], expires_at=time.time() + 300, client_id=client_id,

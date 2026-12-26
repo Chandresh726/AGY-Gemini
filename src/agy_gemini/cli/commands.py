@@ -52,28 +52,26 @@ def self_command() -> str:
 
 def _follow_file(path: Path) -> int:
     try:
-        f = open(path, "rb")
-        try:
-            f.seek(0, os.SEEK_END)
-            pos = f.tell()
-            while True:
-                chunk = f.read()
-                if chunk:
-                    pos += len(chunk)
-                    sys.stdout.write(chunk.decode("utf-8", errors="replace"))
-                    sys.stdout.flush()
-                else:
-                    try:
-                        if os.stat(path).st_size < pos:
-                            f.close()
-                            f = open(path, "rb")
-                            pos = 0
-                            continue
-                    except OSError:
-                        pass
-                time.sleep(0.3)
-        finally:
-            f.close()
+        seek_end = True
+        while True:
+            with open(path, "rb") as f:
+                if seek_end:
+                    f.seek(0, os.SEEK_END)
+                    seek_end = False
+                pos = f.tell()
+                while True:
+                    chunk = f.read()
+                    if chunk:
+                        pos += len(chunk)
+                        sys.stdout.write(chunk.decode("utf-8", errors="replace"))
+                        sys.stdout.flush()
+                    else:
+                        try:
+                            if os.stat(path).st_size < pos:
+                                break
+                        except OSError:
+                            pass
+                    time.sleep(0.3)
     except KeyboardInterrupt:
         print()
         return 130
@@ -608,7 +606,7 @@ def tailscale_exe() -> str | None:
 
 def tailscale_status() -> dict[str, Any]:
     out: dict[str, Any] = {"exe": tailscale_exe(), "backend": "not installed", "dns_name": "",
-                           "funnel_ports": [], "funnel_rules": [], "serve_error": None}
+                           "funnel_on": False, "funnel_ports": [], "funnel_rules": [], "serve_error": None}
     ts = out["exe"]
     if not ts:
         return out
@@ -637,7 +635,7 @@ def tailscale_status() -> dict[str, Any]:
 
 
 def funnel_targets_port(ts: dict[str, Any], port: int) -> bool:
-    return int(port) in (ts.get("funnel_ports") or [])
+    return bool(ts.get("funnel_on")) and int(port) in (ts.get("funnel_ports") or [])
 
 
 def cmd_tunnel(argv: list[str]) -> int:

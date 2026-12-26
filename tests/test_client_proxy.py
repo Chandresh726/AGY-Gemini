@@ -763,6 +763,19 @@ class TestClientIntegration(unittest.TestCase):
         self.assertEqual(title, "[cloudflare] docs")
         self.assertEqual(locs, [{"path": "C:/tmp/doc.md"}])
 
+    def test_sse_trailing_notification_does_not_drop_jsonrpc_result(self) -> None:
+        sse_body = (
+            'event: message\n'
+            'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}\n\n'
+            'event: message\n'
+            'data: {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo"}]}}\n\n'
+            'event: message\n'
+            'data: {"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"done"}}\n\n'
+        )
+        parsed = client_mcp._parse_mcp_http_body(sse_body, "text/event-stream", request_id=2)
+        self.assertEqual(parsed.get("id"), 2)
+        self.assertEqual(parsed.get("result"), {"tools": [{"name": "echo"}]})
+
 
 if __name__ == "__main__":
     unittest.main()

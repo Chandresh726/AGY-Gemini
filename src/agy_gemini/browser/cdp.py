@@ -154,12 +154,14 @@ def find_target_ws(port: int, target_id: str, timeout: float = 5.0) -> str | Non
     return None
 
 
-def close_tab(port: int, target_id: str, timeout: float = 3.0) -> None:
-    if target_id:
-        try:
-            cdp_http(port, f"/json/close/{target_id}", timeout=timeout)
-        except (OSError, ValueError):
-            pass
+def close_tab(port: int, target_id: str, timeout: float = 3.0) -> bool:
+    if not target_id:
+        return False
+    try:
+        cdp_http(port, f"/json/close/{target_id}", timeout=timeout)
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def _xor_mask(payload: bytes, mask: bytes) -> bytes:

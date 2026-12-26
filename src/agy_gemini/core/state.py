@@ -26,7 +26,11 @@ def file_lock(path: Path | str, *, blocking: bool = True, timeout: float = 30):
     """Exclusive inter-process lock on a lock file."""
     p = Path(path)
     _cfg().private_dir(p.parent)
-    fd = os.open(p, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+    fd = os.open(
+        p,
+        os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0),
+        0o600,
+    )
     f = os.fdopen(fd, "r+b", buffering=0)
     try:
         if os.name == "nt":
