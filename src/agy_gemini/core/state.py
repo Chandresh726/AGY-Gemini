@@ -8,7 +8,8 @@ import re
 import time
 from pathlib import Path
 
-from agy_gemini.core import io as _io, paths as _paths
+from agy_gemini.core import io as _io
+from agy_gemini.core import paths as _paths
 from agy_gemini.core.winplat import pid_alive
 
 

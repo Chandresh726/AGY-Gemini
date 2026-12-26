@@ -18,7 +18,8 @@ from typing import Any
 from mcp.types import ToolAnnotations
 
 from agy_gemini.core import config, winplat
-from agy_gemini.mcp import activity as act, client_proxy, confinement, fs_tools, proxy_server, sandbox
+from agy_gemini.mcp import activity as act
+from agy_gemini.mcp import client_proxy, confinement, fs_tools, proxy_server, sandbox
 from agy_gemini.runtime import inbox
 
 READ = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)

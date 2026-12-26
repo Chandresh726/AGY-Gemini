@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import tests  # noqa: F401
-
 import os
 import tempfile
 import threading
@@ -12,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import tests  # noqa: F401
 from agy_gemini.core import config, state
 
 

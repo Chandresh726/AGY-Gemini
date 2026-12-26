@@ -16,7 +16,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from agy_gemini.core import config
-from agy_gemini.mcp import activity as act, oauth
+from agy_gemini.mcp import activity as act
+from agy_gemini.mcp import oauth
 
 _BROWSER_ENSURE_HEADER = "x-agy-browser-token"
 _PROXY_FORWARD_HEADERS = ("cf-connecting-ip", "x-forwarded-for", "forwarded", "x-real-ip")

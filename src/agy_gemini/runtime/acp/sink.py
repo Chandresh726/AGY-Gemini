@@ -98,21 +98,21 @@ def _future_iso_utc(raw: str | None, *, now: datetime.datetime | None = None) ->
         return None
     if dt.tzinfo is None:
         return None
-    ref = now if now is not None else datetime.datetime.now(datetime.timezone.utc)
+    ref = now if now is not None else datetime.datetime.now(datetime.UTC)
     if ref.tzinfo is None:
-        ref = ref.replace(tzinfo=datetime.timezone.utc)
+        ref = ref.replace(tzinfo=datetime.UTC)
     if dt <= ref:
         return None
-    return dt.astimezone(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return dt.astimezone(datetime.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def _parse_quota_reset_from_message(message: str, *, now: datetime.datetime | None = None) -> str | None:
     """Fast path: parse a future UTC ISO-8601 reset timestamp directly from a Gemini limit message."""
     from agy_gemini.browser import usage
 
-    ref_utc = now if now is not None else datetime.datetime.now(datetime.timezone.utc)
+    ref_utc = now if now is not None else datetime.datetime.now(datetime.UTC)
     if ref_utc.tzinfo is None:
-        ref_utc = ref_utc.replace(tzinfo=datetime.timezone.utc)
+        ref_utc = ref_utc.replace(tzinfo=datetime.UTC)
     parsed = usage.parse_reset_time(message, now=ref_utc.astimezone())
     return _future_iso_utc(parsed, now=ref_utc)
 
@@ -121,9 +121,9 @@ def _resolve_quota_reset_at(message: str, *, now: datetime.datetime | None = Non
     """Resolve the future UTC ISO-8601 reset timestamp for a Gemini usage limit error."""
     from agy_gemini.browser import usage
 
-    ref_utc = now if now is not None else datetime.datetime.now(datetime.timezone.utc)
+    ref_utc = now if now is not None else datetime.datetime.now(datetime.UTC)
     if ref_utc.tzinfo is None:
-        ref_utc = ref_utc.replace(tzinfo=datetime.timezone.utc)
+        ref_utc = ref_utc.replace(tzinfo=datetime.UTC)
 
     # 1. Fast path: parse directly from the Gemini limit message/sublabel.
     if (iso := _parse_quota_reset_from_message(message, now=ref_utc)):

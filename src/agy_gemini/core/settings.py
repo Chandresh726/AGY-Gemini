@@ -10,7 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agy_gemini.core import io as _io, paths as _paths
+from agy_gemini.core import io as _io
+from agy_gemini.core import paths as _paths
 
 _FROM_FILE: dict[str, str] = {}
 

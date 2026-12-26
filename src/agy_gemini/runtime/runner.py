@@ -18,13 +18,15 @@ from agy_gemini.runtime.activity import (  # noqa: F401
     INBOX_TOOLS,
     LIVE_USAGE_MIN_INTERVAL_S,
     active_runs,
-    activity_offset as _activity_offset,
-    build_live_pressure as _build_live_pressure,
     evidence_paths,
     is_plumbing,
     under,
 )
+from agy_gemini.runtime.activity import activity_offset as _activity_offset
 from agy_gemini.runtime.session import (  # noqa: F401
+    _COMPACT_CMD_PREFIX_RE,
+    _DELEGATE_CALLBACK_RE,
+    _NEW_CMD_PREFIX_RE,
     COMPACTED_RECENT_KEEP,
     EXIT_HINTS,
     GOOGLE_VERIFICATION_EXIT,
@@ -36,9 +38,6 @@ from agy_gemini.runtime.session import (  # noqa: F401
     USAGE_LIMIT_EXIT,
     Session,
     Sink,
-    _COMPACT_CMD_PREFIX_RE,
-    _DELEGATE_CALLBACK_RE,
-    _NEW_CMD_PREFIX_RE,
     _slice_after_qid,
     active_qids,
     compaction_path,
@@ -50,13 +49,13 @@ from agy_gemini.runtime.session import (  # noqa: F401
     normalize_plan_entries,
     read_compaction_summary,
     record_pinned_qid,
-    record_turn_qid as _record_turn_qid,
     reset_session_context,
     save_session,
     strip_progress,
     uncompacted_qids,
     valid_sid,
 )
+from agy_gemini.runtime.session import record_turn_qid as _record_turn_qid
 
 META_PREFIX = "[agyg-meta] "
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}")

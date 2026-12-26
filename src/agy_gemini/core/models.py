@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import re
 
-from agy_gemini.core import io as _io, paths as _paths, settings as _settings
+from agy_gemini.core import io as _io
+from agy_gemini.core import paths as _paths
+from agy_gemini.core import settings as _settings
 
 VALID_MODELS = ("auto", "helium", "neon", "carbon")
 LEGACY_MODEL_ALIASES = {

@@ -714,6 +714,7 @@ class TestBridge(unittest.TestCase):
         pass_project: bool = True,
     ) -> dict:
         from contextlib import ExitStack
+
         from agy_gemini.mcp import client_proxy
 
         with tempfile.TemporaryDirectory(prefix="agyg-ver-") as td:
@@ -1097,6 +1098,7 @@ class TestBridge(unittest.TestCase):
     def test_poll_until_done_captures_missing_url_and_escapes_off_chat_deadlock(self) -> None:
         import argparse
         import time
+
         from agy_gemini.runtime import inbox
 
         tmp = Path(tempfile.mkdtemp(prefix="agyg-poll-"))

@@ -16,7 +16,12 @@ import tests  # noqa: F401
 from agy_gemini.browser import usage
 from agy_gemini.core import config
 from agy_gemini.runtime import acp, bridge, commands, runner
-from tests.helpers import FAKE_BRIDGE, SAMPLE_USAGE_TEXT, make_fake_send, sample_accounts_catalog
+from tests.helpers import (
+    FAKE_BRIDGE,
+    SAMPLE_USAGE_TEXT,
+    make_fake_send,
+    sample_accounts_catalog,
+)
 
 
 class TestACP(unittest.TestCase):
@@ -859,7 +864,7 @@ class TestACP(unittest.TestCase):
     def test_acp_quota_error_reset_resolution_and_prompt_error_codes(self) -> None:
         import datetime
 
-        now_utc = datetime.datetime(2026, 12, 25, 10, 0, 0, tzinfo=datetime.timezone.utc)
+        now_utc = datetime.datetime(2026, 12, 25, 10, 0, 0, tzinfo=datetime.UTC)
         # Future timestamp passes; past or offset-less timestamps are rejected.
         self.assertEqual(acp._future_iso_utc("2026-12-25T15:00:00+02:00", now=now_utc), "2026-12-25T13:00:00Z")
         self.assertIsNone(acp._future_iso_utc("2026-12-25T09:59:59Z", now=now_utc))

@@ -404,8 +404,10 @@ def format_catalog_section(skills: Sequence[Skill], *, sandbox: bool = False) ->
         "[Available Skills]",
         "Read a skill's SKILL.md with read_file when a task matches:",
     ]
-    for sk in shown:
-        lines.append(f"- {sk.name}: {sk.description} ({display_path(sk, sandbox=sandbox)})")
+    lines.extend(
+        f"- {sk.name}: {sk.description} ({display_path(sk, sandbox=sandbox)})"
+        for sk in shown
+    )
     if len(eligible) > MAX_SKILLS:
         lines.append(f"... ({len(eligible) - MAX_SKILLS} more skills omitted)")
     return "\n".join(lines)

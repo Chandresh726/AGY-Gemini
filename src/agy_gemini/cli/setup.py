@@ -16,6 +16,7 @@ from typing import Any
 from agy_gemini import VERSION
 from agy_gemini.browser import chrome
 from agy_gemini.cli import commands
+from agy_gemini.cli._args import parse_args
 from agy_gemini.core import config
 
 STEPS: tuple[tuple[str, str], ...] = (
@@ -287,22 +288,25 @@ def _status(as_json: bool) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="agy-gemini setup", add_help=False)
-    p.add_argument("--agent", action="store_true")
-    p.add_argument("--yes", "-y", action="store_true")
-    p.add_argument("--status", action="store_true")
-    p.add_argument("--json", action="store_true")
-    p.add_argument("--from", dest="from_step", default=None, choices=_step_names())
-    p.add_argument("--restart", action="store_true")
-    p.add_argument("--access", default=None, choices=("sandbox", "full"))
-    p.add_argument("--workspace", default=None)
-    p.add_argument("--public-url", default=None)
-    p.add_argument("--account", default=None)
-    p.add_argument("--port", type=int, default=None)
-    try:
-        args = p.parse_args(argv)
-    except SystemExit as e:
-        return int(e.code) if isinstance(e.code, int) else 2
+    args = parse_args(
+        "agy-gemini setup",
+        argv,
+        lambda p: (
+            p.add_argument("--agent", action="store_true"),
+            p.add_argument("--yes", "-y", action="store_true"),
+            p.add_argument("--status", action="store_true"),
+            p.add_argument("--json", action="store_true"),
+            p.add_argument("--from", dest="from_step", default=None, choices=_step_names()),
+            p.add_argument("--restart", action="store_true"),
+            p.add_argument("--access", default=None, choices=("sandbox", "full")),
+            p.add_argument("--workspace", default=None),
+            p.add_argument("--public-url", default=None),
+            p.add_argument("--account", default=None),
+            p.add_argument("--port", type=int, default=None),
+        ),
+    )
+    if isinstance(args, int):
+        return args
 
     if args.status:
         return _status(args.json)

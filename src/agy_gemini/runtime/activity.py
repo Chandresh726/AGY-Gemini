@@ -228,5 +228,5 @@ async def tail_activity(
             usage_dirty = False
         try:
             await asyncio.wait_for(stop.wait(), 0.15)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass

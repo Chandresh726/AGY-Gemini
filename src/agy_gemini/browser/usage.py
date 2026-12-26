@@ -159,7 +159,7 @@ def usage_provider_id() -> str:
 
 
 def _utc_iso(dt: datetime.datetime) -> str:
-    return dt.astimezone(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return dt.astimezone(datetime.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def _parse_clock(hour_s: str, minute_s: str, ampm: str | None) -> tuple[int, int] | None:

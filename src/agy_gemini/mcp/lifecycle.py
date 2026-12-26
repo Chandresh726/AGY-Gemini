@@ -9,7 +9,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-from agy_gemini.core import config, io as _io, paths as _paths, winplat
+from agy_gemini.core import config, winplat
+from agy_gemini.core import io as _io
+from agy_gemini.core import paths as _paths
 
 AUTOLOAD_TASK_NAME = "AGY-Gemini MCP Server"
 

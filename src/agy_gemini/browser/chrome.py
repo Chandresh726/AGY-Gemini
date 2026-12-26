@@ -16,9 +16,6 @@ from agy_gemini.browser import gemini_dom as _gemini_dom
 from agy_gemini.browser import launcher as _launcher
 from agy_gemini.browser import stop_controller as _stop_controller
 from agy_gemini.browser import tab_pool as _tab_pool
-from agy_gemini.core import config
-from agy_gemini.core import winplat  # noqa: F401
-
 from agy_gemini.browser.gemini_dom import (  # noqa: F401
     BANNERS_JS,
     COMPOSER_SELECTOR,
@@ -62,11 +59,11 @@ from agy_gemini.browser.stop_controller import (  # noqa: F401
     stop_generation_on_target,
 )
 from agy_gemini.browser.tab_pool import (  # noqa: F401
-    WARM_SESSION,
     _GOOGLE_VERIFICATION_URL_RE,
     _MAX_KEPT_SESSION_TABS,
     _PREWARM_READY_JS,
     _WARM_MAX_AGE,
+    WARM_SESSION,
     _is_blank_gemini_url,
     _prewarm_in_progress,
     browser_session,
@@ -95,6 +92,10 @@ from agy_gemini.browser.tab_pool import (  # noqa: F401
     with_ui_lang,
     write_session_tabs,
     write_warm_state,
+)
+from agy_gemini.core import (
+    config,
+    winplat,  # noqa: F401
 )
 
 

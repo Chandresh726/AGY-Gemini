@@ -20,7 +20,8 @@ from pathlib import Path
 from typing import Any
 
 from agy_gemini.core import config
-from agy_gemini.runtime import activity, session as session_mod
+from agy_gemini.runtime import activity
+from agy_gemini.runtime import session as session_mod
 from agy_gemini.runtime.session import Session, Sink
 
 MAX_CONSECUTIVE_FAILURES = 2
@@ -135,7 +136,7 @@ class ContextPressure:
         return "green"
 
 
-def compute_pressure(session: "Session") -> ContextPressure:
+def compute_pressure(session: Session) -> ContextPressure:
     """Compute the current hybrid ContextPressure snapshot for ``session``."""
     return ContextPressure(
         est_tokens=max(0, int(getattr(session, "chat_est_tokens", 0) or 0)),
@@ -151,7 +152,7 @@ def compute_pressure(session: "Session") -> ContextPressure:
 
 
 def should_auto_compact(
-    session: "Session",
+    session: Session,
     *,
     incoming_text: str = "",
     now: float | None = None,
@@ -378,7 +379,7 @@ def build_in_place_prompt(*, focus: str = "") -> str:
 
 
 def build_transcript_prompt(
-    session: "Session",
+    session: Session,
     *,
     prior_summary: str,
     plan_block: str,
@@ -500,20 +501,20 @@ def read_summary(cwd: str, sid: str) -> str:
         return ""
 
 
-def write_summary(session: "Session", summary: str, *, through_qid: str = "") -> Path:
+def write_summary(session: Session, summary: str, *, through_qid: str = "") -> Path:
     """Atomically write the compaction checkpoint to disk and update session metadata."""
     path = checkpoint_path(session.cwd, session.id)
     path.parent.mkdir(parents=True, exist_ok=True)
     config.write_private(path, summary.strip() + "\n", fsync=False)
     if through_qid:
         session.compacted_through_qid = through_qid
-    session.compacted_at = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    session.compacted_at = datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
     session.compact_failures = 0
     session.save()
     return path
 
 
-def record_compact_failure(session: "Session") -> None:
+def record_compact_failure(session: Session) -> None:
     """Increment ``compact_failures`` and best-effort persist session metadata."""
     session.compact_failures += 1
     try:

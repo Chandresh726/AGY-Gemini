@@ -18,7 +18,8 @@ from pathlib import Path
 from unittest import mock
 
 import tests  # noqa: F401
-from agy_gemini.browser import cdp, chrome as browser
+from agy_gemini.browser import cdp
+from agy_gemini.browser import chrome as browser
 
 
 def _recv_exact(conn: socket.socket, n: int) -> bytes:
@@ -513,6 +514,7 @@ class TestCDPClient(unittest.TestCase):
     def test_browser_ensure_route_localhost_and_remote_guard(self) -> None:
         import asyncio
         from types import SimpleNamespace
+
         from agy_gemini.mcp import server
 
         tok = server._BROWSER_ENSURE_TOKEN
@@ -654,7 +656,7 @@ console.log(JSON.stringify(results));
         self.assertEqual(r.returncode, 0, f"node failed: {r.stderr}")
         got_list = json.loads(r.stdout.strip())
         self.assertEqual(len(got_list), len(cases))
-        for (prefer_all, mode, want_allowed, want_clicked), got in zip(cases, got_list):
+        for (prefer_all, mode, want_allowed, want_clicked), got in zip(cases, got_list, strict=True):
             self.assertEqual(got, {"allowed": want_allowed, "clicked": want_clicked}, f"case={prefer_all}/{mode}")
 
     def test_browser_eval_records_and_clears_last_cdp_error(self) -> None:

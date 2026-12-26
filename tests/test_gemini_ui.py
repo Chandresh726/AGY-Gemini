@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import tests  # noqa: F401
-
 import unittest
 from unittest.mock import patch
 
+import tests  # noqa: F401
 from agy_gemini.browser import gemini_ui as ui
 
 

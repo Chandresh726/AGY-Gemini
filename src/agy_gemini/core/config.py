@@ -10,7 +10,6 @@ from agy_gemini.core import models as _models
 from agy_gemini.core import paths as _paths
 from agy_gemini.core import settings as _settings
 from agy_gemini.core import state as _state
-
 from agy_gemini.core.io import (  # noqa: F401
     _CONFIG_KEY_RE,
     _DEFAULT_OPENER,
@@ -38,6 +37,9 @@ from agy_gemini.core.io import (  # noqa: F401
     write_private,
 )
 from agy_gemini.core.models import (  # noqa: F401
+    _MODE_PLAN_LOCK,
+    _MODE_QUOTA_SOFT,
+    _MODE_QUOTA_STRONG,
     DEFAULT_MODE,
     DEFAULT_THINKING_LEVELS,
     DEFAULT_THOUGHT_LEVEL,
@@ -47,9 +49,6 @@ from agy_gemini.core.models import (  # noqa: F401
     MODEL_PICKER_LABELS,
     VALID_MODELS,
     VALID_MODES,
-    _MODE_PLAN_LOCK,
-    _MODE_QUOTA_SOFT,
-    _MODE_QUOTA_STRONG,
     _norm_mode_key,
     _normalize_catalog_entry,
     _pick_account_entry,

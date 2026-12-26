@@ -45,5 +45,8 @@ where = ["src"]
 write_to = "src/agy_gemini/_version.py"
 fallback_version = "0.0.0+unknown"
 
+[tool.ruff]
+target-version = "py312"
+
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F"]
+select = ["E4", "E7", "E9", "F", "B", "I", "UP", "SIM115", "RET502", "PERF401"]

@@ -84,7 +84,7 @@ class _FakeMcpHandler(http.server.BaseHTTPRequestHandler):
                     ]
                 },
             })
-            sse = f"event: message\ndata: {payload}\n\n".encode("utf-8")
+            sse = f"event: message\ndata: {payload}\n\n".encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Content-Length", str(len(sse)))
@@ -293,8 +293,9 @@ class TestClientIntegration(unittest.TestCase):
         self.assertEqual(r_term["terminalId"], "term-1")
 
     def test_flattened_proxy_tools_list_call_cache_and_collision(self) -> None:
-        from agy_gemini.mcp import server
         from mcp.server.mcpserver.exceptions import ToolError
+
+        from agy_gemini.mcp import server
 
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeMcpHandler)
         port = srv.server_address[1]
@@ -347,6 +348,7 @@ class TestClientIntegration(unittest.TestCase):
 
     def test_exact_sid_routing_and_strict_disambiguation(self) -> None:
         from mcp.server.mcpserver.exceptions import ToolError
+
         from agy_gemini.mcp import server
 
         client_mcp.register_bridge(
@@ -623,6 +625,7 @@ class TestClientIntegration(unittest.TestCase):
 
     def test_generic_acp_native_flat_and_mcp_search_call_routing(self) -> None:
         from mcp.server.mcpserver.exceptions import ToolError
+
         from agy_gemini.mcp import server
         from agy_gemini.runtime import acp
 

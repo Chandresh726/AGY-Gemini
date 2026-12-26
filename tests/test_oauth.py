@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import tests  # noqa: F401
-
 import json
 import tempfile
 import time
@@ -15,6 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 from mcp.server.auth.provider import AuthorizationParams, TokenError
 from mcp.shared.auth import OAuthClientInformationFull
 
+import tests  # noqa: F401
 from agy_gemini.mcp import oauth
 
 

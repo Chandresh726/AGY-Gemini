@@ -13,8 +13,13 @@ from pathlib import Path
 
 from agy_gemini.browser import chrome
 from agy_gemini.browser.chrome import (
-    Browser, WARM_SESSION,
-    claim_warm_tab, ensure_browser, gemini_chat_url, prewarm_tab, release_warm_tab,
+    WARM_SESSION,
+    Browser,
+    claim_warm_tab,
+    ensure_browser,
+    gemini_chat_url,
+    prewarm_tab,
+    release_warm_tab,
 )
 from agy_gemini.browser.gemini_ui import (
     _CLICK_SEND_JS,
@@ -47,8 +52,7 @@ from agy_gemini.browser.gemini_ui import (
     read_picker_modes,
     read_picker_thinking_levels,
 )
-from agy_gemini.core import config
-from agy_gemini.core import winplat
+from agy_gemini.core import config, winplat
 from agy_gemini.core.winplat import utf8_stdio
 from agy_gemini.runtime import chats, inbox, runner, verification
 from agy_gemini.runtime.verification import (  # noqa: F401

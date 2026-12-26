@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import sys
@@ -12,6 +11,7 @@ from typing import Any
 from agy_gemini import VERSION
 from agy_gemini.browser import chrome
 from agy_gemini.cli import commands
+from agy_gemini.cli._args import parse_args
 from agy_gemini.core import config
 
 
@@ -174,11 +174,14 @@ def doctor(live: bool = False, as_json: bool = False) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="agy-gemini doctor", add_help=False)
-    p.add_argument("--live", action="store_true", help="probe the Gemini web app end to end (no message sent)")
-    p.add_argument("--json", dest="as_json", action="store_true", help="machine-readable output")
-    try:
-        args = p.parse_args(argv)
-    except SystemExit as e:
-        return int(e.code) if isinstance(e.code, int) else 2
+    args = parse_args(
+        "agy-gemini doctor",
+        argv,
+        lambda p: (
+            p.add_argument("--live", action="store_true", help="probe the Gemini web app end to end (no message sent)"),
+            p.add_argument("--json", dest="as_json", action="store_true", help="machine-readable output"),
+        ),
+    )
+    if isinstance(args, int):
+        return args
     return doctor(live=args.live, as_json=args.as_json)

@@ -245,6 +245,7 @@ class TestChatsCleanup(unittest.TestCase):
 
     def test_bridge_drain_delete_queue_logs_items_and_summary(self) -> None:
         import io
+
         from agy_gemini.runtime import bridge
 
         chats.enqueue_chat("https://gemini.google.com/app/eeeeeeeeeeeeeeee", reason="ttl")
@@ -272,7 +273,7 @@ class TestChatsCleanup(unittest.TestCase):
             return FakeProc(
                 stderr_lines=[
                     b"[agy-gemini 10:00:00] chat account: user@example.com\n",
-                    f"[agy-gemini 10:00:01] q1: chat: {url}\n".encode("utf-8"),
+                    f"[agy-gemini 10:00:01] q1: chat: {url}\n".encode(),
                 ],
                 rc=rc,
             )

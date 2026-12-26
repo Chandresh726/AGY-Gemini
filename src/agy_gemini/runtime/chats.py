@@ -7,8 +7,8 @@ import os
 import subprocess
 import time
 import urllib.parse
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 from agy_gemini.browser import chrome
 from agy_gemini.core import config, winplat

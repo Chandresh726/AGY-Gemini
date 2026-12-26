@@ -9,7 +9,11 @@ import socket
 import sys
 from pathlib import Path
 
-from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
+from mcp.server.auth.settings import (
+    AuthSettings,
+    ClientRegistrationOptions,
+    RevocationOptions,
+)
 from mcp.server.mcpserver.exceptions import ToolError
 
 from agy_gemini.core import config, winplat
@@ -23,17 +27,17 @@ from agy_gemini.mcp import (
     tools,
 )
 from agy_gemini.mcp.activity import (
-    ACTIVITY_MAX,
-    MAX_OUTPUT,
     _MAX_DIFF_OLD_BYTES,
     _PERM_LOCK,
     _RUN_PROGRESS_INTERVAL_S,
     _SESSION_ALLOW_ALWAYS,
+    ACTIVITY_MAX,
+    MAX_OUTPUT,
+    _capture_write_diff_extra,
+    _capture_write_old_text,
     _current_call_id,
     _current_mcp_session,
     _current_turn_sid,
-    _capture_write_diff_extra,
-    _capture_write_old_text,
     _estimate_chars,
     _mask_host_paths,
     _request_acp_permission,
@@ -83,11 +87,11 @@ from agy_gemini.mcp.routes import (
     usage_endpoint,
 )
 from agy_gemini.mcp.tools import (
+    _MAX_STREAM_BYTES,
     READ,
     SKIP_DIRS,
     SKIP_FILE_GLOBS,
     WRITE,
-    _MAX_STREAM_BYTES,
     _command_env,
     _iter_visible_tree,
     _run_popen_streaming,

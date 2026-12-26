@@ -12,10 +12,18 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import AudioContent, CallToolResult, ImageContent, TextContent, Tool as MCPTool, ToolAnnotations
+from mcp.types import (
+    AudioContent,
+    CallToolResult,
+    ImageContent,
+    TextContent,
+    ToolAnnotations,
+)
+from mcp.types import Tool as MCPTool
 
 from agy_gemini.core import config
-from agy_gemini.mcp import activity as act, client_proxy, confinement
+from agy_gemini.mcp import activity as act
+from agy_gemini.mcp import client_proxy, confinement
 
 _RAW_OUTPUT_MAX = 16_000
 _UI_METADATA_KEYS = ("htmlRender", "toolIcon", "message", "value")

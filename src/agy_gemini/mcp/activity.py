@@ -132,7 +132,7 @@ def _capture_write_old_text(kwargs: dict) -> str | None:
             return None
         if os.path.getsize(full) > max_diff:
             return None
-        with open(full, "r", encoding="utf-8", errors="strict", newline="") as f:
+        with open(full, encoding="utf-8", errors="strict", newline="") as f:
             return f.read()
     except (OSError, ValueError, UnicodeDecodeError):
         return None

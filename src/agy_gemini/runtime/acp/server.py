@@ -683,7 +683,7 @@ class ACPServer:
                         asyncio.to_thread(sink._resolve_quota_reset_at, turn_sink.error_message),
                         timeout=10.0,
                     )
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     resets_at = None
                 if resets_at:
                     err_data["resetsAt"] = resets_at

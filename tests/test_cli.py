@@ -83,6 +83,7 @@ class TestCLIDoctor(unittest.TestCase):
         import tempfile
         from pathlib import Path
         from unittest import mock
+
         from agy_gemini.browser import chrome as browser
         from agy_gemini.cli import commands
 

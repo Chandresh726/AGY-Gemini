@@ -223,13 +223,15 @@ def _launch_browser(*, visible: bool | None) -> None:
                 args.append(f"--window-position={pos[0]},{pos[1]}")
                 if "--window-size" not in arg_flags:
                     args.append(f"--window-size={_DEFAULT_WINDOW_WIDTH},{_DEFAULT_WINDOW_HEIGHT}")
-        for flag in (
-            "--disable-backgrounding-occluded-windows",
-            "--disable-renderer-backgrounding",
-            "--disable-background-timer-throttling",
-        ):
-            if flag not in arg_flags:
-                args.append(flag)
+        args.extend(
+            flag
+            for flag in (
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
+                "--disable-background-timer-throttling",
+            )
+            if flag not in arg_flags
+        )
     profile_name = (config.setting("AGY_GEMINI_BROWSER_PROFILE_DIR") or "Default").strip() or "Default"
     log_fd = config.open_log_file(config.BROWSER_LOG, 2 * 1024 * 1024)
     try:

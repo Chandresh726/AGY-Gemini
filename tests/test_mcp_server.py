@@ -15,11 +15,11 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest import mock
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 import tests  # noqa: F401
 from agy_gemini.core import winplat
@@ -505,7 +505,8 @@ class TestServerMCP(unittest.TestCase):
                 self.assertNotIn("a.ts", g_py)
 
     def test_run_command_forwards_allow_network_to_win_sandbox(self) -> None:
-        from agy_gemini.mcp import sandbox as win_sandbox, server
+        from agy_gemini.mcp import sandbox as win_sandbox
+        from agy_gemini.mcp import server
 
         for allow_net in (False, True):
             with mock.patch.object(server, "FULL", False), \
@@ -862,6 +863,7 @@ class TestServerMCP(unittest.TestCase):
 
     def test_oauth_provider_survives_malformed_record_and_checks_refresh_scopes(self) -> None:
         from mcp.server.auth.provider import TokenError
+
         from agy_gemini.mcp import oauth
 
         store = self.tmp / "oauth_malformed.json"

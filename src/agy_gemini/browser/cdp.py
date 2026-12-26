@@ -270,7 +270,7 @@ class CDPSession:
                 raise CDPError(f"CDP {method}: timed out after {timeout:.0f}s")
             try:
                 raw = self._ws.recv_text(timeout=remaining)
-            except (TimeoutError, socket.timeout):
+            except TimeoutError:
                 self.close()
                 raise CDPError(f"CDP {method}: timed out after {timeout:.0f}s") from None
             except (CDPError, OSError) as exc:

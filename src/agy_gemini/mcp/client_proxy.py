@@ -2,22 +2,22 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 import secrets
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 from agy_gemini.core import config, winplat
 from agy_gemini.mcp import bridge_registry, transport
 from agy_gemini.mcp.bridge_registry import (
-    BRIDGES_FILE,
-    BRIDGES_LOCK,
     _BRIDGES_CACHE,
     _BRIDGES_CACHE_LOCK,
+    BRIDGES_FILE,
+    BRIDGES_LOCK,
     _disambiguate_by_active_turn,
     _prune_dead,
     _read_raw_bridges,
@@ -31,7 +31,6 @@ from agy_gemini.mcp.transport import (
     _HTTP_SESSIONS_LOCK,
     _STDIO_POOL,
     _STDIO_POOL_LOCK,
-    _StdioSession,
     _cleanup_stdio_pool,
     _http_init_session,
     _http_mcp_request,
@@ -44,6 +43,7 @@ from agy_gemini.mcp.transport import (
     _server_cache_key,
     _server_transport,
     _stdio_mcp_request,
+    _StdioSession,
 )
 
 TOOLS_CACHE_FILE = config.STATE_DIR / "client-tools-cache.json"

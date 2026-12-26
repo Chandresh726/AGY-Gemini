@@ -19,7 +19,7 @@ from agy_gemini.core import config, winplat
 _HTTP_SESSIONS: dict[tuple[str, tuple[tuple[str, str], ...]], tuple[float, str]] = {}
 _HTTP_SESSIONS_TTL_S = 600.0
 _HTTP_SESSIONS_LOCK = threading.Lock()
-_STDIO_POOL: dict[str, "_StdioSession"] = {}
+_STDIO_POOL: dict[str, _StdioSession] = {}
 _STDIO_POOL_TTL_S = 300.0
 _STDIO_POOL_LOCK = threading.Lock()
 

@@ -10,11 +10,16 @@ from collections.abc import Callable
 from pathlib import Path
 
 from agy_gemini.browser import chrome
-from agy_gemini.browser.chrome import Browser, EDITOR_READY_JS as _EDITOR_READY_JS, gemini_chat_url
-from agy_gemini.browser.gemini_ui import _GOOGLE_VERIFICATION_URL, _is_google_verification_url
+from agy_gemini.browser.chrome import EDITOR_READY_JS as _EDITOR_READY_JS
+from agy_gemini.browser.chrome import Browser, gemini_chat_url
+from agy_gemini.browser.gemini_ui import (
+    _GOOGLE_VERIFICATION_URL,
+    _is_google_verification_url,
+)
 from agy_gemini.core import config
 from agy_gemini.mcp import client_proxy
-from agy_gemini.runtime import activity, session as session_mod
+from agy_gemini.runtime import activity
+from agy_gemini.runtime import session as session_mod
 
 _VERIFY_TITLE = "Google verification opened in Chrome — have you completed it?"
 _VERIFY_MSG = (

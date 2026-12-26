@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import tests  # noqa: F401
-
 import contextlib
 import io
 import json
@@ -14,8 +12,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agy_gemini.cli import commands, doctor as doctor_mod
+import tests  # noqa: F401
 from agy_gemini.browser import chrome
+from agy_gemini.cli import commands
+from agy_gemini.cli import doctor as doctor_mod
 from agy_gemini.core import config
 from agy_gemini.mcp import fs_tools
 from agy_gemini.runtime import bridge
@@ -54,7 +54,7 @@ class DoctorTests(unittest.TestCase):
         *,
         settings=None,
         server_info=None,
-        http_get=(200, json.dumps({"ok": True, "app": "agy-gemini"})),
+        http_get=None,
         tailscale=None,
         binary="C:/Chrome/chrome.exe",
         cdp=(True, "Chrome/130"),
@@ -65,6 +65,8 @@ class DoctorTests(unittest.TestCase):
         env_browser="",
     ):
         st = settings or self._base_settings()
+        if http_get is None:
+            http_get = (200, json.dumps({"ok": True, "app": "agy-gemini"}))
         s_info = server_info or {
             "pid": 1234,
             "pid_alive": True,

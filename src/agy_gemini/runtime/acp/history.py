@@ -21,9 +21,9 @@ _SESSION_LIST_PAGE_SIZE = 50
 
 def _utc_iso(ts: float | None = None) -> str:
     dt = (
-        datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc)
+        datetime.datetime.fromtimestamp(ts, tz=datetime.UTC)
         if ts is not None
-        else datetime.datetime.now(datetime.timezone.utc)
+        else datetime.datetime.now(datetime.UTC)
     )
     return dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
