@@ -16,10 +16,20 @@ from typing import Any
 from agy_gemini import VERSION, clients
 from agy_gemini.browser import chrome
 from agy_gemini.core import config, winplat
+from agy_gemini.mcp.lifecycle import (  # noqa: F401
+    AUTOLOAD_TASK_NAME,
+    ensure_server_running,
+    passphrase_file,
+    run_server_foreground,
+    server_env_for_child,
+    server_health,
+    server_info,
+    start_server,
+    stop_server,
+)
 from agy_gemini.runtime import chats, runner
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-AUTOLOAD_TASK_NAME = "AGY-Gemini MCP Server"
 
 
 def _parse_args(prog: str, argv: list[str], configure) -> argparse.Namespace | int:
@@ -78,143 +88,6 @@ def _follow_file(path: Path) -> int:
     except OSError as e:
         print(f"agy-gemini logs: {e}", file=sys.stderr)
         return 1
-
-
-# ---------------------------------------------------------------- server process control
-def passphrase_file() -> Path:
-    return Path(config.server_settings()["STATE_DIR"]).expanduser() / "passphrase"
-
-
-def server_health(port: int | None = None, timeout: float = 2.0) -> dict | None:
-    """Running AGY-Gemini server's /health payload, or None if absent or another app owns the port."""
-    p = int(port or config.server_settings()["PORT"])
-    code, body = config.http_get(f"http://127.0.0.1:{p}/health", timeout=timeout)
-    if code != 200:
-        return None
-    try:
-        data = json.loads(body)
-    except ValueError:
-        return None
-    return data if isinstance(data, dict) and data.get("ok") and data.get("app") == "agy-gemini" else None
-
-
-def server_env_for_child() -> dict[str, str]:
-    settings = config.server_settings()
-    env = {**os.environ, **{k: str(v) for k, v in settings["env"].items()}}
-    env.update({
-        "PORT": str(settings["PORT"]),
-        "PUBLIC_URL": settings["PUBLIC_URL"],
-        "ACCESS": settings["ACCESS"],
-        "WORKSPACE": settings["WORKSPACE"],
-        "ALLOW_NETWORK": settings["ALLOW_NETWORK"],
-        "STATE_DIR": settings["STATE_DIR"],
-        "PYTHONUTF8": "1",
-        "PYTHONUNBUFFERED": "1",
-    })
-    return env
-
-
-def server_info() -> dict[str, Any]:
-    settings = config.server_settings()
-    pid = config.read_pid(config.SERVER_PID)
-    alive = winplat.pid_alive(pid)
-    return {
-        "pid": pid if alive else None,
-        "pid_alive": alive,
-        "health": server_health(settings["PORT"]),
-        "port": settings["PORT"],
-        "public_url": settings["PUBLIC_URL"],
-        "access": settings["ACCESS"],
-        "workspace": settings["WORKSPACE"],
-        "allow_network": settings["ALLOW_NETWORK"] == "1",
-        "state_dir": settings["STATE_DIR"],
-        "log": str(config.SERVER_LOG),
-    }
-
-
-def ensure_server_running(wait: float = 15.0) -> bool:
-    if server_health(timeout=1.5):
-        return True
-    if winplat.IS_WINDOWS:
-        try:
-            if winplat.run_hidden(["schtasks", "/run", "/tn", AUTOLOAD_TASK_NAME], timeout=10).returncode == 0:
-                deadline = time.monotonic() + wait
-                while time.monotonic() < deadline:
-                    if server_health(timeout=1.0):
-                        return True
-                    time.sleep(0.25)
-                return False
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return start_server(wait=wait, quiet=True) == 0
-
-
-def start_server(wait: float = 45.0, *, quiet: bool = False) -> int:
-    info = server_info()
-    if info["health"]:
-        if not quiet:
-            print(f"Server already running (pid {info['pid']}, http://127.0.0.1:{info['port']}).")
-        return 0
-    if info["pid_alive"]:
-        print(f"Server process {info['pid']} is running but not answering on 127.0.0.1:{info['port']} yet. "
-              f"Try `agy-gemini server restart`, or check the log: {config.SERVER_LOG}", file=sys.stderr)
-        return 1
-
-    log_fd = config.open_log_file(config.SERVER_LOG, 5 * 1024 * 1024)
-    try:
-        proc = winplat.popen_detached(
-            [winplat.pythonw_executable(sys.executable), "-m", "agy_gemini.mcp.server"],
-            stdout=log_fd, stderr=log_fd, stdin=subprocess.DEVNULL,
-            cwd=str(config.HOME), env=server_env_for_child(),
-        )
-    finally:
-        os.close(log_fd)
-    deadline = time.monotonic() + wait
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            break
-        health = server_health(timeout=1.0)
-        if health:
-            if not quiet:
-                print(f"AGY-Gemini server started (pid {proc.pid}, http://127.0.0.1:{info['port']}, "
-                      f"mode={health.get('mode')}, workspace={health.get('workspace')}).")
-            return 0
-        time.sleep(0.25)
-
-    print(f"agy-gemini server: failed to start (see {config.SERVER_LOG})", file=sys.stderr)
-    for line in config.tail_lines(config.SERVER_LOG, 25):
-        print(f"  {line}", file=sys.stderr)
-    return 1
-
-
-def stop_server(*, quiet: bool = False) -> int:
-    info = server_info()
-    pid = config.read_pid(config.SERVER_PID)
-    if not pid or not winplat.pid_alive(pid):
-        config.SERVER_PID.unlink(missing_ok=True)
-        if not quiet:
-            print("AGY-Gemini server is not running.")
-        return 0
-    winplat.kill_tree(pid)
-    winplat.wait_pid_gone(pid, 8)
-    config.SERVER_PID.unlink(missing_ok=True)
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and server_health(info["port"], timeout=0.5):
-        time.sleep(0.2)
-    if not quiet:
-        print(f"Stopped AGY-Gemini server (pid {pid}).")
-    return 0
-
-
-def run_server_foreground() -> int:
-    os.environ.update(server_env_for_child())
-    from agy_gemini.mcp import server
-
-    try:
-        server.main()
-        return 0
-    except KeyboardInterrupt:
-        return 130
 
 
 # ---------------------------------------------------------------- status
@@ -855,10 +728,28 @@ def cmd_server(argv: list[str]) -> int:
         from agy_gemini.mcp import client_proxy, server
 
         native_tools = [t.name for t in server.mcp._tool_manager.list_tools()]
-        proxied_objs = server.mcp._build_proxied_tools(set(native_tools))
-        proxied_tools = [{"name": t.name, "server": server.mcp._proxied_routes.get(t.name, ("", ""))[0]} for t in proxied_objs]
-        direct_servers = {item["server"] for item in proxied_tools if item["server"]}
+        bridges = client_proxy.active_bridges()
+        client_kinds = {
+            str(br.get("client_kind") or "").strip()
+            for br in bridges.values()
+            if isinstance(br, dict) and str(br.get("client_kind") or "").strip()
+        }
         servers_info, all_client_tools = client_proxy.discover_client_inventory()
+        proxied_tools: list[dict[str, str]] = []
+        used = set(native_tools)
+        for item in all_client_tools:
+            if not server._should_expose_direct(item, client_kinds=client_kinds):
+                continue
+            orig = str(item.get("name") or "").strip()
+            srv = str(item.get("server") or "mcp").strip() or "mcp"
+            if not orig:
+                continue
+            exposed = orig if orig not in used else f"{re.sub(r'[^A-Za-z0-9_]+', '_', srv).strip('_') or 'client'}__{orig}"
+            if exposed in used:
+                continue
+            used.add(exposed)
+            proxied_tools.append({"name": exposed, "server": srv})
+        direct_servers = {item["server"] for item in proxied_tools if item["server"]}
         deferred_servers = [s for s in servers_info if s.get("name") not in direct_servers]
         deferred_count = sum(int(s.get("tool_count") or 0) for s in deferred_servers)
         live_br = client_proxy.resolve_bridge("")

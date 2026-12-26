@@ -8,6 +8,7 @@ import re
 import time
 from pathlib import Path
 
+from agy_gemini.core import io as _io, paths as _paths
 from agy_gemini.core.winplat import pid_alive
 
 
@@ -15,17 +16,11 @@ def _safe_marker_name(raw: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", (raw or "").strip()).strip("._-")[:120]
 
 
-def _cfg():
-    from agy_gemini.core import config
-
-    return config
-
-
 @contextlib.contextmanager
 def file_lock(path: Path | str, *, blocking: bool = True, timeout: float = 30):
     """Exclusive inter-process lock on a lock file."""
     p = Path(path)
-    _cfg().private_dir(p.parent)
+    _io.private_dir(p.parent)
     fd = os.open(
         p,
         os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0),
@@ -76,7 +71,7 @@ def active_session_ids() -> set[str]:
     """Return session IDs currently executing a live turn."""
     active: set[str] = set()
     try:
-        entries = list(_cfg().ACTIVE_DIR.glob("*"))
+        entries = list(_paths.ACTIVE_DIR.glob("*"))
     except OSError:
         return active
     for f in entries:
@@ -95,8 +90,7 @@ def register_active_tab(run_key: str, target_id: str) -> None:
     if not key or not tid:
         return
     try:
-        cfg = _cfg()
-        cfg.write_private(cfg.ACTIVE_TABS_DIR / key, f"{os.getpid()}:{tid}\n", fsync=False)
+        _io.write_private(_paths.ACTIVE_TABS_DIR / key, f"{os.getpid()}:{tid}\n", fsync=False)
     except OSError:
         pass
 
@@ -106,7 +100,7 @@ def unregister_active_tab(run_key: str) -> None:
     if not key:
         return
     try:
-        (_cfg().ACTIVE_TABS_DIR / key).unlink(missing_ok=True)
+        (_paths.ACTIVE_TABS_DIR / key).unlink(missing_ok=True)
     except OSError:
         pass
 
@@ -116,7 +110,7 @@ def active_tab_for_run(run_key: str) -> str:
     if not key:
         return ""
     try:
-        raw = (_cfg().ACTIVE_TABS_DIR / key).read_text(encoding="utf-8").strip()
+        raw = (_paths.ACTIVE_TABS_DIR / key).read_text(encoding="utf-8").strip()
         return raw.split(":", 1)[1].strip() if ":" in raw else raw
     except OSError:
         return ""
@@ -127,7 +121,7 @@ def active_tab_targets(*, exclude_run_key: str = "") -> set[str]:
     exclude = _safe_marker_name(exclude_run_key)
     targets: set[str] = set()
     try:
-        entries = list(_cfg().ACTIVE_TABS_DIR.glob("*"))
+        entries = list(_paths.ACTIVE_TABS_DIR.glob("*"))
     except OSError:
         return targets
     for f in entries:
@@ -148,7 +142,7 @@ def active_tab_targets(*, exclude_run_key: str = "") -> set[str]:
 
 def cancel_marker_path(sid: str) -> Path | None:
     safe = _safe_marker_name(sid)
-    return (_cfg().CANCEL_DIR / f"{safe}.cancel") if safe else None
+    return (_paths.CANCEL_DIR / f"{safe}.cancel") if safe else None
 
 
 def mark_session_cancelled(sid: str) -> None:
@@ -157,7 +151,7 @@ def mark_session_cancelled(sid: str) -> None:
     if marker is None:
         return
     try:
-        _cfg().write_private(marker, f"{time.time():.3f}\n", fsync=False)
+        _io.write_private(marker, f"{time.time():.3f}\n", fsync=False)
     except OSError:
         pass
 

@@ -106,7 +106,7 @@ def run_checks(*, live: bool = False) -> list[Result]:
             add("Funnel", None,
                 f"no Funnel mapping to 127.0.0.1:{port} (current serve targets: {targets}); see `agy-gemini tunnel status`")
 
-    configured = (os.environ.get("AGY_GEMINI_BROWSER") or "").strip()
+    configured = config.setting("AGY_GEMINI_BROWSER").strip()
     binary = chrome.browser_binary()
     cdp_run, cdp_label = chrome.cdp_version()
     profile = chrome.profile_dir()

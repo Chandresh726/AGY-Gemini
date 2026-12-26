@@ -2,496 +2,65 @@
 
 from __future__ import annotations
 
-import atexit
-import hashlib
+from concurrent.futures import ThreadPoolExecutor
 import json
-import os
-import queue
 import re
 import secrets
-import subprocess
 import threading
 import time
-import urllib.error
-import urllib.request
+from pathlib import Path
 from typing import Any
 
 from agy_gemini.core import config, winplat
+from agy_gemini.mcp import bridge_registry, transport
+from agy_gemini.mcp.bridge_registry import (
+    BRIDGES_FILE,
+    BRIDGES_LOCK,
+    _BRIDGES_CACHE,
+    _BRIDGES_CACHE_LOCK,
+    _disambiguate_by_active_turn,
+    _prune_dead,
+    _read_raw_bridges,
+    active_bridges,
+    register_bridge,
+    resolve_bridge,
+    unregister_bridge,
+)
+from agy_gemini.mcp.transport import (
+    _HTTP_SESSIONS,
+    _HTTP_SESSIONS_LOCK,
+    _STDIO_POOL,
+    _STDIO_POOL_LOCK,
+    _StdioSession,
+    _cleanup_stdio_pool,
+    _http_init_session,
+    _http_mcp_request,
+    _http_post_jsonrpc,
+    _http_post_raw,
+    _http_session_key,
+    _mcp_request,
+    _normalize_kv,
+    _parse_mcp_http_body,
+    _server_cache_key,
+    _server_transport,
+    _stdio_mcp_request,
+)
 
-BRIDGES_FILE = config.STATE_DIR / "client-bridges.json"
-BRIDGES_LOCK = config.STATE_DIR / "client-bridges.lock"
 TOOLS_CACHE_FILE = config.STATE_DIR / "client-tools-cache.json"
 _TOOLS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 _TOOLS_ERROR_CACHE: dict[str, tuple[float, str]] = {}
 _TOOLS_CACHE_TTL_S = 60.0
 _TOOLS_CACHE_LOCK = threading.Lock()
-_HTTP_SESSIONS: dict[tuple[str, tuple[tuple[str, str], ...]], tuple[float, str]] = {}
-_HTTP_SESSIONS_TTL_S = 600.0
-_HTTP_SESSIONS_LOCK = threading.Lock()
-_STDIO_POOL: dict[str, "_StdioSession"] = {}
-_STDIO_POOL_TTL_S = 300.0
-_STDIO_POOL_LOCK = threading.Lock()
-_BRIDGES_CACHE: tuple[str, int, int, float, dict[str, dict[str, Any]]] | None = None
-_BRIDGES_CACHE_GEN = 0
-_BRIDGES_CACHE_LOCK = threading.Lock()
-_BRIDGES_PID_TTL_S = 2.0
-
-_MCP_INIT_MSG = {
-    "jsonrpc": "2.0", "id": 1, "method": "initialize",
-    "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "agy-gemini-proxy", "version": "1.0"}},
-}
-_MCP_INITIALIZED_MSG = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+_DISCOVERY_MAX_WORKERS = 8
 
 
-def _read_raw_bridges() -> dict[str, dict[str, Any]]:
-    data = config.read_json(BRIDGES_FILE, {})
-    return data if isinstance(data, dict) else {}
-
-
-def _prune_dead(data: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    return {sid: e for sid, e in data.items()
-            if isinstance(e, dict) and (int(e.get("pid") or 0) <= 0 or winplat.pid_alive(int(e["pid"])))}
-
-
-def register_bridge(
-    sid: str, *, cwd: str, client_kind: str = "generic",
-    client_capabilities: dict[str, Any] | None = None, mcp_servers: list[dict[str, Any]] | None = None,
-    rpc_url: str = "", rpc_token: str = "",
-) -> None:
-    global _BRIDGES_CACHE, _BRIDGES_CACHE_GEN
-    if not sid:
-        return
-    with config.file_lock(BRIDGES_LOCK):
-        data = _prune_dead(_read_raw_bridges())
-        data[sid] = {
-            "sid": sid, "pid": os.getpid(), "cwd": os.path.normpath(cwd or os.getcwd()),
-            "client_kind": client_kind or "generic", "client_capabilities": dict(client_capabilities or {}),
-            "mcp_servers": list(mcp_servers or []), "rpc_url": rpc_url or "", "rpc_token": rpc_token or "",
-            "updated": time.time(),
-        }
-        config.write_private(BRIDGES_FILE, json.dumps(data), fsync=False)
-        with _BRIDGES_CACHE_LOCK:
-            _BRIDGES_CACHE = None
-            _BRIDGES_CACHE_GEN += 1
-
-
-def unregister_bridge(sid: str) -> None:
-    global _BRIDGES_CACHE, _BRIDGES_CACHE_GEN
-    if not sid:
-        return
-    try:
-        marker = config.activity_ts_path(sid)
-        if marker is not None:
-            marker.unlink(missing_ok=True)
-    except OSError:
-        pass
-    try:
-        with config.file_lock(BRIDGES_LOCK):
-            data = _prune_dead(_read_raw_bridges())
-            if sid in data:
-                data.pop(sid, None)
-                config.write_private(BRIDGES_FILE, json.dumps(data), fsync=False)
-                with _BRIDGES_CACHE_LOCK:
-                    _BRIDGES_CACHE = None
-                    _BRIDGES_CACHE_GEN += 1
-    except OSError:
-        pass
-
-
-def active_bridges() -> dict[str, dict[str, Any]]:
-    global _BRIDGES_CACHE, _BRIDGES_CACHE_GEN
-    with _BRIDGES_CACHE_LOCK:
-        gen = _BRIDGES_CACHE_GEN
-    try:
-        st = BRIDGES_FILE.stat()
-    except OSError:
-        with _BRIDGES_CACHE_LOCK:
-            _BRIDGES_CACHE = None
-            _BRIDGES_CACHE_GEN += 1
-        return {}
-    now, key_path = time.monotonic(), str(BRIDGES_FILE)
-    with _BRIDGES_CACHE_LOCK:
-        cached = _BRIDGES_CACHE
-    if cached and cached[0] == key_path and cached[1] == st.st_mtime_ns and cached[2] == st.st_size and (now - cached[3]) < _BRIDGES_PID_TTL_S:
-        return dict(cached[4])
-    alive = _prune_dead(_read_raw_bridges())
-    with _BRIDGES_CACHE_LOCK:
-        if _BRIDGES_CACHE_GEN == gen:
-            _BRIDGES_CACHE = (key_path, st.st_mtime_ns, st.st_size, now, alive)
-    return dict(alive)
-
-
-def _disambiguate_by_active_turn(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
-    live_sids = config.active_session_ids()
-    if not live_sids:
-        return None
-    running = [e for e in entries if str(e.get("sid") or "").strip() in live_sids]
-    return running[0] if len(running) == 1 else None
-
-
-def resolve_bridge(project_or_cwd: str = "", *, sid: str = "", allow_ambiguous: bool = True) -> dict[str, Any] | None:
-    bridges = active_bridges()
-    if not bridges:
-        return None
-    if (clean_sid := (sid or "").strip()):
-        return bridges.get(clean_sid)
-    target = os.path.normpath(project_or_cwd) if project_or_cwd else ""
-    if target:
-        best: list[dict[str, Any]] = []
-        best_len = -1
-        for entry in bridges.values():
-            bcwd = os.path.normpath(str(entry.get("cwd") or ""))
-            if bcwd and (config.is_under(target, bcwd) or config.is_under(bcwd, target)):
-                if len(bcwd) > best_len:
-                    best, best_len = [entry], len(bcwd)
-                elif len(bcwd) == best_len:
-                    best.append(entry)
-        if len(best) == 1:
-            return best[0]
-        if len(best) > 1:
-            if (unique := _disambiguate_by_active_turn(best)) is not None:
-                return unique
-            return max(best, key=lambda e: float(e.get("updated") or 0)) if allow_ambiguous else None
-    if len(bridges) == 1:
-        return next(iter(bridges.values()))
-    if (unique := _disambiguate_by_active_turn(list(bridges.values()))) is not None:
-        return unique
-    if not target and allow_ambiguous:
-        return max(bridges.values(), key=lambda e: float(e.get("updated") or 0))
-    return None
-
-
-def _normalize_kv(raw: Any) -> dict[str, str]:
-    if isinstance(raw, dict):
-        return {str(k): str(v) for k, v in raw.items() if k}
-    if isinstance(raw, list):
-        return {str(i["name"]): str(i.get("value") or "") for i in raw if isinstance(i, dict) and i.get("name")}
-    return {}
-
-
-def _http_post_raw(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float, label: str) -> tuple[str, str, str]:
-    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-    try:
-        with config.opener_for_url(url).open(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-            ct = resp.headers.get("Content-Type", "")
-            sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id") or ""
-            return body, ct, sid
-    except urllib.error.HTTPError as e:
-        err_body = ""
-        try:
-            err_body = e.read().decode("utf-8", errors="replace")[:400]
-        except OSError:
-            pass
-        finally:
-            e.close()
-        raise RuntimeError(f"{label} HTTP {e.code}: {err_body or e.reason}") from e
-    except urllib.error.URLError as e:
-        raise RuntimeError(f"{label} error: {e.reason}") from e
-
-
-def _parse_mcp_http_body(body: str, content_type: str, *, request_id: Any = None) -> dict[str, Any]:
-    text = (body or "").strip()
-    if not text:
-        return {}
-    if "text/event-stream" in (content_type or "").lower() or text.startswith(("event:", "data:")):
-        id_match: dict[str, Any] | None = None
-        rpc_resp: dict[str, Any] | None = None
-        last: dict[str, Any] = {}
-        for line in text.splitlines():
-            if line.startswith("data:"):
-                payload = line[5:].strip()
-                if payload and payload != "[DONE]":
-                    try:
-                        if isinstance(parsed := json.loads(payload), dict):
-                            last = parsed
-                            if (
-                                request_id is not None
-                                and type(parsed.get("id")) is type(request_id)
-                                and parsed.get("id") == request_id
-                                and ("result" in parsed or "error" in parsed)
-                            ):
-                                id_match = parsed
-                            elif "result" in parsed or "error" in parsed:
-                                rpc_resp = parsed
-                    except ValueError:
-                        pass
-        if id_match is not None:
-            return id_match
-        if rpc_resp is not None:
-            return rpc_resp
-        if last:
-            return last
-    try:
-        parsed = json.loads(text)
-        return parsed if isinstance(parsed, dict) else {"result": parsed}
-    except ValueError as e:
-        raise RuntimeError(f"Invalid MCP HTTP response: {e}") from e
-
-
-def _http_post_jsonrpc(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float) -> tuple[dict[str, Any], str]:
-    req_headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", **headers}
-    body, ct, sid = _http_post_raw(url, req_headers, payload, timeout, f"MCP ({url})")
-    return _parse_mcp_http_body(body, ct, request_id=payload.get("id")), sid
-
-
-def _http_session_key(url: str, base_headers: dict[str, str]) -> tuple[str, tuple[tuple[str, str], ...]]:
-    return (url, tuple(sorted((k.lower(), v) for k, v in base_headers.items())))
-
-
-def _http_init_session(url: str, base_headers: dict[str, str], timeout: float) -> str:
-    init_resp, sess_id = _http_post_jsonrpc(url, base_headers, _MCP_INIT_MSG, timeout=min(timeout, 20.0))
-    if "error" in init_resp:
-        raise RuntimeError(f"MCP initialize failed: {init_resp['error']}")
-    hdrs = {**base_headers, "Mcp-Session-Id": sess_id} if sess_id else base_headers
-    try:
-        _http_post_jsonrpc(url, hdrs, _MCP_INITIALIZED_MSG, timeout=5.0)
-    except RuntimeError:
-        pass
-    if sess_id:
-        with _HTTP_SESSIONS_LOCK:
-            _HTTP_SESSIONS[_http_session_key(url, base_headers)] = (time.monotonic(), sess_id)
-    return sess_id
-
-
-def _http_mcp_request(srv: dict[str, Any], method: str, params: dict[str, Any], timeout: float = 60.0) -> dict[str, Any]:
-    url = str(srv.get("url") or "").strip()
-    if not url:
-        raise RuntimeError("MCP HTTP server entry is missing 'url'")
-    base_headers = _normalize_kv(srv.get("headers"))
-    skey = _http_session_key(url, base_headers)
-    with _HTTP_SESSIONS_LOCK:
-        entry = _HTTP_SESSIONS.get(skey)
-        cached_sid = entry[1] if entry and (time.monotonic() - entry[0]) < _HTTP_SESSIONS_TTL_S else ""
-
-    def _send(sid: str):
-        hdrs = {**base_headers, "Mcp-Session-Id": sid} if sid else dict(base_headers)
-        return _http_post_jsonrpc(url, hdrs, {"jsonrpc": "2.0", "id": 2, "method": method, "params": params}, timeout=timeout)
-
-    sess_id = cached_sid or _http_init_session(url, base_headers, timeout)
-    try:
-        resp, new_sid = _send(sess_id)
-    except RuntimeError:
-        if not cached_sid:
-            raise
-        with _HTTP_SESSIONS_LOCK:
-            _HTTP_SESSIONS.pop(skey, None)
-        sess_id = _http_init_session(url, base_headers, timeout)
-        resp, new_sid = _send(sess_id)
-    if new_sid or sess_id:
-        with _HTTP_SESSIONS_LOCK:
-            _HTTP_SESSIONS[skey] = (time.monotonic(), new_sid or sess_id)
-    if "error" in resp:
-        raise RuntimeError(f"MCP {method} error: {resp['error']}")
-    return resp.get("result") if isinstance(resp.get("result"), dict) else {"value": resp.get("result")}
-
-
-class _StdioSession:
-    """Persistent stdio MCP server subprocess with a dedicated line-reader queue."""
-
-    def __init__(self, srv: dict[str, Any]):
-        self.srv = srv
-        self.lock = threading.Lock()
-        self.proc: subprocess.Popen | None = None
-        self._out_thread: threading.Thread | None = None
-        self._err_thread: threading.Thread | None = None
-        self.lines: queue.Queue[str | None] = queue.Queue()
-        self.err_tail: list[str] = []
-        self.next_id = 2
-        self.last_used = time.monotonic()
-
-    def is_alive(self) -> bool:
-        return self.proc is not None and self.proc.poll() is None
-
-    def close(self) -> None:
-        proc, self.proc = self.proc, None
-        out_t, self._out_thread = self._out_thread, None
-        err_t, self._err_thread = self._err_thread, None
-        if proc is not None:
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.close()
-                except (OSError, ValueError, RuntimeError):
-                    pass
-            if proc.poll() is None:
-                winplat.kill_tree(proc.pid)
-            try:
-                proc.wait(timeout=1.0)
-            except (OSError, subprocess.SubprocessError):
-                pass
-            for t in (out_t, err_t):
-                if t is not None and t.is_alive():
-                    t.join(timeout=0.5)
-            for stream, t in ((proc.stdout, out_t), (proc.stderr, err_t)):
-                if stream is not None and (t is None or not t.is_alive()):
-                    try:
-                        stream.close()
-                    except (OSError, ValueError, RuntimeError):
-                        pass
-
-    def _start(self, timeout: float) -> None:
-        self.close()
-        cmd = str(self.srv.get("command") or "").strip()
-        if not cmd:
-            raise RuntimeError("MCP stdio server entry is missing 'command'")
-        env = {**os.environ, **_normalize_kv(self.srv.get("env"))}
-        flags = (winplat.CREATE_NO_WINDOW | winplat.CREATE_NEW_PROCESS_GROUP) if winplat.IS_WINDOWS else 0
-        proc = subprocess.Popen(
-            [cmd, *(str(a) for a in (self.srv.get("args") or ()))],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=env, creationflags=flags,
-        )
-        lines: queue.Queue[str | None] = queue.Queue()
-        err_tail: list[str] = []
-
-        def _pump_out():
-            assert proc.stdout is not None
-            try:
-                for raw in proc.stdout:
-                    lines.put(raw.decode("utf-8", errors="replace"))
-            except (OSError, ValueError, RuntimeError):
-                pass
-            finally:
-                lines.put(None)
-
-        def _pump_err():
-            assert proc.stderr is not None
-            try:
-                for raw in proc.stderr:
-                    txt = raw.decode("utf-8", errors="replace").strip()
-                    if txt:
-                        err_tail.append(txt)
-                        if len(err_tail) > 20:
-                            del err_tail[:-20]
-            except (OSError, ValueError, RuntimeError):
-                pass
-
-        out_t = threading.Thread(target=_pump_out, daemon=True)
-        err_t = threading.Thread(target=_pump_err, daemon=True)
-        out_t.start()
-        err_t.start()
-        self.proc, self._out_thread, self._err_thread = proc, out_t, err_t
-        self.lines, self.err_tail, self.next_id = lines, err_tail, 2
-
-        init_payload = (json.dumps(_MCP_INIT_MSG) + "\n").encode("utf-8")
-        assert proc.stdin is not None
-        proc.stdin.write(init_payload)
-        proc.stdin.flush()
-        self._wait_for_id(1, "initialize", timeout)
-        proc.stdin.write((json.dumps(_MCP_INITIALIZED_MSG) + "\n").encode("utf-8"))
-        proc.stdin.flush()
-
-    def _wait_for_id(self, req_id: int, method: str, timeout: float) -> dict[str, Any]:
-        deadline = time.monotonic() + max(0.5, float(timeout))
-        while True:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                self.close()
-                raise RuntimeError(f"MCP stdio {method} timed out after {timeout}s")
-            try:
-                line = self.lines.get(timeout=rem)
-            except queue.Empty as e:
-                self.close()
-                raise RuntimeError(f"MCP stdio {method} timed out after {timeout}s") from e
-            if line is None:
-                err_txt = " | ".join(self.err_tail)[-400:]
-                self.close()
-                name = self.srv.get("name") or self.srv.get("command") or "stdio"
-                raise EOFError(f"MCP stdio server '{name}' returned no response for {method}. {err_txt}")
-            stripped = line.strip()
-            if not stripped.startswith("{"):
-                continue
-            try:
-                msg = json.loads(stripped)
-            except ValueError:
-                continue
-            if isinstance(msg, dict) and msg.get("id") == req_id:
-                if "error" in msg:
-                    raise RuntimeError(f"MCP {method} error: {msg['error']}")
-                res = msg.get("result")
-                return res if isinstance(res, dict) else {"value": res}
-
-    def request(self, method: str, params: dict[str, Any], timeout: float) -> dict[str, Any]:
-        with self.lock:
-            for attempt in range(2):
-                reused = self.is_alive()
-                try:
-                    if not reused:
-                        self._start(min(timeout, 30.0))
-                    req_id = self.next_id
-                    self.next_id += 1
-                    msg = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
-                    assert self.proc is not None and self.proc.stdin is not None
-                    self.proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
-                    self.proc.stdin.flush()
-                    res = self._wait_for_id(req_id, method, timeout)
-                    self.last_used = time.monotonic()
-                    return res
-                except (BrokenPipeError, OSError, EOFError) as exc:
-                    self.close()
-                    if reused and attempt == 0:
-                        continue
-                    raise RuntimeError(str(exc)) from exc
-            raise RuntimeError(f"MCP stdio {method} failed after retry")
-
-
-def _cleanup_stdio_pool(*, force: bool = False) -> None:
-    now = time.monotonic()
-    stale: list[tuple[_StdioSession, bool]] = []
-    with _STDIO_POOL_LOCK:
-        for key in list(_STDIO_POOL):
-            sess = _STDIO_POOL[key]
-            if force or not sess.is_alive() or (now - sess.last_used) > _STDIO_POOL_TTL_S:
-                locked = sess.lock.acquire(blocking=False)
-                if not locked and not force:
-                    continue
-                if force or not sess.is_alive() or (now - sess.last_used) > _STDIO_POOL_TTL_S:
-                    stale.append((_STDIO_POOL.pop(key), locked))
-                elif locked:
-                    sess.lock.release()
-    for sess, locked in stale:
-        try:
-            sess.close()
-        finally:
-            if locked:
-                sess.lock.release()
-
-
-atexit.register(_cleanup_stdio_pool, force=True)
-
-
-def _stdio_mcp_request(srv: dict[str, Any], method: str, params: dict[str, Any], timeout: float = 60.0) -> dict[str, Any]:
-    cmd = str(srv.get("command") or "").strip()
-    if not cmd:
-        raise RuntimeError("MCP stdio server entry is missing 'command'")
-    _cleanup_stdio_pool()
-    key = _server_cache_key(srv)
-    with _STDIO_POOL_LOCK:
-        sess = _STDIO_POOL.get(key)
-        if sess is None:
-            sess = _StdioSession(srv)
-            _STDIO_POOL[key] = sess
-    return sess.request(method, params, timeout)
-
-
-def _mcp_request(srv: dict[str, Any], method: str, params: dict[str, Any], timeout: float = 60.0) -> dict[str, Any]:
-    stype = str(srv.get("type") or "").strip().lower()
-    if stype == "sse":
-        raise RuntimeError("MCP SSE transport is not supported by AGY-Gemini (mcpCapabilities.sse is false); use http or stdio.")
-    if stype == "http" or (not stype and srv.get("url")):
-        return _http_mcp_request(srv, method, params, timeout=timeout)
-    return _stdio_mcp_request(srv, method, params, timeout=timeout)
-
-
-def _server_cache_key(srv: dict[str, Any]) -> str:
-    hdrs = _normalize_kv(srv.get("headers"))
-    raw_env = srv.get("env")
-    return json.dumps({
-        "name": srv.get("name"), "type": srv.get("type"), "url": srv.get("url"),
-        "command": srv.get("command"), "args": srv.get("args"),
-        "hdr_fp": hashlib.sha256(json.dumps(sorted(hdrs.items())).encode()).hexdigest()[:16] if hdrs else "",
-        "env_fp": hashlib.sha256(json.dumps(raw_env, sort_keys=True, default=str).encode()).hexdigest()[:16] if raw_env else "",
-    }, sort_keys=True)
+def configure_paths(state_dir: Path) -> None:
+    """Configure bridge registry and tool cache paths for ``state_dir``."""
+    global BRIDGES_FILE, BRIDGES_LOCK, TOOLS_CACHE_FILE
+    bridge_registry.configure_paths(state_dir)
+    BRIDGES_FILE = bridge_registry.BRIDGES_FILE
+    BRIDGES_LOCK = bridge_registry.BRIDGES_LOCK
+    TOOLS_CACHE_FILE = state_dir / "client-tools-cache.json"
 
 
 def _norm_id(value: str) -> str:
@@ -521,8 +90,12 @@ def parse_direct_servers(raw: str | None) -> tuple[str, set[str]]:
 
 
 def is_direct_server(
-    server_name: str, *, mode: str, direct_names: set[str],
-    client_kinds: set[str] | None = None, native: bool | None = None,
+    server_name: str,
+    *,
+    mode: str,
+    direct_names: set[str],
+    client_kinds: set[str] | None = None,
+    native: bool | None = None,
 ) -> bool:
     """Return True when ``server_name`` should be flattened onto top-level tools instead of deferred."""
     if mode == "all":
@@ -537,13 +110,6 @@ def is_direct_server(
     if client_kinds:
         return any(is_native_client_server(srv, ck) for ck in client_kinds)
     return True
-
-
-def _server_transport(srv: dict[str, Any]) -> str:
-    stype = str(srv.get("type") or "").strip().lower()
-    if stype:
-        return stype
-    return "http" if srv.get("url") else "stdio"
 
 
 def list_tools(bridge: dict[str, Any], *, query: str = "", refresh: bool = False) -> list[dict[str, Any]]:
@@ -573,9 +139,12 @@ def list_tools(bridge: dict[str, Any], *, query: str = "", refresh: bool = False
                 _TOOLS_ERROR_CACHE.pop(ckey, None)
         for t in raw_tools:
             if isinstance(t, dict) and t.get("name"):
-                item = {"server": sname, "name": str(t["name"]),
-                        "description": str(t.get("description") or "").strip(),
-                        "inputSchema": t.get("inputSchema") or {}}
+                item = {
+                    "server": sname,
+                    "name": str(t["name"]),
+                    "description": str(t.get("description") or "").strip(),
+                    "inputSchema": t.get("inputSchema") or {},
+                }
                 if not q or q in item["name"].lower() or q in item["description"].lower() or q in sname.lower():
                     found.append(item)
     return found
@@ -631,6 +200,29 @@ def _collect_bridge_servers(bridge: dict[str, Any] | None) -> list[tuple[dict[st
     return list(seen.values())
 
 
+def _probe_single_server(
+    srv: dict[str, Any], kinds: set[str], *, refresh: bool,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    sname = str(srv.get("name") or srv.get("url") or srv.get("command") or "mcp")
+    is_native = any(is_native_client_server(sname, ck) for ck in kinds)
+    info: dict[str, Any] = {
+        "name": sname,
+        "transport": _server_transport(srv),
+        "native": is_native,
+        "status": "ok",
+        "tool_count": 0,
+    }
+    try:
+        srv_tools = list_tools({"mcp_servers": [srv]}, refresh=refresh)
+    except RuntimeError as exc:
+        info["status"] = "error"
+        info["error"] = str(exc)
+        return info, []
+    tagged = [{**t, "native": is_native} for t in srv_tools]
+    info["tool_count"] = len(tagged)
+    return info, tagged
+
+
 def discover_client_inventory(
     *, bridge: dict[str, Any] | None = None, refresh: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -641,40 +233,33 @@ def discover_client_inventory(
         by_srv: dict[str, dict[str, Any]] = {}
         for item in cached:
             sname = str(item.get("server") or "mcp")
-            info = by_srv.setdefault(sname, {
-                "name": sname,
-                "transport": "cached",
-                "native": item.get("native") if isinstance(item.get("native"), bool) else True,
-                "status": "ok",
-                "tool_count": 0,
-            })
+            info = by_srv.setdefault(
+                sname,
+                {
+                    "name": sname,
+                    "transport": "cached",
+                    "native": item.get("native") if isinstance(item.get("native"), bool) else True,
+                    "status": "ok",
+                    "tool_count": 0,
+                },
+            )
             info["tool_count"] += 1
         return list(by_srv.values()), cached
     if not collected:
         return [], []
+    if len(collected) == 1:
+        results = [_probe_single_server(collected[0][0], collected[0][1], refresh=refresh)]
+    else:
+        max_workers = min(len(collected), _DISCOVERY_MAX_WORKERS)
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="agyg-mcp-disc") as pool:
+            futures = [pool.submit(_probe_single_server, srv, kinds, refresh=refresh) for srv, kinds in collected]
+            results = [fut.result() for fut in futures]
     servers_info: list[dict[str, Any]] = []
     live: list[dict[str, Any]] = []
-    for srv, kinds in collected:
-        sname = str(srv.get("name") or srv.get("url") or srv.get("command") or "mcp")
-        is_native = any(is_native_client_server(sname, ck) for ck in kinds)
-        info: dict[str, Any] = {
-            "name": sname,
-            "transport": _server_transport(srv),
-            "native": is_native,
-            "status": "ok",
-            "tool_count": 0,
-        }
-        try:
-            srv_tools = list_tools({"mcp_servers": [srv]}, refresh=refresh)
-        except RuntimeError as exc:
-            info["status"] = "error"
-            info["error"] = str(exc)
-            servers_info.append(info)
-            continue
-        tagged = [{**t, "native": is_native} for t in srv_tools]
-        info["tool_count"] = len(tagged)
+    for info, tagged in results:
         servers_info.append(info)
-        live.extend(tagged)
+        if tagged:
+            live.extend(tagged)
     if live:
         save_cached_client_tools(live)
     return servers_info, live
@@ -697,12 +282,21 @@ def search_client_tools(
 
     candidates = tools
     if srv_q:
-        exact = [t for t in tools if str(t.get("server") or "").strip().lower() == srv_q
-                 or _norm_id(str(t.get("server") or "")) == srv_norm]
-        candidates = exact if exact else [
-            t for t in tools
-            if srv_q in str(t.get("server") or "").lower() or (srv_norm and srv_norm in _norm_id(str(t.get("server") or "")))
+        exact = [
+            t
+            for t in tools
+            if str(t.get("server") or "").strip().lower() == srv_q or _norm_id(str(t.get("server") or "")) == srv_norm
         ]
+        candidates = (
+            exact
+            if exact
+            else [
+                t
+                for t in tools
+                if srv_q in str(t.get("server") or "").lower()
+                or (srv_norm and srv_norm in _norm_id(str(t.get("server") or "")))
+            ]
+        )
 
     scored: list[tuple[int, str, str, dict[str, Any]]] = []
     for t in candidates:
@@ -733,8 +327,14 @@ def search_client_tools(
     return [r[3] for r in scored[:max_items]], len(scored)
 
 
-def call_tool(bridge: dict[str, Any], tool_name: str, arguments: dict[str, Any] | None = None,
-              *, server: str = "", timeout: float = 90.0) -> dict[str, Any]:
+def call_tool(
+    bridge: dict[str, Any],
+    tool_name: str,
+    arguments: dict[str, Any] | None = None,
+    *,
+    server: str = "",
+    timeout: float = 90.0,
+) -> dict[str, Any]:
     servers = [s for s in (bridge.get("mcp_servers") or ()) if isinstance(s, dict)]
     if not servers:
         raise RuntimeError("No client MCP servers are attached to this session.")
@@ -742,7 +342,9 @@ def call_tool(bridge: dict[str, Any], tool_name: str, arguments: dict[str, Any] 
     if (want := (server or "").strip().lower()):
         target_srv = next((s for s in servers if str(s.get("name") or "").lower() == want), None)
         if target_srv is None:
-            raise RuntimeError(f"Client MCP server {server!r} not found (available: {', '.join(str(s.get('name') or '?') for s in servers)})")
+            raise RuntimeError(
+                f"Client MCP server {server!r} not found (available: {', '.join(str(s.get('name') or '?') for s in servers)})"
+            )
     elif len(servers) == 1:
         target_srv = servers[0]
     else:
@@ -756,8 +358,12 @@ def call_tool(bridge: dict[str, Any], tool_name: str, arguments: dict[str, Any] 
         if target_srv is None:
             ck = str(bridge.get("client_kind") or "").lower()
             target_srv = next((s for s in servers if ck and str(s.get("name") or "").lower().startswith(ck)), servers[0])
-    return _mcp_request(target_srv, "tools/call",
-                        {"name": tool_name, "arguments": arguments if isinstance(arguments, dict) else {}}, timeout=timeout)
+    return _mcp_request(
+        target_srv,
+        "tools/call",
+        {"name": tool_name, "arguments": arguments if isinstance(arguments, dict) else {}},
+        timeout=timeout,
+    )
 
 
 class SessionCancelledError(RuntimeError):
@@ -769,8 +375,13 @@ def call_acp_client(bridge: dict[str, Any], method: str, params: dict[str, Any],
     if not rpc_url:
         raise RuntimeError("Active ACP session does not expose a local RPC callback URL.")
     hdrs = {"Content-Type": "application/json", "Authorization": f"Bearer {str(bridge.get('rpc_token') or '').strip()}"}
-    body, _, _ = _http_post_raw(rpc_url.rstrip("/") + "/rpc", hdrs,
-                                {"method": method, "params": params, "timeout": timeout}, timeout + 5.0, "ACP RPC bridge")
+    body, _, _ = _http_post_raw(
+        rpc_url.rstrip("/") + "/rpc",
+        hdrs,
+        {"method": method, "params": params, "timeout": timeout},
+        timeout + 5.0,
+        "ACP RPC bridge",
+    )
     try:
         data = json.loads(body)
     except ValueError as e:
@@ -794,14 +405,7 @@ def confirm_with_client(
     cancel_label: str = "No, stop",
     timeout: float = 300.0,
 ) -> bool | None:
-    """Prompt the connected ACP client with a yes/no confirmation modal.
-
-    Uses ``elicitation/create`` (form mode) when advertised, falling back to
-    core ACP ``session/request_permission``. Returns ``True`` if confirmed,
-    ``False`` if declined/dismissed, or ``None`` if no interactive ACP client
-    handled the prompt (caller should fall back to non-interactive behavior).
-    Propagates ``SessionCancelledError`` if the session was cancelled.
-    """
+    """Prompt the connected ACP client with a yes/no confirmation modal."""
     br = resolve_bridge(project_or_cwd, sid=sid, allow_ambiguous=False)
     if not br or not br.get("rpc_url"):
         return None
@@ -874,3 +478,58 @@ def confirm_with_client(
     if isinstance(outcome, dict) and outcome.get("outcome") == "selected":
         return str(outcome.get("optionId") or "") == "confirm"
     return False
+
+
+__all__ = [
+    "BRIDGES_FILE",
+    "BRIDGES_LOCK",
+    "TOOLS_CACHE_FILE",
+    "SessionCancelledError",
+    "_BRIDGES_CACHE",
+    "_BRIDGES_CACHE_LOCK",
+    "_HTTP_SESSIONS",
+    "_HTTP_SESSIONS_LOCK",
+    "_STDIO_POOL",
+    "_STDIO_POOL_LOCK",
+    "_StdioSession",
+    "_TOOLS_CACHE",
+    "_TOOLS_CACHE_LOCK",
+    "_TOOLS_CACHE_TTL_S",
+    "_TOOLS_ERROR_CACHE",
+    "_cleanup_stdio_pool",
+    "_disambiguate_by_active_turn",
+    "_http_init_session",
+    "_http_mcp_request",
+    "_http_post_jsonrpc",
+    "_http_post_raw",
+    "_http_session_key",
+    "_mcp_request",
+    "_norm_id",
+    "_normalize_kv",
+    "_parse_mcp_http_body",
+    "_prune_dead",
+    "_read_raw_bridges",
+    "_server_cache_key",
+    "_server_transport",
+    "_stdio_mcp_request",
+    "active_bridges",
+    "bridge_registry",
+    "call_acp_client",
+    "call_tool",
+    "configure_paths",
+    "confirm_with_client",
+    "discover_client_inventory",
+    "discover_client_tools",
+    "is_direct_server",
+    "is_native_client_server",
+    "list_tools",
+    "load_cached_client_tools",
+    "parse_direct_servers",
+    "register_bridge",
+    "resolve_bridge",
+    "save_cached_client_tools",
+    "search_client_tools",
+    "transport",
+    "unregister_bridge",
+    "winplat",
+]

@@ -281,7 +281,7 @@ def skill_search_roots(
             for rel in PROJECT_SKILL_REL_DIRS:
                 _add("project", base / rel)
 
-    raw_extras: list[str | Path] = list(extra_dirs) if extra_dirs is not None else _split_env_dirs(os.environ.get("AGY_GEMINI_SKILLS_DIRS"))
+    raw_extras: list[str | Path] = list(extra_dirs) if extra_dirs is not None else _split_env_dirs(config.setting("AGY_GEMINI_SKILLS_DIRS"))
     for item in raw_extras:
         _add("extra", Path(item))
 
@@ -309,7 +309,7 @@ def discover_skills(
         os.path.normcase(os.path.abspath(cwd)) if cwd else "",
         tuple(str(d) for d in (extra_dirs or ())),
         bool(include_user),
-        os.environ.get("AGY_GEMINI_SKILLS_DIRS", ""),
+        config.setting("AGY_GEMINI_SKILLS_DIRS"),
         str(config.HOME),
         str(Path.home()) if include_user else "",
     )

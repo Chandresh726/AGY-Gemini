@@ -68,17 +68,17 @@ def normalize_url(url: str | None) -> str:
 
 
 def profile_dir() -> Path:
-    raw = (os.environ.get("AGY_GEMINI_BROWSER_PROFILE") or "").strip()
+    raw = config.setting("AGY_GEMINI_BROWSER_PROFILE").strip()
     return Path(raw).expanduser() if raw else config.BROWSER_PROFILE
 
 
 def browser_args() -> list[str]:
-    return winplat.split_args(os.environ.get("AGY_GEMINI_BROWSER_ARGS", ""))
+    return winplat.split_args(config.setting("AGY_GEMINI_BROWSER_ARGS"))
 
 
 def browser_env() -> dict[str, str]:
     env = dict(os.environ)
-    if os.environ.get("AGY_GEMINI_STRIP_PROXY") == "1":
+    if config.setting("AGY_GEMINI_STRIP_PROXY") == "1":
         env = {k: v for k, v in env.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")}
     return env
 
@@ -104,7 +104,7 @@ def installed_browsers() -> list[str]:
 
 
 def browser_binary() -> str | None:
-    configured = (os.environ.get("AGY_GEMINI_BROWSER") or "").strip()
+    configured = config.setting("AGY_GEMINI_BROWSER").strip()
     if configured:
         expanded = os.path.expandvars(os.path.expanduser(configured.strip("'\"")))
         return os.path.abspath(expanded) if os.path.isfile(expanded) else shutil.which(expanded)
@@ -283,7 +283,7 @@ def minimize_window(target_id: str = "") -> bool:
 # ---------------------------------------------------------------- Chromium lifecycle
 def _ensure_browser_via_server(*, visible: bool | None) -> bool:
     """Delegate Chrome launch to the long-lived local MCP server so it lives outside ephemeral ACP job objects."""
-    if (os.environ.get("AGY_GEMINI_BROWSER_DIRECT") or "").strip().lower() in ("1", "true", "yes"):
+    if config.setting("AGY_GEMINI_BROWSER_DIRECT").strip().lower() in ("1", "true", "yes"):
         return False
     server_pid = config.read_pid(config.SERVER_PID) if config.SERVER_PID.exists() else None
     if not server_pid or server_pid == os.getpid() or not winplat.pid_alive(server_pid):
@@ -336,7 +336,7 @@ def ensure_browser(*, visible: bool | None = None, via_server: bool = True) -> N
 def _launch_browser(*, visible: bool | None) -> None:
     binary = browser_binary()
     if not binary:
-        configured = (os.environ.get("AGY_GEMINI_BROWSER") or "").strip()
+        configured = config.setting("AGY_GEMINI_BROWSER").strip()
         if configured:
             raise RuntimeError(f"configured browser {configured!r} (AGY_GEMINI_BROWSER) was not found")
         raise RuntimeError("no Chrome/Edge/Brave/Vivaldi found (install one or set AGY_GEMINI_BROWSER)")
@@ -362,7 +362,7 @@ def _launch_browser(*, visible: bool | None) -> None:
         ):
             if flag not in arg_flags:
                 args.append(flag)
-    profile_name = (os.environ.get("AGY_GEMINI_BROWSER_PROFILE_DIR") or "Default").strip() or "Default"
+    profile_name = (config.setting("AGY_GEMINI_BROWSER_PROFILE_DIR") or "Default").strip() or "Default"
     log_fd = config.open_log_file(config.BROWSER_LOG, 2 * 1024 * 1024)
     try:
         proc = winplat.popen_detached(
@@ -651,7 +651,7 @@ def _is_blank_gemini_url(url: str) -> bool:
 
 
 def with_ui_lang(url: str) -> str:
-    lang = (os.environ.get("AGY_GEMINI_UI_LANG") or "").strip()
+    lang = config.setting("AGY_GEMINI_UI_LANG").strip()
     if not lang or not url:
         return url
     p = urllib.parse.urlsplit(url)
@@ -675,7 +675,7 @@ def conversation_id(url: str) -> str | None:
 def claim_warm_tab(account: str = "", owner: str = "") -> bool:
     if not config.warm_tab_enabled() or not cdp_up():
         return False
-    want_acct = (account or (os.environ.get("AGY_GEMINI_ACCOUNT") or "").strip()).strip().lower()
+    want_acct = (account or config.setting("AGY_GEMINI_ACCOUNT").strip()).strip().lower()
     now = time.time()
     try:
         with config.file_lock(config.WARM_TAB_FILE.with_suffix(".lock")):
@@ -1026,7 +1026,7 @@ _PREWARM_READY_JS = f"({EDITOR_READY_JS}) || /^https:\\/\\/(?:www\\.)?google\\.[
 def prewarm_tab(account: str | None = None, *, sync: bool = False) -> bool:
     if not config.warm_tab_enabled() or not cdp_up() or verification_active():
         return False
-    acct = ((os.environ.get("AGY_GEMINI_ACCOUNT") or "").strip() if account is None else account).strip()
+    acct = (config.setting("AGY_GEMINI_ACCOUNT").strip() if account is None else account).strip()
     prewarm_lock = config.CACHE_DIR / "warm-prewarm.lock"
     if not sync:
         if _prewarm_in_progress():

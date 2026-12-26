@@ -365,6 +365,58 @@ class TestConfigAndWinplat(unittest.TestCase):
             "Session limit",
         )
 
+    def test_config_env_settings_honored_without_os_environ_mutation(self) -> None:
+        from agy_gemini.mcp import confinement, lifecycle, routes
+
+        ro_dir = self.tmp / "protected-ro"
+        ro_dir.mkdir()
+        extra_bin = self.tmp / "extra-bin"
+        extra_bin.mkdir()
+        cfg_file = self.tmp / "config.env"
+        srv_file = self.tmp / "server.env"
+        cfg_file.write_text(
+            f"AGY_GEMINI_READONLY={ro_dir}\n"
+            "AGY_GEMINI_ALLOWED_HOSTS=cfg.example.test\n"
+            f"AGY_GEMINI_PATH={extra_bin}\n",
+            encoding="utf-8",
+        )
+        srv_file.write_text("", encoding="utf-8")
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("AGY_GEMINI_READONLY", "AGY_GEMINI_ALLOWED_HOSTS", "AGY_GEMINI_PATH")
+        }
+        with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch.object(config, "CONFIG", cfg_file),
+            mock.patch.object(config, "SERVER_ENV", srv_file),
+        ):
+            self.assertEqual(config.setting("AGY_GEMINI_READONLY"), str(ro_dir))
+            self.assertNotIn("AGY_GEMINI_READONLY", os.environ)
+
+            _, _, readonly, _ = confinement.build_protection_lists(
+                here=self.tmp / "app",
+                state_dir=self.tmp / "state",
+                full=True,
+                client_profile="",
+            )
+            self.assertIn(os.path.normcase(os.path.realpath(str(ro_dir))), readonly)
+
+            self.assertEqual(routes._route_setting("AGY_GEMINI_ALLOWED_HOSTS"), "cfg.example.test")
+            srv_file.write_text("AGY_GEMINI_ALLOWED_HOSTS=srv.example.test\n", encoding="utf-8")
+            self.assertEqual(routes._route_setting("AGY_GEMINI_ALLOWED_HOSTS"), "srv.example.test")
+            with mock.patch.dict(os.environ, {"AGY_GEMINI_ALLOWED_HOSTS": "env.example.test"}):
+                self.assertEqual(routes._route_setting("AGY_GEMINI_ALLOWED_HOSTS"), "env.example.test")
+
+            child = lifecycle.server_env_for_child()
+            self.assertEqual(child.get("AGY_GEMINI_PATH"), str(extra_bin))
+            self.assertTrue(
+                child.get("PATH", "").startswith(str(extra_bin) + os.pathsep)
+                or child.get("PATH") == str(extra_bin)
+            )
+            self.assertNotIn("AGY_GEMINI_PATH", os.environ)
+
 
 if __name__ == "__main__":
     unittest.main()

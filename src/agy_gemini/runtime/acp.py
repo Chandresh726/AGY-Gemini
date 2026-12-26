@@ -905,8 +905,8 @@ async def _replay_session_history(s: Session, *, cwd: str | None = None) -> None
 
 
 def _ensure_server_running() -> bool:
-    from agy_gemini.cli import commands
-    return commands.ensure_server_running()
+    from agy_gemini.mcp import lifecycle
+    return lifecycle.ensure_server_running()
 
 
 def _close_session_tabs(sid: str | None, session: Session | None) -> None:

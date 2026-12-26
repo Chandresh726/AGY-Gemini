@@ -96,16 +96,16 @@ class ChatBusyError(BridgeError):
 
 # ---------------------------------------------------------------- settings & helpers
 def account_default() -> str:
-    return (os.environ.get("AGY_GEMINI_ACCOUNT") or "").strip()
+    return config.setting("AGY_GEMINI_ACCOUNT").strip()
 
 
 def connector_name() -> str:
-    return (os.environ.get("AGY_GEMINI_CONNECTOR") or config.DEFAULT_CONNECTOR).strip() or config.DEFAULT_CONNECTOR
+    return (config.setting("AGY_GEMINI_CONNECTOR") or config.DEFAULT_CONNECTOR).strip() or config.DEFAULT_CONNECTOR
 
 
 def _env_int(name: str, default: int) -> int:
     try:
-        return max(1, int(os.environ.get(name, "") or default))
+        return max(1, int(config.setting(name) or default))
     except ValueError:
         return default
 
@@ -258,11 +258,11 @@ _PUBLIC_HEALTH_TTL_S = 60.0
 
 
 def check_mcp_server() -> None:
-    if os.environ.get("AGY_GEMINI_SKIP_SERVER_CHECK") == "1":
+    if config.setting("AGY_GEMINI_SKIP_SERVER_CHECK") == "1":
         return
     settings = config.server_settings()
     port, public_url = settings["PORT"], settings["PUBLIC_URL"]
-    if os.environ.get("AGY_GEMINI_SKIP_LOCAL_HEALTH") != "1":
+    if config.setting("AGY_GEMINI_SKIP_LOCAL_HEALTH") != "1":
         local_url = f"http://127.0.0.1:{port}/health"
         if not config.http_health_ok(local_url, timeout=3.0, use_proxy=False, expect_app="agy-gemini"):
             raise ServerError(f'No AGY-Gemini MCP server is answering at {local_url}. Start it with "agy-gemini server start".')
@@ -272,7 +272,7 @@ def check_mcp_server() -> None:
     if isinstance(cached, dict) and cached.get("url") == public_url and (time.time() - float(cached.get("ts") or 0)) < _PUBLIC_HEALTH_TTL_S:
         return
     if not config.http_health_ok(f"{public_url}/health", timeout=4.0,
-                                 use_proxy=(os.environ.get("AGY_GEMINI_STRIP_PROXY") != "1"), expect_app="agy-gemini"):
+                                 use_proxy=(config.setting("AGY_GEMINI_STRIP_PROXY") != "1"), expect_app="agy-gemini"):
         raise ServerError(f'The server is running but {public_url} doesn\'t reach AGY-Gemini; check the tunnel ("agy-gemini tunnel status").')
     try:
         config.write_json(_PUBLIC_HEALTH_CACHE, {"url": public_url, "ts": time.time()}, fsync=False)
@@ -1727,7 +1727,7 @@ def _main(argv: list[str] | None = None) -> int:
     ap.add_argument("--resume-chat")
     ap.add_argument("--stop-if-busy", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--persistent-chat", action="store_true", help=argparse.SUPPRESS)
-    ap.add_argument("--session-id", default=os.environ.get("AGY_GEMINI_SESSION_ID", ""), help=argparse.SUPPRESS)
+    ap.add_argument("--session-id", default=config.setting("AGY_GEMINI_SESSION_ID"), help=argparse.SUPPRESS)
     ap.add_argument("--queue-only", "--inbox-only", dest="queue_only", action="store_true")
     ap.add_argument("--task", action="store_true")
     ap.add_argument("--window", type=float, default=10)

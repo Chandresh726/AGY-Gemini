@@ -73,6 +73,7 @@ class Provider:
         self.failures: dict[str, int] = {}
         self.failed_at: list[float] = []
         self._lock = threading.Lock()
+        self._io_lock = threading.Lock()
         data = config.read_json(path, None)
         if isinstance(data, dict):
             for attr, model in _STORE_MODELS:
@@ -87,16 +88,18 @@ class Provider:
                         _LOG.warning("Skipping malformed OAuth %s entry %r: %s", attr, k, exc)
                 setattr(self, attr, loaded)
 
-    def _save_locked(self) -> None:
+    def _snapshot_locked(self) -> str:
         now = time.time()
         self.access = {k: v for k, v in self.access.items() if not v.expires_at or v.expires_at > now}
         self.refresh = {k: v for k, v in self.refresh.items() if not v.expires_at or v.expires_at > now}
         payload = {attr: {k: v.model_dump(mode="json") for k, v in getattr(self, attr).items()} for attr, _ in _STORE_MODELS}
-        config.write_private(self.path, json.dumps(payload))
+        return json.dumps(payload)
 
     def _save(self) -> None:
-        with self._lock:
-            self._save_locked()
+        with self._io_lock:
+            with self._lock:
+                serialized = self._snapshot_locked()
+            config.write_private(self.path, serialized)
 
     async def get_client(self, client_id: str):
         with self._lock:
@@ -110,7 +113,7 @@ class Provider:
                 for cid in idle[: len(self.clients) - MAX_CLIENTS + 1]:
                     del self.clients[cid]
             self.clients[client_info.client_id] = client_info
-            self._save_locked()
+        await asyncio.to_thread(self._save)
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         now = time.time()
@@ -126,27 +129,32 @@ class Provider:
         return f"{self.public_url}/login?req={req}"
 
     async def load_authorization_code(self, client, authorization_code: str):
-        code = self.codes.get(authorization_code)
+        with self._lock:
+            code = self.codes.get(authorization_code)
         return code if code and code.client_id == client.client_id and code.expires_at > time.time() else None
 
-    def _issue_locked(self, client_id: str, scopes: list[str], resource: str | None) -> OAuthToken:
+    def _issue_in_memory_locked(self, client_id: str, scopes: list[str], resource: str | None) -> OAuthToken:
         now = int(time.time())
         at, rt = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         self.access[at] = AccessToken(token=at, client_id=client_id, scopes=scopes,
                                       expires_at=now + self.access_ttl, resource=resource, subject="owner")
         self.refresh[rt] = RefreshToken(token=rt, client_id=client_id, scopes=scopes,
                                         expires_at=now + self.refresh_ttl, resource=resource, subject="owner")
-        self._save_locked()
         return OAuthToken(access_token=at, expires_in=self.access_ttl, scope=" ".join(scopes), refresh_token=rt)
 
     def _issue(self, client_id: str, scopes: list[str], resource: str | None) -> OAuthToken:
         with self._lock:
-            return self._issue_locked(client_id, scopes, resource)
+            token = self._issue_in_memory_locked(client_id, scopes, resource)
+        self._save()
+        return token
 
     async def exchange_authorization_code(self, client, authorization_code: AuthorizationCode) -> OAuthToken:
-        if self.codes.pop(authorization_code.code, None) is None:
-            raise TokenError("invalid_grant", "authorization code already used")
-        return self._issue(client.client_id, authorization_code.scopes, authorization_code.resource)
+        with self._lock:
+            if self.codes.pop(authorization_code.code, None) is None:
+                raise TokenError("invalid_grant", "authorization code already used")
+            token = self._issue_in_memory_locked(client.client_id, authorization_code.scopes, authorization_code.resource)
+        await asyncio.to_thread(self._save)
+        return token
 
     async def load_refresh_token(self, client, refresh_token: str):
         with self._lock:
@@ -159,7 +167,9 @@ class Provider:
         with self._lock:
             if self.refresh.pop(refresh_token.token, None) is None:
                 raise TokenError("invalid_grant", "refresh token already used")
-            return self._issue_locked(client.client_id, scopes or refresh_token.scopes, refresh_token.resource)
+            token = self._issue_in_memory_locked(client.client_id, scopes or refresh_token.scopes, refresh_token.resource)
+        await asyncio.to_thread(self._save)
+        return token
 
     async def load_access_token(self, token: str):
         with self._lock:
@@ -170,7 +180,7 @@ class Provider:
         with self._lock:
             self.access.pop(token.token, None)
             self.refresh.pop(token.token, None)
-            self._save_locked()
+        await asyncio.to_thread(self._save)
 
 
 def render_login_page(provider: Provider, req: str, scope_note: str, error: str = "", status: int = 200) -> HTMLResponse:
