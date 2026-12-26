@@ -8,52 +8,59 @@ import os
 import re
 import threading
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
 
 from agy_gemini.browser import chrome
 from agy_gemini.core import config, winplat
-from agy_gemini.runtime import chats, compaction, skills
+from agy_gemini.runtime import activity, chats, compaction, skills
+from agy_gemini.runtime.activity import (  # noqa: F401
+    ABS_PATH,
+    INBOX_TOOLS,
+    LIVE_USAGE_MIN_INTERVAL_S,
+    active_runs,
+    activity_offset as _activity_offset,
+    build_live_pressure as _build_live_pressure,
+    evidence_paths,
+    is_plumbing,
+    under,
+)
+from agy_gemini.runtime.session import (  # noqa: F401
+    COMPACTED_RECENT_KEEP,
+    EXIT_HINTS,
+    GOOGLE_VERIFICATION_EXIT,
+    GOOGLE_VERIFICATION_HINT,
+    HISTORY_KEEP,
+    MAX_PINNED_QIDS,
+    MAX_SAVED_QIDS,
+    SAVED,
+    USAGE_LIMIT_EXIT,
+    Session,
+    Sink,
+    _COMPACT_CMD_PREFIX_RE,
+    _DELEGATE_CALLBACK_RE,
+    _NEW_CMD_PREFIX_RE,
+    _slice_after_qid,
+    active_qids,
+    compaction_path,
+    extract_compact_command,
+    extract_new_chat_command,
+    history_note,
+    is_delegate_callback,
+    load_session,
+    normalize_plan_entries,
+    read_compaction_summary,
+    record_pinned_qid,
+    record_turn_qid as _record_turn_qid,
+    reset_session_context,
+    save_session,
+    strip_progress,
+    uncompacted_qids,
+    valid_sid,
+)
 
-USAGE_LIMIT_EXIT = 7
-GOOGLE_VERIFICATION_EXIT = 9
-GOOGLE_VERIFICATION_HINT = (
-    "Google requires browser verification. Run `agy-gemini browser open` on the bridge machine, "
-    "complete verification in Chrome, then retry."
-)
-EXIT_HINTS = {
-    1: "timeout, browser or account error",
-    3: "Gemini reported no tools in this chat after a retry (connector off, tool-call limit, or server restarted)",
-    4: "no live session (--queue-only)",
-    5: "plan or mode not available for this account",
-    6: "connector missing in this account",
-    USAGE_LIMIT_EXIT: "Gemini usage limit reached.",
-    8: "MCP server or tunnel is down",
-    GOOGLE_VERIFICATION_EXIT: GOOGLE_VERIFICATION_HINT,
-}
-SAVED = (
-    "cwd", "mode", "model", "thought_level", "started", "chat", "chat_account", "chat_mode",
-    "qids", "pinned_qids", "plan", "chat_turns", "chat_est_tokens", "chat_tool_calls",
-    "chat_dom_chars", "last_turn_ts", "prior_chats", "title",
-    "reset_through_qid", "compacted_through_qid", "compacted_at", "compact_failures",
-    "last_turn_cancelled",
-    "system_prompt", "client_instructions",
-)
-HISTORY_KEEP = 6
-COMPACTED_RECENT_KEEP = 3
-MAX_SAVED_QIDS = 200
-MAX_PINNED_QIDS = 4
-ABS_PATH = re.compile(r"(?<![\w.~-])(/[\w.@+-]+(?:/[\w.@+-]+)*)")
-INBOX_TOOLS = ("submit_answer", "report_progress")
-_NEW_CMD_PREFIX_RE = re.compile(r"^(?P<prefix>\s*)/new(?:\s+|$)", re.I)
-_COMPACT_CMD_PREFIX_RE = re.compile(r"^\s*/compact(?:\s+(?P<focus>.*))?$", re.I | re.S)
-_DELEGATE_CALLBACK_RE = re.compile(
-    r"^\s*(?:Delegated task\s+[\"']|Subagent\s+[\"']|<delegate_result>|\[delegate\b)",
-    re.I,
-)
+META_PREFIX = "[agyg-meta] "
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}")
 _BACKGROUND_TASKS: set[asyncio.Task] = set()
-under = config.is_under
 
 
 def _spawn_bg(coro) -> None:
@@ -62,347 +69,37 @@ def _spawn_bg(coro) -> None:
     task.add_done_callback(_BACKGROUND_TASKS.discard)
 
 
-def valid_sid(sid) -> bool:
-    return isinstance(sid, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", sid) is not None
+def belongs_to(
+    rec: dict,
+    me: str,
+    my_cwd: str,
+    runs: dict[str, str] | None = None,
+    *,
+    sid: str = "",
+) -> bool:
+    return activity.belongs_to(rec, me, my_cwd, runs=runs, sid=sid, active_runs_fn=active_runs)
 
 
-def normalize_plan_entries(raw: object) -> list[dict[str, str]]:
-    """Normalize update_plan entries to {content, status, priority} dicts."""
-    if not isinstance(raw, (list, tuple)):
-        return []
-    out: list[dict[str, str]] = []
-    for item in raw:
-        if not isinstance(item, dict) or not item.get("content"):
-            continue
-        status = str(item.get("status") or "pending").lower()
-        if status not in ("pending", "in_progress", "completed"):
-            status = "pending"
-        priority = str(item.get("priority") or "medium").lower()
-        if priority not in ("high", "medium", "low"):
-            priority = "medium"
-        out.append({"content": str(item["content"]), "status": status, "priority": priority})
-    return out
-
-
-def is_delegate_callback(text: str) -> bool:
-    """Return True when a prompt looks like an automated subagent/delegate completion callback."""
-    return bool(_DELEGATE_CALLBACK_RE.match(text or ""))
-
-
-def compaction_path(session: "Session") -> Path:
-    """Return the per-session compaction checkpoint markdown path."""
-    return compaction.checkpoint_path(session.cwd, session.id)
-
-
-def read_compaction_summary(session: "Session") -> str:
-    """Read the saved compaction checkpoint for ``session``, or empty string if absent."""
-    return compaction.read_summary(session.cwd, session.id)
-
-
-def _slice_after_qid(qids: list[str], marker: str) -> list[str]:
-    cleaned = (marker or "").strip()
-    if cleaned and cleaned in qids:
-        idx = len(qids) - 1 - qids[::-1].index(cleaned)
-        return qids[idx + 1:]
-    return qids
-
-
-def active_qids(session: "Session") -> list[str]:
-    """Return session qids recorded after the latest /new cutoff (if any)."""
-    return _slice_after_qid(list(session.qids or []), session.reset_through_qid)
-
-
-def uncompacted_qids(session: "Session", *, has_summary: bool | None = None) -> list[str]:
-    """Return active session qids recorded after ``session.compacted_through_qid``."""
-    qids = active_qids(session)
-    if has_summary is False:
-        return qids
-    return _slice_after_qid(qids, session.compacted_through_qid)
-
-
-def record_pinned_qid(session: "Session", qid: str, prompt_text: str) -> None:
-    """Pin non-delegate human prompts (first goal + most recent human prompts)."""
-    if not qid or is_delegate_callback(prompt_text):
-        return
-    pinned = [q for q in (session.pinned_qids or []) if q]
-    if qid in pinned:
-        return
-    if not pinned:
-        session.pinned_qids = [qid]
-        return
-    # Always preserve the first human prompt plus the most recent (MAX_PINNED_QIDS - 1) human prompts.
-    first = pinned[0]
-    tail = [q for q in pinned[1:] if q != first] + [qid]
-    session.pinned_qids = [first] + tail[-(MAX_PINNED_QIDS - 1):]
-
-
-def reset_session_context(session: "Session", *, persist: bool = False) -> None:
-    """Clear conversation, plan, and compaction state for a clean-slate /new reset."""
-    session.chat = session.chat_account = None
-    session.chat_mode = ""
-    session.chat_turns = 0
-    session.chat_est_tokens = 0
-    session.chat_tool_calls = 0
-    session.chat_dom_chars = 0
-    session.last_turn_ts = 0.0
-    session.plan = []
-    session.pinned_qids = []
-    if session.qids:
-        session.reset_through_qid = session.qids[-1]
-    session.compacted_through_qid = ""
-    session.compacted_at = ""
-    session.compact_failures = 0
-    session.last_turn_cancelled = False
-    try:
-        compaction_path(session).unlink(missing_ok=True)
-    except OSError:
-        pass
-    if persist:
-        session.save()
-
-
-@dataclass
-class Session:
-    """Persistent conversation state plus runtime handles for an active turn."""
-
-    id: str
-    cwd: str
-    model: str = ""
-    mode: str = ""
-    thought_level: str = ""
-    started: bool = False
-    chat: str | None = None
-    qids: list[str] = field(default_factory=list)
-    pinned_qids: list[str] = field(default_factory=list)
-    plan: list[dict[str, str]] = field(default_factory=list)
-    task: bool | None = None
-    window: str | None = None
-    timeout: str | None = None
-    account: str | None = None
-    chat_account: str | None = None
-    chat_mode: str = ""
-    chat_turns: int = 0
-    chat_est_tokens: int = 0
-    chat_tool_calls: int = 0
-    chat_dom_chars: int = 0
-    last_turn_ts: float = 0.0
-    prior_chats: list[str] = field(default_factory=list)
-    title: str = ""
-    reset_through_qid: str = ""
-    compacted_through_qid: str = ""
-    compacted_at: str = ""
-    compact_failures: int = 0
-    last_turn_cancelled: bool = False
-    system_prompt: str = ""
-    client_instructions: str = ""
-    client_kind: str = "generic"
-    mcp_servers: list[dict] = field(default_factory=list)
-    proc: asyncio.subprocess.Process | None = field(default=None, init=False, repr=False)
-    cancelled: bool = field(default=False, init=False)
-    _stop_sent: bool = field(default=False, init=False, repr=False)
-    _stop_thread: threading.Thread | None = field(default=None, init=False, repr=False)
-    _stop_abort: threading.Event | None = field(default=None, init=False, repr=False)
-    run_key: str = field(default="", init=False)
-
-    def __post_init__(self) -> None:
-        if not valid_sid(self.id):
-            raise ValueError(f"invalid session id: {self.id!r}")
-        self.cwd = self.cwd or os.getcwd()
-        if self.mode:
-            self.mode = config.valid_mode(self.mode, self.account)
-            self.task = self.mode == "task"
-        elif self.task is not None:
-            self.task = bool(self.task)
-            self.mode = "task" if self.task else "chat"
-        else:
-            self.mode = config.current_default_mode(self.account)
-            self.task = self.mode == "task"
-        if self.model:
-            self.model = config.normalize_model_id(self.model, self.account)
-        else:
-            self.model = config.current_default_model(mode=self.mode, account=self.account)
-        self.thought_level = (
-            config.valid_thought_level(self.thought_level, self.account)
-            if self.thought_level
-            else config.current_default_thought_level(self.account)
-        )
-        self.qids = list(self.qids or [])
-        self.pinned_qids = [str(q) for q in (self.pinned_qids or []) if q]
-        self.plan = normalize_plan_entries(self.plan)
-        self.chat_mode = str(self.chat_mode or "").strip().lower()
-        if self.chat_mode not in ("chat", "task"):
-            self.chat_mode = self.mode if self.chat else ""
-        self.chat_turns = max(0, int(self.chat_turns or 0))
-        self.chat_est_tokens = max(0, int(self.chat_est_tokens or 0))
-        self.chat_tool_calls = max(0, int(self.chat_tool_calls or 0))
-        self.chat_dom_chars = max(0, int(self.chat_dom_chars or 0))
-        self.last_turn_ts = max(0.0, float(self.last_turn_ts or 0.0))
-        self.prior_chats = list(self.prior_chats or [])
-        self.title = str(self.title or "")
-        self.reset_through_qid = str(self.reset_through_qid or "")
-        self.compacted_through_qid = str(self.compacted_through_qid or "")
-        self.compacted_at = str(self.compacted_at or "")
-        self.compact_failures = max(0, int(self.compact_failures or 0))
-        self.system_prompt = str(self.system_prompt or "")
-        self.client_instructions = str(self.client_instructions or "")
-        self.client_kind = str(self.client_kind or "generic")
-        self.mcp_servers = list(self.mcp_servers or [])
-
-    def save(self) -> None:
-        config.write_private(config.SESS_DIR / f"{self.id}.json", json.dumps({k: getattr(self, k) for k in SAVED}), fsync=False)
-
-    @classmethod
-    def exists(cls, sid: str) -> bool:
-        return valid_sid(sid) and (config.SESS_DIR / f"{sid}.json").exists()
-
-    @classmethod
-    def load(cls, sid: str, cwd: str | None = None) -> "Session":
-        if not valid_sid(sid):
-            raise ValueError(f"invalid session id: {sid!r}")
-        data = config.read_json(config.SESS_DIR / f"{sid}.json", None)
-        if not isinstance(data, dict):
-            mode = config.current_default_mode()
-            data = {"cwd": cwd, "mode": mode, "model": config.current_default_model(mode=mode), "started": True}
-        mode = str(data.get("mode") or "").strip().lower() or ("task" if "mode" not in data else "")
-        return cls(
-            id=sid, cwd=cwd or data.get("cwd") or os.getcwd(),
-            mode=mode,
-            model=data.get("model") or "",
-            thought_level=str(data.get("thought_level") or ""),
-            started=bool(data.get("started", False)), chat=data.get("chat"),
-            chat_account=data.get("chat_account"),
-            chat_mode=str(data.get("chat_mode") or ""),
-            qids=data.get("qids") or [],
-            pinned_qids=data.get("pinned_qids") or [],
-            plan=data.get("plan") or [],
-            chat_turns=int(data.get("chat_turns") or 0),
-            chat_est_tokens=int(data.get("chat_est_tokens") or 0),
-            chat_tool_calls=int(data.get("chat_tool_calls") or 0),
-            chat_dom_chars=int(data.get("chat_dom_chars") or 0),
-            last_turn_ts=float(data.get("last_turn_ts") or 0.0),
-            prior_chats=list(data.get("prior_chats") or []),
-            title=str(data.get("title") or ""),
-            reset_through_qid=str(data.get("reset_through_qid") or ""),
-            compacted_through_qid=str(data.get("compacted_through_qid") or ""),
-            compacted_at=str(data.get("compacted_at") or ""),
-            compact_failures=int(data.get("compact_failures") or 0),
-            last_turn_cancelled=bool(data.get("last_turn_cancelled", False)),
-            system_prompt=str(data.get("system_prompt") or ""),
-            client_instructions=str(data.get("client_instructions") or ""),
-        )
-
-
-class Sink:
-    async def progress(self, line: str) -> None: ...
-    async def update(self, text: str) -> None: ...
-    async def tool_start(self, rec: dict) -> None: ...
-    async def tool_progress(self, rec: dict) -> None: ...
-    async def tool_end(self, rec: dict) -> None: ...
-    async def answer(self, text: str, chat: str | None) -> None: ...
-    async def failed(self, code: int, hint: str, stderr_tail: list[str], partial: str) -> None: ...
-
-    def supports_compaction_updates(self) -> bool:
-        return False
-
-    async def compaction_update(
-        self,
-        compaction_id: str,
-        status: str,
-        *,
-        summary: str = "",
-        error: str = "",
-    ) -> None:
-        return None
-
-    async def usage_update(self, pressure: compaction.ContextPressure) -> None:
-        return None
-
-
-def history_note(session: Session) -> str:
-    summary = compaction.read_summary(session.cwd, session.id)
-    plan_block = compaction.format_plan_section(session.plan)
-    uncompacted = uncompacted_qids(session, has_summary=bool(summary))
-    keep_n = COMPACTED_RECENT_KEEP if summary else HISTORY_KEEP
-    recent_qids = uncompacted[-keep_n:] if keep_n > 0 else []
-    if not summary and not plan_block and not recent_qids and not session.pinned_qids:
-        return ""
-
-    d = Path(session.cwd) / config.STATE_FOLDER
-    shown = (config.to_model_path(str(d)) or str(d)).replace("\\", "/").rstrip("/")
-    budget = config.history_chars()
-    fallback_body = lambda qs: f"(Prior turns, oldest first: {', '.join(f'{shown}/questions/{q}.md + {shown}/answers/{q}.md' for q in qs)}. Use read_file if you need context.)"  # noqa: E731
-    if budget <= 0 and not summary and not plan_block:
-        return f"{fallback_body(recent_qids or active_qids(session)[-HISTORY_KEEP:])}\n\n{compaction.USER_PROMPT_MARKER}\n"
-
-    sections: list[str] = [
-        "This session is being continued in a fresh Gemini thread. "
-        "Resume seamlessly from the context below without restarting completed work."
-    ]
-    if summary:
-        sections.append(f"[Compacted Session Context]\n{summary}")
-    if plan_block:
-        sections.append(plan_block)
-
-    # Pin human user goals that are not already covered by the compaction checkpoint or recent slice.
-    recent_set = set(recent_qids)
-    uncompacted_set = set(uncompacted)
-    pinned_candidates = [
-        q for q in (session.pinned_qids or [])
-        if q not in recent_set and (not summary or q in uncompacted_set)
-    ]
-    if pinned_candidates and budget > 0:
-        pin_lines: list[str] = []
-        pin_budget = min(1500, max(400, budget // 3))
-        for qid in pinned_candidates:
-            q_text, _ = compaction.read_turn_texts(d, qid)
-            if not q_text:
-                continue
-            if len(q_text) > 500:
-                q_text = q_text[:500].rstrip() + f"... (full: {shown}/questions/{qid}.md)"
-            line = f"- [{qid}] {q_text}"
-            if pin_lines and len(line) > pin_budget:
-                break
-            pin_lines.append(line)
-            pin_budget -= len(line) + 1
-        if pin_lines:
-            sections.append("[Pinned User Instructions]\n" + "\n".join(pin_lines))
-
-    if recent_qids and budget > 0:
-        entries, omitted, remaining = [], [], budget
-        per_q, per_a = min(800, max(200, budget // 4)), min(2000, max(300, budget // 2))
-        for qid in reversed(recent_qids):
-            q_text, a_text = compaction.read_turn_texts(d, qid)
-            if not q_text and not a_text:
-                continue
-            if len(q_text) > per_q:
-                q_text = q_text[:per_q].rstrip() + f"... (full: {shown}/questions/{qid}.md)"
-            if len(a_text) > per_a:
-                a_text = a_text[:per_a].rstrip() + f"... (full: {shown}/answers/{qid}.md)"
-            block = f"[{qid}] Q: {q_text}\nA: {a_text}"
-            if remaining <= 0 or (entries and len(block) > remaining):
-                omitted.append(qid)
-                continue
-            if len(block) > remaining:
-                block = block[:remaining].rstrip() + f"... (full: {shown}/answers/{qid}.md)"
-            remaining -= len(block) + 2
-            entries.append(block)
-        if entries:
-            extra = f"; earlier turns omitted, read if needed: {', '.join(f'{shown}/questions/{q}.md+{shown}/answers/{q}.md' for q in reversed(omitted))}" if omitted else ""
-            sections.append(f"Prior turns in this session (oldest first{extra}):\n" + "\n\n".join(reversed(entries)))
-        elif not summary and not plan_block:
-            return f"{fallback_body(recent_qids)}\n\n{compaction.USER_PROMPT_MARKER}\n"
-    elif recent_qids and budget <= 0:
-        sections.append(fallback_body(recent_qids))
-
-    if len(sections) == 1:
-        return ""
-    return "\n\n".join(sections) + f"\n\n{compaction.USER_PROMPT_MARKER}\n"
-
-
-def strip_progress(line: str) -> tuple[bool, str]:
-    if line.startswith("[progress] "):
-        return True, line[len("[progress] "):].replace("\\n", "\n")
-    return False, line
+async def tail_activity(
+    session: Session,
+    start: int,
+    stop: asyncio.Event,
+    sink: Sink,
+    *,
+    stats: dict[str, int] | None = None,
+    live_usage: dict[str, int] | None = None,
+    live_usage_interval: float = LIVE_USAGE_MIN_INTERVAL_S,
+) -> None:
+    await activity.tail_activity(
+        session,
+        start,
+        stop,
+        sink,
+        stats=stats,
+        live_usage=live_usage,
+        live_usage_interval=live_usage_interval,
+        active_runs_fn=active_runs,
+    )
 
 
 def close_tab(
@@ -426,9 +123,8 @@ def close_tab(
                 config.debug(f"closed cancelled tab target {tid} for {session.id}")
         elif (count := chrome.close_chat_tabs(url)):
             config.debug(f"closed {count} tab(s) for {url}")
-        elif is_cancelled and tid:
-            if chrome.close_cdp_target(tid):
-                config.debug(f"closed cancelled tab target {tid} for {session.id}")
+        elif is_cancelled and tid and chrome.close_cdp_target(tid):
+            config.debug(f"closed cancelled tab target {tid} for {session.id}")
     except (OSError, ValueError) as e:
         config.debug(f"close tab via CDP: {e}")
     try:
@@ -470,198 +166,6 @@ def prune_idle_browser() -> bool:
         return False
 
 
-def evidence_paths(rec: dict) -> list[str]:
-    a = rec.get("args") or {}
-    raw = [v for k in ("path", "cwd", "project") if isinstance(v := a.get(k), str) and v]
-    if isinstance(a.get("paths"), list):
-        raw += [p for p in a["paths"] if isinstance(p, str) and p]
-    if isinstance(a.get("edits"), list):
-        raw += [e["path"] for e in a["edits"] if isinstance(e, dict) and isinstance(e.get("path"), str) and e["path"]]
-    if isinstance(a.get("command"), str):
-        raw += ABS_PATH.findall(a["command"])
-    out: list[str] = []
-    for item in raw:
-        try:
-            out.append(os.path.normpath(config.to_host_path(item)))
-        except (OSError, ValueError):
-            continue
-    return out
-
-
-def active_runs() -> dict[str, str]:
-    runs: dict[str, str] = {}
-    try:
-        entries = list(config.ACTIVE_DIR.glob("*"))
-    except OSError:
-        return runs
-    for f in entries:
-        try:
-            pid = int(f.name.split("-", 1)[0])
-            if not winplat.pid_alive(pid):
-                raise ProcessLookupError(pid)
-            runs[f.name] = os.path.normpath(f.read_text(encoding="utf-8").strip())
-        except (ValueError, OSError, ProcessLookupError):
-            f.unlink(missing_ok=True)
-    return runs
-
-
-def belongs_to(rec: dict, me: str, my_cwd: str, runs: dict[str, str] | None = None, *, sid: str = "") -> bool:
-    if (rec_sid := str(rec.get("sid") or "").strip()):
-        my_sid = (sid or "").strip() or (me.split("-", 1)[1] if "-" in me else "")
-        return bool(my_sid) and rec_sid == my_sid
-    runs = dict(runs) if runs is not None else active_runs()
-    runs.setdefault(me, os.path.normpath(my_cwd))
-    best_len, best_keys = -1, set()
-    for path in evidence_paths(rec):
-        for key, cwd in runs.items():
-            if under(path, cwd):
-                if len(cwd) > best_len:
-                    best_len, best_keys = len(cwd), {key}
-                elif len(cwd) == best_len:
-                    best_keys.add(key)
-    return (len(best_keys) == 1 and me in best_keys) if best_keys else (len(runs) == 1)
-
-
-def is_plumbing(rec: dict) -> bool:
-    return rec.get("tool") in INBOX_TOOLS
-
-
-LIVE_USAGE_MIN_INTERVAL_S = 1.5
-
-
-def _build_live_pressure(live_usage: dict[str, int], stats: dict[str, int]) -> compaction.ContextPressure:
-    """Compute an ephemeral in-flight ContextPressure snapshot without mutating session state."""
-    turn_tc = max(0, int(stats.get("tool_calls", 0) or 0))
-    turn_chars = max(0, int(stats.get("tool_chars", 0) or 0))
-    delta_tokens = compaction.estimate_turn_tokens(
-        prompt_chars=live_usage["prompt_chars"],
-        answer_chars=0,
-        tool_calls=turn_tc,
-        tool_chars=turn_chars,
-        elapsed_s=0.0,
-        attachments=live_usage["attachments"],
-    )
-    return compaction.ContextPressure(
-        est_tokens=live_usage["base_tokens"] + delta_tokens,
-        max_tokens=config.compact_max_tokens(),
-        tool_calls=live_usage["base_tool_calls"] + turn_tc,
-        max_tool_calls=config.compact_max_tool_calls(),
-        dom_chars=live_usage["base_dom_chars"],
-        max_dom_chars=config.compact_max_dom_chars(),
-        turns=live_usage["turns"],
-        max_turns=config.max_turns_per_chat(),
-        soft_ratio=config.compact_soft_ratio(),
-    )
-
-
-async def tail_activity(
-    session: Session,
-    start: int,
-    stop: asyncio.Event,
-    sink: Sink,
-    *,
-    stats: dict[str, int] | None = None,
-    live_usage: dict[str, int] | None = None,
-    live_usage_interval: float = LIVE_USAGE_MIN_INTERVAL_S,
-) -> None:
-    pos, shown, me, cwd, log_path = start, set(), session.run_key, session.cwd, config.activity_path()
-    cached_runs: dict[str, str] | None = None
-    cached_runs_ts = 0.0
-    last_live_usage_ts = 0.0
-    usage_dirty = False
-
-    def _get_runs() -> dict[str, str]:
-        nonlocal cached_runs, cached_runs_ts
-        now = time.monotonic()
-        if cached_runs is None or now - cached_runs_ts >= 1.0:
-            cached_runs = active_runs()
-            cached_runs_ts = now
-        return cached_runs
-
-    if live_usage is not None and stats is not None:
-        await sink.usage_update(_build_live_pressure(live_usage, stats))
-        last_live_usage_ts = time.monotonic()
-
-    while True:
-        try:
-            size = log_path.stat().st_size if log_path.exists() else 0
-            if size < pos:
-                pos = 0
-            if size > pos:
-                with open(log_path, "rb") as f:
-                    f.seek(pos)
-                    chunk = f.read()
-                cut = chunk.rfind(b"\n") + 1
-                pos += cut
-                for line in chunk[:cut].splitlines():
-                    try:
-                        rec = json.loads(line)
-                    except ValueError:
-                        continue
-                    phase, rid = rec.get("phase"), rec.get("id")
-                    if phase == "start":
-                        if rec.get("tool") == "report_progress":
-                            batch_runs = _get_runs()
-                            args = rec.get("args") or {}
-                            proj_arg = str(args.get("project") or "").strip()
-                            has_sid = bool(str(rec.get("sid") or "").strip())
-                            if (belongs_to(rec, me, cwd, runs=batch_runs, sid=session.id)
-                                    or (not has_sid and proj_arg in ("", ".") and len(batch_runs) <= 1)):
-                                if (msg := str(args.get("message") or "").strip()):
-                                    await sink.update(msg)
-                            continue
-                        if is_plumbing(rec):
-                            continue
-                        batch_runs = _get_runs()
-                        if belongs_to(rec, me, cwd, runs=batch_runs, sid=session.id):
-                            if rec.get("tool") == "update_plan":
-                                entries = normalize_plan_entries((rec.get("args") or {}).get("entries"))
-                                if entries:
-                                    session.plan = entries
-                            shown.add(rid)
-                            if stats is not None:
-                                stats["tool_calls"] = stats.get("tool_calls", 0) + 1
-                                raw_ac = rec.get("args_chars")
-                                ac = (
-                                    int(raw_ac)
-                                    if isinstance(raw_ac, int) and not isinstance(raw_ac, bool) and raw_ac >= 0
-                                    else len(json.dumps(rec.get("args") or {}, ensure_ascii=False))
-                                )
-                                stats["tool_chars"] = stats.get("tool_chars", 0) + ac
-                                usage_dirty = True
-                            await sink.tool_start(rec)
-                    elif phase == "progress" and rid in shown:
-                        await sink.tool_progress(rec)
-                    elif phase == "end" and rid in shown:
-                        if stats is not None:
-                            raw_rc = rec.get("result_chars")
-                            rc = (
-                                int(raw_rc)
-                                if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) and raw_rc >= 0
-                                else len(str(rec.get("preview") or ""))
-                            )
-                            stats["tool_chars"] = stats.get("tool_chars", 0) + rc
-                            usage_dirty = True
-                        await sink.tool_end(rec)
-        except (FileNotFoundError, OSError):
-            pass
-        if stop.is_set():
-            return
-        if (
-            usage_dirty
-            and live_usage is not None
-            and stats is not None
-            and (time.monotonic() - last_live_usage_ts) >= max(0.0, live_usage_interval)
-        ):
-            await sink.usage_update(_build_live_pressure(live_usage, stats))
-            last_live_usage_ts = time.monotonic()
-            usage_dirty = False
-        try:
-            await asyncio.wait_for(stop.wait(), 0.15)
-        except asyncio.TimeoutError:
-            pass
-
-
 def cancel(session: Session) -> None:
     session.cancelled = True
     if session.id:
@@ -684,16 +188,6 @@ def cancel(session: Session) -> None:
             winplat.kill_tree(session.proc.pid)
         except OSError:
             pass
-
-
-def extract_new_chat_command(text: str) -> tuple[bool, str]:
-    m = _NEW_CMD_PREFIX_RE.match(text or "")
-    return (True, (m.group("prefix") + (text or "")[m.end():]).strip()) if m else (False, text)
-
-
-def extract_compact_command(text: str) -> tuple[bool, str]:
-    m = _COMPACT_CMD_PREFIX_RE.match(text or "")
-    return (True, (m.group("focus") or "").strip()) if m else (False, text)
 
 
 def _archive_chat(session: Session, url: str | None) -> None:
@@ -719,15 +213,6 @@ def _rollover_chat(session: Session, url: str | None, *, started: bool | None = 
     if started is not None:
         session.started = started
     session.save()
-
-
-def _record_turn_qid(session: Session, run_qids: list[str], text: str) -> None:
-    if not run_qids:
-        return
-    last_qid = run_qids[-1]
-    if last_qid not in (session.qids or []):
-        session.qids = ((session.qids or []) + [last_qid])[-MAX_SAVED_QIDS:]
-    record_pinned_qid(session, last_qid, text)
 
 
 def _build_bridge_argv(
@@ -767,13 +252,6 @@ def _build_bridge_argv(
     return argv
 
 
-def _activity_offset() -> int:
-    try:
-        return config.activity_path().stat().st_size
-    except OSError:
-        return 0
-
-
 async def compact_session(
     session: Session,
     sink: Sink,
@@ -803,14 +281,6 @@ async def compact_session(
         timeout=timeout,
         defer_housekeeping=defer_housekeeping,
         skip_local_health=skip_local_health,
-        recent_keep=COMPACTED_RECENT_KEEP,
-        usage_limit_exit=USAGE_LIMIT_EXIT,
-        google_verification_exit=GOOGLE_VERIFICATION_EXIT,
-        active_qids_fn=active_qids,
-        uncompacted_qids_fn=uncompacted_qids,
-        activity_offset_fn=_activity_offset,
-        build_argv_fn=_build_bridge_argv,
-        run_turn_fn=_run,
     )
 
 
@@ -832,19 +302,25 @@ async def _post_turn_housekeeping(session: Session, *, cancelled: bool, account:
 async def _acquire_concurrency_slot(session: Session, marker: Path, sink: Sink) -> bool:
     limit = config.max_concurrent_turns()
     notified = False
-    while True:
-        if session.cancelled:
-            return False
-        active_count = 0
+
+    def _try_acquire() -> tuple[bool, int]:
         with config.file_lock(config.CACHE_DIR / "browser-tabs.lock"):
             if limit <= 0:
                 config.write_private(marker, session.cwd, fsync=False)
-                return True
+                return True, 0
             others = {k: v for k, v in active_runs().items() if k != session.run_key}
-            active_count = len(others)
-            if active_count < limit:
+            count = len(others)
+            if count < limit:
                 config.write_private(marker, session.cwd, fsync=False)
-                return True
+                return True, count
+            return False, count
+
+    while True:
+        if session.cancelled:
+            return False
+        acquired, active_count = await asyncio.to_thread(_try_acquire)
+        if acquired:
+            return True
         if not notified:
             await sink.progress(f"[agy-gemini] waiting for a free slot ({active_count}/{limit} active turns)...")
             notified = True
@@ -879,6 +355,7 @@ async def run_turn(
     marker = config.ACTIVE_DIR / session.run_key
     if not await _acquire_concurrency_slot(session, marker, sink):
         return "cancelled"
+
     async def _compact(
         reason: str,
         *,
@@ -1028,6 +505,17 @@ def _external_mcp_server_names(session: Session) -> list[str]:
     return sorted(names, key=str.lower)
 
 
+def _parse_meta_line(line: str) -> dict | None:
+    """Parse a structured ``[agyg-meta] {...}`` JSON line emitted by bridge.py."""
+    if not line.startswith(META_PREFIX):
+        return None
+    try:
+        parsed = json.loads(line[len(META_PREFIX):])
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 async def _run(session: Session, argv: list[str], start: int, text: str, window: str, sink: Sink, *,
                persistent_chat: bool, resume: str | None, skip_history: bool = False,
                defer_failure: bool = False, defer_housekeeping: bool = False, skip_local_health: bool = False,
@@ -1123,6 +611,21 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
             if not raw:
                 break
             if not (line := raw.decode("utf-8", errors="replace").rstrip()):
+                continue
+            if line.startswith(META_PREFIX):
+                if (meta := _parse_meta_line(line)) is not None:
+                    acct = str(meta.get("account") or "").strip()
+                    if acct and re.fullmatch(r"[^\s@]+@[^\s@]+", acct):
+                        verified_account = acct
+                    chat_url = str(meta.get("chat") or "").strip()
+                    if chat_url and chrome.conversation_id(chat_url):
+                        session.chat = chat_url
+                    raw_dom = meta.get("dom_chars")
+                    if isinstance(raw_dom, int) and not isinstance(raw_dom, bool) and raw_dom > 0:
+                        run_dom_chars = max(run_dom_chars, raw_dom)
+                    qid_val = str(meta.get("qid") or "").strip()
+                    if qid_val and re.fullmatch(r"q\d+", qid_val) and qid_val not in run_qids:
+                        run_qids.append(qid_val)
                 continue
             if (am := re.fullmatch(r"\[agy-gemini [^\]]+\] chat account: ([^\s@]+@[^\s@]+)", line)):
                 verified_account = am.group(1)
@@ -1275,7 +778,7 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
             elif retained_work:
                 session.chat_turns += 1
             if keep_tab and active_tid and effective_chat:
-                chrome.record_session_tab(effective_chat, active_tid)
+                await asyncio.to_thread(chrome.record_session_tab, effective_chat, active_tid)
         elif resume:
             session.last_turn_cancelled = True
         if retained_work:

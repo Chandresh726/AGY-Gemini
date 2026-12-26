@@ -451,17 +451,17 @@ def fetch_usage(
                 deadline = time.monotonic() + max(5.0, float(timeout))
                 result: dict[str, Any] = {}
                 while time.monotonic() < deadline:
-                    if chrome.is_verification_url(br.run("get", "url", check=False) or ""):
-                        if allow_stale and not force_refresh:
-                            stale = _read_cache(max_age=None)
-                            if stale is not None:
-                                return dataclasses.replace(stale, source="stale")
-                        raise UsageError(
-                            "Google browser verification is active in Chrome. Complete verification and retry."
-                        )
-                    raw = br.eval(_EXTRACT_USAGE_JS)
+                    raw = br.eval_js(_EXTRACT_USAGE_JS)
                     if isinstance(raw, dict):
                         result = raw
+                        if chrome.is_verification_url(str(result.get("url") or "")):
+                            if allow_stale and not force_refresh:
+                                stale = _read_cache(max_age=None)
+                                if stale is not None:
+                                    return dataclasses.replace(stale, source="stale")
+                            raise UsageError(
+                                "Google browser verification is active in Chrome. Complete verification and retry."
+                            )
                         if result.get("signedOut"):
                             raise UsageError(
                                 "No Google account is signed in to the bridge browser. "

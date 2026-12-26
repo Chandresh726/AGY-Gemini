@@ -17,12 +17,11 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from agy_gemini.core import config
-
-if TYPE_CHECKING:
-    from agy_gemini.runtime.runner import Session, Sink
+from agy_gemini.runtime import activity, session as session_mod
+from agy_gemini.runtime.session import Session, Sink
 
 MAX_CONSECUTIVE_FAILURES = 2
 TRANSCRIPT_CHAR_BUDGET = 24_000
@@ -169,7 +168,8 @@ def should_auto_compact(
     if pressure.score >= 1.0:
         return True, f"hard_{pressure.dominant}", pressure
     if pressure.soft_ratio > 0 and pressure.score >= pressure.soft_ratio and pressure.turns >= SOFT_MIN_TURNS:
-        if is_delegate_fn and is_delegate_fn(incoming_text):
+        delegate_check = is_delegate_fn or session_mod.is_delegate_callback
+        if delegate_check(incoming_text):
             return False, "", pressure
         plan = getattr(session, "plan", None) or ()
         plan_idle = not any(isinstance(item, dict) and item.get("status") == "in_progress" for item in plan)
@@ -523,8 +523,8 @@ def record_compact_failure(session: "Session") -> None:
 
 
 async def run_compaction(
-    session: "Session",
-    sink: "Sink",
+    session: Session,
+    sink: Sink,
     *,
     reason: str,
     focus: str = "",
@@ -536,14 +536,14 @@ async def run_compaction(
     timeout: str | None = None,
     defer_housekeeping: bool = False,
     skip_local_health: bool = False,
-    recent_keep: int = 3,
-    usage_limit_exit: int = 7,
-    google_verification_exit: int = 9,
-    active_qids_fn: Callable[["Session"], list[str]],
-    uncompacted_qids_fn: Callable[..., list[str]],
-    activity_offset_fn: Callable[[], int],
-    build_argv_fn: Callable[..., list[str]],
-    run_turn_fn: Callable[..., Awaitable[tuple[str, int, list[str], str]]],
+    recent_keep: int = session_mod.COMPACTED_RECENT_KEEP,
+    usage_limit_exit: int = session_mod.USAGE_LIMIT_EXIT,
+    google_verification_exit: int = session_mod.GOOGLE_VERIFICATION_EXIT,
+    active_qids_fn: Callable[[Session], list[str]] | None = None,
+    uncompacted_qids_fn: Callable[..., list[str]] | None = None,
+    activity_offset_fn: Callable[[], int] | None = None,
+    build_argv_fn: Callable[..., list[str]] | None = None,
+    run_turn_fn: Callable[..., Awaitable[tuple[str, int, list[str], str]]] | None = None,
 ) -> tuple[str, str]:
     """Orchestrate Tier 1 (in-place) and Tier 2 (fresh auto-chat) compaction.
 
@@ -555,7 +555,18 @@ async def run_compaction(
     if not force and session.compact_failures >= MAX_CONSECUTIVE_FAILURES:
         return "skipped", ""
 
-    active = active_qids_fn(session)
+    get_active_qids = active_qids_fn or session_mod.active_qids
+    get_uncompacted_qids = uncompacted_qids_fn or session_mod.uncompacted_qids
+    get_activity_offset = activity_offset_fn or activity.activity_offset
+    if build_argv_fn is None or run_turn_fn is None:
+        from agy_gemini.runtime import runner
+
+        if build_argv_fn is None:
+            build_argv_fn = runner._build_bridge_argv
+        if run_turn_fn is None:
+            run_turn_fn = runner._run
+
+    active = get_active_qids(session)
     through_qid = active[-1] if active else ""
     pre_pressure = pre_pressure if pre_pressure is not None else compute_pressure(session)
     timeout_s = str(timeout if timeout is not None else (session.timeout if session.timeout is not None else config.TIMEOUT))
@@ -622,7 +633,7 @@ async def run_compaction(
             status, code, _err, raw = await run_turn_fn(
                 session,
                 in_place_argv,
-                activity_offset_fn(),
+                get_activity_offset(),
                 in_place_prompt,
                 window,
                 quiet,
@@ -644,7 +655,7 @@ async def run_compaction(
         # Tier 2: Dead-chat / fallback compactor in a fresh auto-chat thread.
         if allow_fallback:
             prior_summary = read_summary(session.cwd, session.id)
-            uncomp = uncompacted_qids_fn(session, has_summary=bool(prior_summary))
+            uncomp = get_uncompacted_qids(session, has_summary=bool(prior_summary))
             min_turns = (
                 min(config.compact_min_uncompacted_turns(), recent_keep)
                 if prior_summary
@@ -683,7 +694,7 @@ async def run_compaction(
             status, code, _err, raw = await run_turn_fn(
                 session,
                 fallback_argv,
-                activity_offset_fn(),
+                get_activity_offset(),
                 transcript_prompt,
                 "0",
                 quiet,

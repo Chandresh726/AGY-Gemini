@@ -364,23 +364,6 @@ def discover_skills(
     return list(result)
 
 
-def find_skill(
-    name: str,
-    cwd: str | None = None,
-    *,
-    extra_dirs: Sequence[str | Path] | None = None,
-    include_user: bool = True,
-) -> Skill | None:
-    """Find a discovered skill by exact name (case-insensitive)."""
-    target = (name or "").strip().lower()
-    if not target:
-        return None
-    for sk in discover_skills(cwd=cwd, extra_dirs=extra_dirs, include_user=include_user):
-        if sk.name.lower() == target:
-            return sk
-    return None
-
-
 def sandbox_virtual_root(skill: Skill) -> str:
     return f"{SKILLS_VIRTUAL_PREFIX}/{skill.name}"
 

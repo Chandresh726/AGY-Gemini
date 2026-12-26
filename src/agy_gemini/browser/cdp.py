@@ -73,55 +73,8 @@ def cdp_http(port: int, path: str, *, method: str = "GET", timeout: float = 5.0)
     return json.loads(raw) if raw.strip().startswith(("{", "[")) else raw
 
 
-def _create_background_tab(port: int, url: str, timeout: float) -> tuple[str, str] | None:
-    """Create a new Chromium tab in the background via browser-level CDP ``Target.createTarget``."""
-    try:
-        ver = cdp_http(port, "/json/version", timeout=min(timeout, 5.0))
-        browser_ws = str(ver.get("webSocketDebuggerUrl") or "") if isinstance(ver, dict) else ""
-        if not browser_ws:
-            return None
-        ws = _WebSocket(browser_ws, timeout=min(timeout, 10.0))
-        try:
-            ws.send_text(json.dumps({
-                "id": 1,
-                "method": "Target.createTarget",
-                "params": {"url": url, "background": True},
-            }))
-            deadline = time.monotonic() + min(timeout, 10.0)
-            target_id = ""
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return None
-                raw = ws.recv_text(timeout=remaining)
-                try:
-                    data = json.loads(raw)
-                except ValueError:
-                    continue
-                if data.get("id") != 1:
-                    continue
-                if "error" in data:
-                    return None
-                res = data.get("result")
-                target_id = str(res.get("targetId") or "") if isinstance(res, dict) else ""
-                break
-        finally:
-            ws.close()
-        if not target_id:
-            return None
-        for _ in range(10):
-            if (ws_url := find_target_ws(port, target_id, timeout=min(timeout, 5.0))):
-                return target_id, ws_url
-            time.sleep(0.1)
-    except (CDPError, OSError, ValueError):
-        return None
-    return None
-
-
-def create_tab(port: int, url: str, timeout: float = 15.0, *, background: bool = False) -> tuple[str, str]:
+def create_tab(port: int, url: str, timeout: float = 15.0) -> tuple[str, str]:
     """Open a new Chromium tab via CDP and return ``(target_id, ws_url)``."""
-    if background and (hit := _create_background_tab(port, url, timeout)):
-        return hit
     quoted = urllib.parse.quote(url, safe=":/?&=%#+-,._~")
     last_err: Exception | None = None
     for method in ("PUT", "GET"):

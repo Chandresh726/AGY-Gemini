@@ -17,7 +17,6 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 SW_HIDE = 0
 SW_SHOWNOACTIVATE = 4
-SW_MINIMIZE = 6
 SW_SHOWMINNOACTIVE = 7
 
 if IS_WINDOWS:
@@ -155,10 +154,9 @@ def pythonw_executable(exe: str | None = None) -> str:
 
 
 def popen_detached(argv: list[str] | str, *, stdout=None, stderr=None, stdin=None, cwd: str | None = None,
-                   env: dict | None = None, new_group: bool = False, hide_window: bool = True,
+                   env: dict | None = None, hide_window: bool = True,
                    show_window: int | None = None, breakaway: bool = False) -> subprocess.Popen:
     """Start a background process in its own process group without a console window."""
-    del new_group  # kept for caller compatibility; always use CREATE_NO_WINDOW on Windows
     flags = (CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP) if IS_WINDOWS else 0
     startupinfo = None
     if IS_WINDOWS and (show_window is not None or hide_window) and hasattr(subprocess, "STARTUPINFO"):
