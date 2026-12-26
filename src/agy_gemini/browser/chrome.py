@@ -9,7 +9,9 @@ import re
 import shutil
 import subprocess
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from pathlib import Path
 
 from agy_gemini.browser import cdp
@@ -261,13 +263,48 @@ def minimize_window(target_id: str = "") -> bool:
 
 
 # ---------------------------------------------------------------- Chromium lifecycle
-def ensure_browser(*, visible: bool | None = None) -> None:
+def _ensure_browser_via_server(*, visible: bool | None) -> bool:
+    """Delegate Chrome launch to the long-lived local MCP server so it lives outside ephemeral ACP job objects."""
+    if (os.environ.get("AGY_GEMINI_BROWSER_DIRECT") or "").strip().lower() in ("1", "true", "yes"):
+        return False
+    server_pid = config.read_pid(config.SERVER_PID) if config.SERVER_PID.exists() else None
+    if not server_pid or server_pid == os.getpid() or not winplat.pid_alive(server_pid):
+        return False
+    settings = config.server_settings()
+    token_file = Path(settings["STATE_DIR"]).expanduser() / "browser-ensure.token"
+    try:
+        token = token_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    if not token:
+        return False
+    port = settings["PORT"]
+    query = "" if visible is None else f"?visible={'1' if visible else '0'}"
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/browser/ensure{query}",
+        data=b"",
+        method="POST",
+        headers={"X-AGY-Browser-Token": token},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=35.0) as resp:
+            if resp.status == 200 and cdp_up():
+                return True
+    except (OSError, urllib.error.URLError, ValueError):
+        pass
+    return False
+
+
+def ensure_browser(*, visible: bool | None = None, via_server: bool = True) -> None:
     verifying = (config.CACHE_DIR / "verify-visible.flag").exists()
     if cdp_up():
         if visible is True:
             restore_window()
         elif visible is None and not config.headless_browser_enabled() and not verifying:
             position_window_bottom_left()
+        return
+    if via_server and _ensure_browser_via_server(visible=visible):
         return
     with config.file_lock(config.CACHE_DIR / "browser-start.lock"):
         if not cdp_up():
@@ -316,7 +353,8 @@ def _launch_browser(*, visible: bool | None) -> None:
              "--no-first-run", "--no-default-browser-check", *args, "about:blank"],
             stdout=subprocess.DEVNULL, stderr=log_fd, stdin=subprocess.DEVNULL, env=browser_env(),
             hide_window=headless,
-            show_window=winplat.SW_SHOWNOACTIVATE if no_activate else None)
+            show_window=winplat.SW_SHOWNOACTIVATE if no_activate else None,
+            breakaway=True)
     finally:
         os.close(log_fd)
     try:
@@ -805,7 +843,7 @@ def prewarm_tab(account: str | None = None, *, sync: bool = False) -> bool:
                     "--prewarm", *(["--account", acct] if acct else [])]
             winplat.popen_detached(argv, stdout=subprocess.DEVNULL,
                                    stderr=log_fd if log_fd is not None else subprocess.DEVNULL,
-                                   stdin=subprocess.DEVNULL, env=browser_env())
+                                   stdin=subprocess.DEVNULL, env=browser_env(), breakaway=True)
             return True
         except OSError:
             return False

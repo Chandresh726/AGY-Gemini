@@ -157,6 +157,32 @@ class TestConfigAndWinplat(unittest.TestCase):
                 self.assertIsNotNone(kwargs["startupinfo"])
                 self.assertEqual(kwargs["startupinfo"].wShowWindow, 0)
 
+    def test_popen_detached_breakaway_and_fallback(self) -> None:
+        base_flags = winplat.CREATE_NO_WINDOW | winplat.CREATE_NEW_PROCESS_GROUP
+        with mock.patch.object(winplat, "IS_WINDOWS", True):
+            with mock.patch("subprocess.Popen") as mock_popen:
+                winplat.popen_detached(["chrome.exe"], breakaway=True)
+                self.assertEqual(
+                    mock_popen.call_args.kwargs["creationflags"],
+                    base_flags | winplat.CREATE_BREAKAWAY_FROM_JOB,
+                )
+            seen_flags: list[int] = []
+
+            def _flaky_popen(*_a, **kw):
+                seen_flags.append(kw["creationflags"])
+                if kw["creationflags"] & winplat.CREATE_BREAKAWAY_FROM_JOB:
+                    raise PermissionError("Access is denied")
+                return mock.Mock(pid=42)
+
+            with mock.patch("subprocess.Popen", side_effect=_flaky_popen):
+                proc = winplat.popen_detached(["chrome.exe"], breakaway=True)
+            self.assertEqual(proc.pid, 42)
+            self.assertEqual(seen_flags, [base_flags | winplat.CREATE_BREAKAWAY_FROM_JOB, base_flags])
+            with mock.patch("subprocess.Popen", side_effect=FileNotFoundError("missing")) as m_missing:
+                with self.assertRaises(FileNotFoundError):
+                    winplat.popen_detached(["missing.exe"], breakaway=True)
+            self.assertEqual(m_missing.call_count, 1)
+
     def test_pythonw_executable_prefers_sibling_pythonw(self) -> None:
         fake_py = self.tmp / "python.exe"
         fake_pyw = self.tmp / "pythonw.exe"
@@ -343,6 +369,7 @@ class TestConfigAndWinplat(unittest.TestCase):
             self.assertIn("--disable-background-timer-throttling", cmd)
             self.assertIs(kw.get("hide_window"), False)
             self.assertEqual(kw.get("show_window"), chrome.winplat.SW_SHOWNOACTIVATE if expect_no_activate else None)
+            self.assertIs(kw.get("breakaway"), True)
             self.assertEqual(m_min.call_count, 0)
 
     def test_mode_quota_message_detects_strong_quota_even_when_unlocked(self) -> None:

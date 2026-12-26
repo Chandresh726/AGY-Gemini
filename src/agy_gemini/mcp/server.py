@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import copy
 import functools
+import hmac
 import json
 import os
 import re
@@ -459,6 +460,51 @@ async def usage_endpoint(request: Request) -> Response:
     if fmt == "raw":
         return JSONResponse(snap.to_dict())
     return JSONResponse(usage.to_t3_quota_payload(snap, provider_instance_id=provider_id))
+
+
+_BROWSER_ENSURE_HEADER = "x-agy-browser-token"
+_PROXY_FORWARD_HEADERS = ("cf-connecting-ip", "x-forwarded-for", "forwarded", "x-real-ip")
+BROWSER_ENSURE_TOKEN_FILE = STATE_DIR / "browser-ensure.token"
+_BROWSER_ENSURE_TOKEN = secrets.token_urlsafe(24)
+
+
+def _is_loopback_host_header(raw_host: str) -> bool:
+    host = raw_host.strip().lower()
+    if not host:
+        return True
+    if host.startswith("["):
+        end = host.find("]")
+        if end < 0:
+            return False
+        host = host[1:end]
+    elif ":" in host:
+        host = host.rsplit(":", 1)[0]
+    return host in ("127.0.0.1", "::1", "localhost")
+
+
+@mcp.custom_route("/browser/ensure", methods=["POST"])
+async def browser_ensure_endpoint(request: Request) -> Response:
+    host = (request.client.host if request.client else "") or ""
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        return JSONResponse({"error": "localhost only"}, status_code=403)
+    headers = getattr(request, "headers", None) or {}
+    lower_headers = {str(k).lower(): str(v) for k, v in headers.items()}
+    if any(lower_headers.get(h) for h in _PROXY_FORWARD_HEADERS):
+        return JSONResponse({"error": "direct loopback only"}, status_code=403)
+    if not _is_loopback_host_header(lower_headers.get("host", "")):
+        return JSONResponse({"error": "loopback host required"}, status_code=403)
+    provided = lower_headers.get(_BROWSER_ENSURE_HEADER, "").strip()
+    if not provided or not hmac.compare_digest(provided, _BROWSER_ENSURE_TOKEN):
+        return JSONResponse({"error": "invalid browser ensure token"}, status_code=403)
+    from agy_gemini.browser import chrome
+
+    raw_vis = (request.query_params.get("visible") or "").strip().lower()
+    vis: bool | None = True if raw_vis in ("1", "true", "yes") else (False if raw_vis in ("0", "false", "no") else None)
+    try:
+        await asyncio.to_thread(chrome.ensure_browser, visible=vis, via_server=False)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status_code=500)
+    return JSONResponse({"ok": True, "pid": config.read_pid(config.BROWSER_PID)})
 
 
 # ---------------------------------------------------------------- path confinement
@@ -1418,11 +1464,13 @@ def main() -> None:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE if winplat.IS_WINDOWS else socket.SO_REUSEADDR, 1)
         listener.bind(("127.0.0.1", PORT))
         config.write_private(config.SERVER_PID, str(os.getpid()))
+        config.write_private(BROWSER_ENSURE_TOKEN_FILE, _BROWSER_ENSURE_TOKEN + "\n", fsync=False)
         try:
             uvicorn.Server(uvicorn_config).run(sockets=[listener])
         finally:
             if config.read_pid(config.SERVER_PID) == os.getpid():
                 config.SERVER_PID.unlink(missing_ok=True)
+                BROWSER_ENSURE_TOKEN_FILE.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

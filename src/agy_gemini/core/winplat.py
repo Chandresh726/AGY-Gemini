@@ -14,6 +14,7 @@ IS_WINDOWS = os.name == "nt"
 CREATE_NO_WINDOW = 0x08000000
 DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 SW_HIDE = 0
 SW_SHOWNOACTIVATE = 4
 SW_MINIMIZE = 6
@@ -154,7 +155,7 @@ def pythonw_executable(exe: str | None = None) -> str:
 
 def popen_detached(argv: list[str] | str, *, stdout=None, stderr=None, stdin=None, cwd: str | None = None,
                    env: dict | None = None, new_group: bool = False, hide_window: bool = True,
-                   show_window: int | None = None) -> subprocess.Popen:
+                   show_window: int | None = None, breakaway: bool = False) -> subprocess.Popen:
     """Start a background process in its own process group without a console window."""
     del new_group  # kept for caller compatibility; always use CREATE_NO_WINDOW on Windows
     flags = (CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP) if IS_WINDOWS else 0
@@ -165,17 +166,22 @@ def popen_detached(argv: list[str] | str, *, stdout=None, stderr=None, stdin=Non
         startupinfo.wShowWindow = (
             int(show_window) if show_window is not None else getattr(subprocess, "SW_HIDE", SW_HIDE)
         )
-    return subprocess.Popen(
-        argv,
+    kwargs = dict(
         stdin=stdin if stdin is not None else subprocess.DEVNULL,
         stdout=stdout if stdout is not None else subprocess.DEVNULL,
         stderr=stderr if stderr is not None else subprocess.DEVNULL,
         cwd=cwd,
         env=env,
         close_fds=True,
-        creationflags=flags,
         startupinfo=startupinfo,
     )
+    if IS_WINDOWS and breakaway:
+        try:
+            return subprocess.Popen(argv, creationflags=flags | CREATE_BREAKAWAY_FROM_JOB, **kwargs)
+        except OSError as exc:
+            if not isinstance(exc, PermissionError) and getattr(exc, "winerror", None) != 5:
+                raise
+    return subprocess.Popen(argv, creationflags=flags, **kwargs)
 
 
 def work_area() -> tuple[int, int, int, int] | None:

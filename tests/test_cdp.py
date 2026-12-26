@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import shutil
 import socket
 import struct
@@ -400,6 +401,165 @@ class TestCDPClient(unittest.TestCase):
                 (cache_dir / "verify-visible.flag").write_text("1\n", encoding="utf-8")
                 browser.ensure_browser()
                 m_pos.assert_not_called()
+
+    def test_ensure_browser_delegates_to_server_and_falls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cache_dir = Path(td)
+            with mock.patch.object(browser.config, "CACHE_DIR", cache_dir), \
+                 mock.patch.object(browser, "cdp_up", return_value=False), \
+                 mock.patch.object(browser, "_ensure_browser_via_server", return_value=True) as m_srv, \
+                 mock.patch.object(browser, "_launch_browser") as m_launch:
+                browser.ensure_browser(visible=True)
+                m_srv.assert_called_once_with(visible=True)
+                m_launch.assert_not_called()
+
+            with mock.patch.object(browser.config, "CACHE_DIR", cache_dir), \
+                 mock.patch.object(browser, "cdp_up", return_value=False), \
+                 mock.patch.object(browser, "_ensure_browser_via_server", return_value=False) as m_srv, \
+                 mock.patch.object(browser, "_launch_browser") as m_launch:
+                browser.ensure_browser(visible=None)
+                m_srv.assert_called_once_with(visible=None)
+                m_launch.assert_called_once_with(visible=None)
+
+            with mock.patch.object(browser.config, "CACHE_DIR", cache_dir), \
+                 mock.patch.object(browser, "cdp_up", return_value=False), \
+                 mock.patch.object(browser, "_ensure_browser_via_server") as m_srv, \
+                 mock.patch.object(browser, "_launch_browser") as m_launch:
+                browser.ensure_browser(visible=False, via_server=False)
+                m_srv.assert_not_called()
+                m_launch.assert_called_once_with(visible=False)
+
+    def test_ensure_browser_via_server_guardrails_and_token(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            server_pid_file = td_path / "server.pid"
+            state_dir = td_path / "state"
+            state_dir.mkdir()
+            token_file = state_dir / "browser-ensure.token"
+
+            # 1. AGY_GEMINI_BROWSER_DIRECT=1 bypasses delegation
+            with mock.patch.dict(os.environ, {"AGY_GEMINI_BROWSER_DIRECT": "1"}):
+                self.assertFalse(browser._ensure_browser_via_server(visible=True))
+
+            # 2. Self-PID or dead PID bypasses delegation
+            server_pid_file.write_text(str(os.getpid()), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGY_GEMINI_BROWSER_DIRECT": ""}), \
+                 mock.patch.object(browser.config, "SERVER_PID", server_pid_file):
+                self.assertFalse(browser._ensure_browser_via_server(visible=None))
+
+            server_pid_file.write_text("999999", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGY_GEMINI_BROWSER_DIRECT": ""}), \
+                 mock.patch.object(browser.config, "SERVER_PID", server_pid_file), \
+                 mock.patch.object(browser.winplat, "pid_alive", return_value=False):
+                self.assertFalse(browser._ensure_browser_via_server(visible=None))
+
+            # 3. Missing token file returns False
+            with mock.patch.dict(os.environ, {"AGY_GEMINI_BROWSER_DIRECT": ""}), \
+                 mock.patch.object(browser.config, "SERVER_PID", server_pid_file), \
+                 mock.patch.object(browser.winplat, "pid_alive", return_value=True), \
+                 mock.patch.object(browser.config, "server_settings", return_value={"PORT": 8765, "STATE_DIR": str(state_dir)}):
+                self.assertFalse(browser._ensure_browser_via_server(visible=True))
+
+            # 4. Valid token sends custom header via proxy-free opener and returns True when CDP is up
+            token_file.write_text("secret-token-123\n", encoding="utf-8")
+            seen_reqs: list[object] = []
+
+            class _FakeResp:
+                status = 200
+                def __enter__(self): return self
+                def __exit__(self, *_a): return False
+
+            class _FakeOpener:
+                def open(self, req, timeout=None):
+                    seen_reqs.append((req, timeout))
+                    return _FakeResp()
+
+            with mock.patch.dict(os.environ, {"AGY_GEMINI_BROWSER_DIRECT": ""}), \
+                 mock.patch.object(browser.config, "SERVER_PID", server_pid_file), \
+                 mock.patch.object(browser.winplat, "pid_alive", return_value=True), \
+                 mock.patch.object(browser.config, "server_settings", return_value={"PORT": 8765, "STATE_DIR": str(state_dir)}), \
+                 mock.patch.object(browser.urllib.request, "build_opener", return_value=_FakeOpener()) as m_opener, \
+                 mock.patch.object(browser, "cdp_up", return_value=True):
+                self.assertTrue(browser._ensure_browser_via_server(visible=True))
+            self.assertEqual(len(seen_reqs), 1)
+            req, timeout = seen_reqs[0]
+            self.assertEqual(req.full_url, "http://127.0.0.1:8765/browser/ensure?visible=1")
+            self.assertEqual(req.get_header("X-agy-browser-token"), "secret-token-123")
+            self.assertEqual(timeout, 35.0)
+            self.assertIsInstance(m_opener.call_args.args[0], browser.urllib.request.ProxyHandler)
+            self.assertEqual(m_opener.call_args.args[0].proxies, {})
+
+            # 5. URLError falls back cleanly to False
+            class _FailOpener:
+                def open(self, _req, timeout=None):
+                    raise browser.urllib.error.URLError("refused")
+
+            with mock.patch.dict(os.environ, {"AGY_GEMINI_BROWSER_DIRECT": ""}), \
+                 mock.patch.object(browser.config, "SERVER_PID", server_pid_file), \
+                 mock.patch.object(browser.winplat, "pid_alive", return_value=True), \
+                 mock.patch.object(browser.config, "server_settings", return_value={"PORT": 8765, "STATE_DIR": str(state_dir)}), \
+                 mock.patch.object(browser.urllib.request, "build_opener", return_value=_FailOpener()):
+                self.assertFalse(browser._ensure_browser_via_server(visible=False))
+
+    def test_browser_ensure_route_localhost_and_remote_guard(self) -> None:
+        import asyncio
+        from types import SimpleNamespace
+        from agy_gemini.mcp import server
+
+        tok = server._BROWSER_ENSURE_TOKEN
+
+        # Non-loopback client IP rejected
+        remote_req = SimpleNamespace(
+            client=SimpleNamespace(host="100.64.0.5"),
+            headers={"host": "127.0.0.1:8765", "x-agy-browser-token": tok},
+            query_params={},
+        )
+        self.assertEqual(asyncio.run(server.browser_ensure_endpoint(remote_req)).status_code, 403)
+
+        # Tunnel / proxy-forwarded request on 127.0.0.1 rejected
+        proxied_req = SimpleNamespace(
+            client=SimpleNamespace(host="127.0.0.1"),
+            headers={"host": "127.0.0.1:8765", "cf-connecting-ip": "203.0.113.5", "x-agy-browser-token": tok},
+            query_params={},
+        )
+        self.assertEqual(asyncio.run(server.browser_ensure_endpoint(proxied_req)).status_code, 403)
+
+        # Non-loopback Host header rejected
+        bad_host_req = SimpleNamespace(
+            client=SimpleNamespace(host="127.0.0.1"),
+            headers={"host": "tunnel.example.com", "x-agy-browser-token": tok},
+            query_params={},
+        )
+        self.assertEqual(asyncio.run(server.browser_ensure_endpoint(bad_host_req)).status_code, 403)
+
+        # Missing or wrong token rejected (blocks browser CSRF)
+        no_tok_req = SimpleNamespace(
+            client=SimpleNamespace(host="127.0.0.1"),
+            headers={"host": "127.0.0.1:8765"},
+            query_params={"visible": "1"},
+        )
+        self.assertEqual(asyncio.run(server.browser_ensure_endpoint(no_tok_req)).status_code, 403)
+
+        wrong_tok_req = SimpleNamespace(
+            client=SimpleNamespace(host="127.0.0.1"),
+            headers={"host": "127.0.0.1:8765", "x-agy-browser-token": "wrong"},
+            query_params={"visible": "1"},
+        )
+        self.assertEqual(asyncio.run(server.browser_ensure_endpoint(wrong_tok_req)).status_code, 403)
+
+        # Direct loopback with valid token succeeds
+        local_req = SimpleNamespace(
+            client=SimpleNamespace(host="127.0.0.1"),
+            headers={"host": "127.0.0.1:8765", "x-agy-browser-token": tok},
+            query_params={"visible": "1"},
+        )
+        with mock.patch.object(browser, "ensure_browser") as m_ensure, \
+             mock.patch.object(server.config, "read_pid", return_value=26500):
+            resp_200 = asyncio.run(server.browser_ensure_endpoint(local_req))
+        self.assertEqual(resp_200.status_code, 200)
+        m_ensure.assert_called_once_with(visible=True, via_server=False)
+        body = json.loads(resp_200.body.decode("utf-8"))
+        self.assertEqual(body, {"ok": True, "pid": 26500})
 
     def test_allow_click_js_clicks_paired_bare_allow_only_when_prefer_all(self) -> None:
         node = shutil.which("node")

@@ -264,6 +264,8 @@ class _StdioSession:
         self.srv = srv
         self.lock = threading.Lock()
         self.proc: subprocess.Popen | None = None
+        self._out_thread: threading.Thread | None = None
+        self._err_thread: threading.Thread | None = None
         self.lines: queue.Queue[str | None] = queue.Queue()
         self.err_tail: list[str] = []
         self.next_id = 2
@@ -274,19 +276,29 @@ class _StdioSession:
 
     def close(self) -> None:
         proc, self.proc = self.proc, None
+        out_t, self._out_thread = self._out_thread, None
+        err_t, self._err_thread = self._err_thread, None
         if proc is not None:
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except (OSError, ValueError, RuntimeError):
+                    pass
             if proc.poll() is None:
                 winplat.kill_tree(proc.pid)
             try:
                 proc.wait(timeout=1.0)
             except (OSError, subprocess.SubprocessError):
                 pass
+            for t in (out_t, err_t):
+                if t is not None and t.is_alive():
+                    t.join(timeout=0.5)
+            for stream, t in ((proc.stdout, out_t), (proc.stderr, err_t)):
+                if stream is not None and (t is None or not t.is_alive()):
+                    try:
+                        stream.close()
+                    except (OSError, ValueError, RuntimeError):
+                        pass
 
     def _start(self, timeout: float) -> None:
         self.close()
@@ -308,7 +320,7 @@ class _StdioSession:
             try:
                 for raw in proc.stdout:
                     lines.put(raw.decode("utf-8", errors="replace"))
-            except (OSError, ValueError):
+            except (OSError, ValueError, RuntimeError):
                 pass
             finally:
                 lines.put(None)
@@ -322,12 +334,15 @@ class _StdioSession:
                         err_tail.append(txt)
                         if len(err_tail) > 20:
                             del err_tail[:-20]
-            except (OSError, ValueError):
+            except (OSError, ValueError, RuntimeError):
                 pass
 
-        threading.Thread(target=_pump_out, daemon=True).start()
-        threading.Thread(target=_pump_err, daemon=True).start()
-        self.proc, self.lines, self.err_tail, self.next_id = proc, lines, err_tail, 2
+        out_t = threading.Thread(target=_pump_out, daemon=True)
+        err_t = threading.Thread(target=_pump_err, daemon=True)
+        out_t.start()
+        err_t.start()
+        self.proc, self._out_thread, self._err_thread = proc, out_t, err_t
+        self.lines, self.err_tail, self.next_id = lines, err_tail, 2
 
         init_payload = (json.dumps(_MCP_INIT_MSG) + "\n").encode("utf-8")
         assert proc.stdin is not None

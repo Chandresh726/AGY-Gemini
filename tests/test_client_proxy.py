@@ -228,6 +228,20 @@ class TestClientIntegration(unittest.TestCase):
         finally:
             client_mcp._cleanup_stdio_pool(force=True)
 
+    def test_stdio_session_close_kills_before_closing_stdout(self) -> None:
+        order: list[str] = []
+        sess = client_mcp._StdioSession({"name": "dummy", "command": "dummy"})
+        fake_proc = mock.Mock(pid=9999)
+        fake_proc.poll.return_value = None
+        fake_proc.stdin.close.side_effect = lambda: order.append("stdin.close")
+        fake_proc.stdout.close.side_effect = lambda: order.append("stdout.close")
+        fake_proc.stderr.close.side_effect = lambda: order.append("stderr.close")
+        fake_proc.wait.side_effect = lambda timeout=None: order.append("wait")
+        sess.proc = fake_proc
+        with mock.patch.object(client_mcp.winplat, "kill_tree", side_effect=lambda _pid: order.append("kill_tree")):
+            sess.close()
+        self.assertEqual(order, ["stdin.close", "kill_tree", "wait", "stdout.close", "stderr.close"])
+
     def test_bidirectional_rpc_bridge_elicitation_fs_and_terminal(self) -> None:
         async def scenario() -> tuple[dict, dict, dict]:
             srv = await acp._start_rpc_server()
