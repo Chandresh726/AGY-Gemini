@@ -376,7 +376,7 @@ class TestRunner(unittest.TestCase):
 
             stopped = threading.Event()
 
-            def _fake_stop(chat_url, target_id=""):
+            def _fake_stop(chat_url, target_id="", abort=None):
                 stopped.set()
                 return 1
 
@@ -388,7 +388,10 @@ class TestRunner(unittest.TestCase):
             self.assertTrue(sess.cancelled)
             self.assertTrue(config.is_session_cancelled(sess.id))
             m_kill.assert_called_once_with(999999)
-            m_stop.assert_called_once_with(chat_url=sess.chat, target_id="TGT-1")
+            m_stop.assert_called_once()
+            self.assertEqual(m_stop.call_args.kwargs["chat_url"], sess.chat)
+            self.assertEqual(m_stop.call_args.kwargs["target_id"], "TGT-1")
+            self.assertIsInstance(m_stop.call_args.kwargs["abort"], threading.Event)
 
             # Subsequent close_tab() must not issue a duplicate Stop CDP call
             with mock.patch.object(chrome, "stop_chat_tabs") as m_stop2, \
@@ -727,6 +730,187 @@ class TestRunner(unittest.TestCase):
             self.assertIn("[Attached External MCP Servers]\nAvailable via mcp_search / mcp_call: cloudflare, neon", post_compact)
             self.assertIn("[Compacted Session Context]\n## Completed Work\nDid step 1.", post_compact)
             self.assertTrue(post_compact.endswith("[Current User Request]\nContinue after compact"))
+
+    def test_turn1_cancel_preserves_chat_and_tab_and_passes_stop_if_busy_on_steer(self) -> None:
+        s = runner.Session(id="agyg-steer-t1", cwd=str(self.ws), account="u@example.com")
+        s.run_key = "run-steer-1"
+        chat_url = "https://gemini.google.com/app/abcdef123456"
+
+        class _FakeStdin:
+            def write(self, _data: bytes) -> None: pass
+            async def drain(self) -> None: pass
+            def close(self) -> None: pass
+
+        class _FakeStdout:
+            async def read(self) -> bytes: return b""
+
+        class _FakeStderr:
+            def __init__(self) -> None:
+                self._lines = [
+                    b"[agy-gemini q1] chat account: u@example.com\n",
+                    f"[agy-gemini q1] chat: {chat_url}\n".encode(),
+                    b"",
+                ]
+
+            async def readline(self) -> bytes:
+                return self._lines.pop(0) if self._lines else b""
+
+        stop_finished = threading.Event()
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.stdin = _FakeStdin()
+                self.stdout = _FakeStdout()
+                self.stderr = _FakeStderr()
+                self.pid = 77777
+                self.returncode: int | None = None
+
+            async def wait(self) -> int:
+                runner.cancel(s)
+                self.returncode = 1
+                return 1
+
+        async def _fake_exec(*_a, **_kw):
+            return _FakeProc()
+
+        async def _fake_tail(*_a, **_kw):
+            return None
+
+        def _fake_stop(chat_url=None, target_id="", abort=None):
+            stop_finished.set()
+            return 1
+
+        with mock.patch.object(runner.asyncio, "create_subprocess_exec", side_effect=_fake_exec), \
+             mock.patch.object(runner, "tail_activity", side_effect=_fake_tail), \
+             mock.patch.object(runner.winplat, "kill_tree"), \
+             mock.patch.object(chrome, "stop_chat_tabs", side_effect=_fake_stop) as m_stop, \
+             mock.patch.object(chrome, "record_session_tab") as m_rec, \
+             mock.patch.object(runner, "close_tab") as m_close, \
+             mock.patch.object(runner.chats, "enqueue_chat") as m_del, \
+             mock.patch.object(config, "active_tab_for_run", return_value="TGT-STEER"), \
+             mock.patch.object(config, "keep_session_tab_enabled", return_value=True):
+            status, *_ = asyncio.run(
+                runner._run(s, ["fake"], 0, "Long task", "0", RecordingSink(), persistent_chat=True, resume=None)
+            )
+
+        self.assertEqual(status, "cancelled")
+        self.assertTrue(stop_finished.is_set())
+        m_stop.assert_called_once()
+        self.assertEqual(m_stop.call_args.kwargs["target_id"], "TGT-STEER")
+        m_close.assert_not_called()
+        m_del.assert_not_called()
+        m_rec.assert_called_once_with(chat_url, "TGT-STEER")
+        self.assertEqual(s.chat, chat_url)
+        self.assertTrue(s.started)
+        self.assertEqual(s.chat_account, "u@example.com")
+        self.assertTrue(s.last_turn_cancelled)
+        self.assertGreater(s.last_turn_ts, 0.0)
+
+        # Persisted state reloads with last_turn_cancelled=True and emits --stop-if-busy on next turn
+        reloaded = runner.Session.load(s.id, str(self.ws))
+        self.assertEqual(reloaded.chat, chat_url)
+        self.assertTrue(reloaded.started)
+        self.assertTrue(reloaded.last_turn_cancelled)
+        argv = runner._build_bridge_argv(reloaded, "0", "900", persistent_chat=True, resume=reloaded.chat)
+        self.assertIn("--resume-chat", argv)
+        self.assertIn("--stop-if-busy", argv)
+
+        # Non-cancel failure (e.g. timeout code=2) clears last_turn_cancelled on disk
+        class _TimeoutProc:
+            def __init__(self) -> None:
+                self.stdin = _FakeStdin()
+                self.stdout = _FakeStdout()
+                self.stderr = _FakeStderr()
+                self.stderr._lines = [b""]
+                self.pid = 77778
+                self.returncode: int | None = None
+
+            async def wait(self) -> int:
+                self.returncode = 2
+                return 2
+
+        async def _fake_timeout_exec(*_a, **_kw):
+            return _TimeoutProc()
+
+        reloaded.cancelled = False
+        with mock.patch.object(runner.asyncio, "create_subprocess_exec", side_effect=_fake_timeout_exec), \
+             mock.patch.object(runner, "tail_activity", side_effect=_fake_tail), \
+             mock.patch.object(runner, "close_tab"):
+            asyncio.run(
+                runner._run(reloaded, ["fake"], 0, "Steered", "0", RecordingSink(), persistent_chat=True, resume=chat_url)
+            )
+        self.assertFalse(reloaded.last_turn_cancelled)
+        self.assertFalse(runner.Session.load(s.id, str(self.ws)).last_turn_cancelled)
+
+        # Turn 1 cancel with keep_session_tab_enabled=False closes only active_tid synchronously
+        s2 = runner.Session(id="agyg-steer-t2", cwd=str(self.ws), account="u@example.com")
+        s2.run_key = "run-steer-2"
+        closed_targets: list[str] = []
+
+        class _CancelProc2:
+            def __init__(self) -> None:
+                self.stdin = _FakeStdin()
+                self.stdout = _FakeStdout()
+                self.stderr = _FakeStderr()
+                self.pid = 77779
+                self.returncode: int | None = None
+
+            async def wait(self) -> int:
+                s2.cancelled = True
+                self.returncode = 1
+                return 1
+
+        async def _fake_exec2(*_a, **_kw):
+            return _CancelProc2()
+
+        with mock.patch.object(runner.asyncio, "create_subprocess_exec", side_effect=_fake_exec2), \
+             mock.patch.object(runner, "tail_activity", side_effect=_fake_tail), \
+             mock.patch.object(chrome, "stop_chat_tabs", return_value=1), \
+             mock.patch.object(chrome, "close_chat_tabs") as m_close_chat, \
+             mock.patch.object(chrome, "close_cdp_target", side_effect=lambda tid: closed_targets.append(tid) or True), \
+             mock.patch.object(config, "active_tab_for_run", return_value="TGT-ONLY"), \
+             mock.patch.object(config, "keep_session_tab_enabled", return_value=False):
+            asyncio.run(
+                runner._run(s2, ["fake"], 0, "Task 2", "0", RecordingSink(), persistent_chat=True, resume=None, defer_housekeeping=True)
+            )
+        self.assertEqual(closed_targets, ["TGT-ONLY"])
+        m_close_chat.assert_not_called()
+        self.assertEqual(s2.chat, chat_url)
+
+        # Turn 1 cancel BEFORE any chat URL exists wipes chat and closes tab
+        s3 = runner.Session(id="agyg-steer-t3", cwd=str(self.ws), account="u@example.com")
+        s3.run_key = "run-steer-3"
+        closed_t3: list[str] = []
+
+        class _EarlyCancelProc:
+            def __init__(self) -> None:
+                self.stdin = _FakeStdin()
+                self.stdout = _FakeStdout()
+                self.stderr = _FakeStderr()
+                self.stderr._lines = [b""]
+                self.pid = 77780
+                self.returncode: int | None = None
+
+            async def wait(self) -> int:
+                s3.cancelled = True
+                self.returncode = 1
+                return 1
+
+        async def _fake_exec3(*_a, **_kw):
+            return _EarlyCancelProc()
+
+        with mock.patch.object(runner.asyncio, "create_subprocess_exec", side_effect=_fake_exec3), \
+             mock.patch.object(runner, "tail_activity", side_effect=_fake_tail), \
+             mock.patch.object(chrome, "stop_chat_tabs", return_value=0), \
+             mock.patch.object(chrome, "close_chat_tabs", return_value=0), \
+             mock.patch.object(chrome, "close_cdp_target", side_effect=lambda tid: closed_t3.append(tid) or True), \
+             mock.patch.object(config, "active_tab_for_run", return_value="TGT-EARLY"), \
+             mock.patch.object(config, "keep_session_tab_enabled", return_value=True):
+            asyncio.run(
+                runner._run(s3, ["fake"], 0, "Early cancel", "0", RecordingSink(), persistent_chat=True, resume=None, defer_housekeeping=True)
+            )
+        self.assertIsNone(s3.chat)
+        self.assertEqual(closed_t3, ["TGT-EARLY"])
 
 
 if __name__ == "__main__":

@@ -36,6 +36,7 @@ SAVED = (
     "qids", "pinned_qids", "plan", "chat_turns", "chat_est_tokens", "chat_tool_calls",
     "chat_dom_chars", "last_turn_ts", "prior_chats", "title",
     "reset_through_qid", "compacted_through_qid", "compacted_at", "compact_failures",
+    "last_turn_cancelled",
     "system_prompt", "client_instructions",
 )
 HISTORY_KEEP = 6
@@ -151,6 +152,7 @@ def reset_session_context(session: "Session", *, persist: bool = False) -> None:
     session.compacted_through_qid = ""
     session.compacted_at = ""
     session.compact_failures = 0
+    session.last_turn_cancelled = False
     try:
         compaction_path(session).unlink(missing_ok=True)
     except OSError:
@@ -190,6 +192,7 @@ class Session:
     compacted_through_qid: str = ""
     compacted_at: str = ""
     compact_failures: int = 0
+    last_turn_cancelled: bool = False
     system_prompt: str = ""
     client_instructions: str = ""
     client_kind: str = "generic"
@@ -197,6 +200,8 @@ class Session:
     proc: asyncio.subprocess.Process | None = field(default=None, init=False, repr=False)
     cancelled: bool = field(default=False, init=False)
     _stop_sent: bool = field(default=False, init=False, repr=False)
+    _stop_thread: threading.Thread | None = field(default=None, init=False, repr=False)
+    _stop_abort: threading.Event | None = field(default=None, init=False, repr=False)
     run_key: str = field(default="", init=False)
 
     def __post_init__(self) -> None:
@@ -281,6 +286,7 @@ class Session:
             compacted_through_qid=str(data.get("compacted_through_qid") or ""),
             compacted_at=str(data.get("compacted_at") or ""),
             compact_failures=int(data.get("compact_failures") or 0),
+            last_turn_cancelled=bool(data.get("last_turn_cancelled", False)),
             system_prompt=str(data.get("system_prompt") or ""),
             client_instructions=str(data.get("client_instructions") or ""),
         )
@@ -399,16 +405,28 @@ def strip_progress(line: str) -> tuple[bool, str]:
     return False, line
 
 
-def close_tab(session: Session) -> None:
-    tid = config.active_tab_for_run(session.run_key or "")
+def close_tab(
+    session: Session,
+    *,
+    target_id: str | None = None,
+    chat_url: str | None = None,
+    cancelled: bool | None = None,
+    close_target_only: bool = False,
+) -> None:
+    tid = config.active_tab_for_run(session.run_key or "") if target_id is None else target_id
+    url = session.chat if chat_url is None else chat_url
+    is_cancelled = session.cancelled if cancelled is None else cancelled
     try:
-        if session.cancelled and not session._stop_sent:
+        if is_cancelled and not session._stop_sent:
             session._stop_sent = True
-            if (stopped := chrome.stop_chat_tabs(session.chat, target_id=tid)):
+            if (stopped := chrome.stop_chat_tabs(url, target_id=tid)):
                 config.debug(f"clicked Stop on {stopped} tab(s) for {session.id}")
-        if (count := chrome.close_chat_tabs(session.chat)):
-            config.debug(f"closed {count} tab(s) for {session.chat}")
-        elif session.cancelled and tid:
+        if close_target_only:
+            if tid and chrome.close_cdp_target(tid):
+                config.debug(f"closed cancelled tab target {tid} for {session.id}")
+        elif (count := chrome.close_chat_tabs(url)):
+            config.debug(f"closed {count} tab(s) for {url}")
+        elif is_cancelled and tid:
             if chrome.close_cdp_target(tid):
                 config.debug(f"closed cancelled tab target {tid} for {session.id}")
     except (OSError, ValueError) as e:
@@ -653,11 +671,15 @@ def cancel(session: Session) -> None:
         chat_url = session.chat
         if (tid or chat_url) and not session._stop_sent:
             session._stop_sent = True
-            threading.Thread(
+            abort = threading.Event()
+            session._stop_abort = abort
+            t = threading.Thread(
                 target=chrome.stop_chat_tabs,
-                kwargs={"chat_url": chat_url, "target_id": tid},
+                kwargs={"chat_url": chat_url, "target_id": tid, "abort": abort},
                 daemon=True,
-            ).start()
+            )
+            session._stop_thread = t
+            t.start()
         try:
             winplat.kill_tree(session.proc.pid)
         except OSError:
@@ -693,6 +715,7 @@ def _rollover_chat(session: Session, url: str | None, *, started: bool | None = 
     session.chat_est_tokens = 0
     session.chat_tool_calls = 0
     session.chat_dom_chars = 0
+    session.last_turn_cancelled = False
     if started is not None:
         session.started = started
     session.save()
@@ -735,6 +758,8 @@ def _build_bridge_argv(
     argv.extend(["--window", window, "--timeout", timeout])
     if resume:
         argv.extend(["--resume-chat", resume, "--account", session.chat_account])
+        if session.last_turn_cancelled:
+            argv.append("--stop-if-busy")
     elif session.account:
         argv.extend(["--account", session.account])
     if not resume and (not session.started or window == "0" or (not session.chat and bool(session.compacted_at))):
@@ -843,6 +868,10 @@ async def run_turn(
     session.run_key = f"{os.getpid()}-{session.id}"
     session.cancelled = False
     session._stop_sent = False
+    session._stop_thread = None
+    if session._stop_abort is not None:
+        session._stop_abort.set()
+        session._stop_abort = None
     if session.id:
         config.clear_session_cancelled(session.id)
     marker = config.ACTIVE_DIR / session.run_key
@@ -1003,7 +1032,10 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     proc = await asyncio.create_subprocess_exec(
         *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         limit=1024 * 1024, cwd=session.cwd, env=child_env, creationflags=flags)
-    session.proc, session._stop_sent = proc, False
+    if session._stop_abort is not None:
+        session._stop_abort.set()
+        session._stop_abort = None
+    session.proc, session._stop_sent, session._stop_thread = proc, False, None
     stop = asyncio.Event()
     turn_stats: dict[str, int] = {"tool_calls": 0, "tool_chars": 0}
     saved_chat = session.chat
@@ -1115,11 +1147,39 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
         + (f" err={err_summary}" if code != 0 and err_summary else "")
     )
 
-    keep_tab = (not internal and persistent_chat and code == 0 and not session.cancelled
-                and config.keep_session_tab_enabled() and bool(chrome.conversation_id(session.chat or resume or "")))
+    active_tid = config.active_tab_for_run(session.run_key or "")
+    if session.cancelled:
+        stop_t, session._stop_thread = session._stop_thread, None
+        stop_abort, session._stop_abort = session._stop_abort, None
+        if stop_t is not None:
+            await asyncio.to_thread(stop_t.join, 6.0)
+            if stop_t.is_alive() and stop_abort is not None:
+                stop_abort.set()
+        elif not session._stop_sent and (active_tid or session.chat or resume):
+            session._stop_sent = True
+            await asyncio.to_thread(chrome.stop_chat_tabs, chat_url=session.chat or resume, target_id=active_tid)
+
+    effective_chat = session.chat or resume
+    effective_cid = chrome.conversation_id(effective_chat or "")
+    effective_account = verified_account or session.chat_account or session.account
+    preserve_cancelled_chat = bool(
+        not internal and persistent_chat and session.cancelled and effective_cid and effective_account
+    )
+
+    keep_tab = (
+        not internal
+        and persistent_chat
+        and config.keep_session_tab_enabled()
+        and bool(effective_cid)
+        and ((code == 0 and not session.cancelled) or preserve_cancelled_chat)
+    )
     need_close = (window == "0" or session.cancelled or internal) and not keep_tab
     new_cid = chrome.conversation_id(session.chat or "")
-    leaked_chat = session.chat if (not resume and new_cid and new_cid != prior_cid) else None
+    leaked_chat = (
+        session.chat
+        if (not resume and new_cid and new_cid != prior_cid and not preserve_cancelled_chat)
+        else None
+    )
 
     def _record_usage(*, include_elapsed: bool = True) -> None:
         turn_tokens = compaction.estimate_turn_tokens(
@@ -1168,21 +1228,52 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
             pass
     if resume:
         session.chat = resume
+    elif preserve_cancelled_chat:
+        session.chat = effective_chat
     elif session.cancelled or code != 0:
         session.chat = None
 
     async def _close_if_needed() -> None:
         if need_close:
-            coro = asyncio.to_thread(close_tab, session)
-            _spawn_bg(coro) if defer_housekeeping else await coro
+            coro = asyncio.to_thread(
+                close_tab,
+                session,
+                target_id=active_tid,
+                chat_url=session.chat,
+                cancelled=session.cancelled,
+                close_target_only=preserve_cancelled_chat,
+            )
+            if defer_housekeeping and not session.cancelled:
+                _spawn_bg(coro)
+            else:
+                await coro
 
     if session.cancelled:
-        retained_work = bool(resume and (turn_stats["tool_calls"] > 0 or run_qids or answer))
+        retained_work = bool((resume or preserve_cancelled_chat) and (turn_stats["tool_calls"] > 0 or run_qids or answer))
+        if preserve_cancelled_chat:
+            session.started = True
+            session.last_turn_cancelled = True
+            if not resume:
+                session.chat_turns = max(session.chat_turns, 1)
+                session.chat_mode = session.mode
+                session.chat_account = effective_account
+                session.chat_est_tokens = max(
+                    session.chat_est_tokens,
+                    compaction.baseline_tokens(session.chat_mode or session.mode),
+                )
+            elif retained_work:
+                session.chat_turns += 1
+            if keep_tab and active_tid and effective_chat:
+                chrome.record_session_tab(effective_chat, active_tid)
+        elif resume:
+            session.last_turn_cancelled = True
         if retained_work:
             _record_usage()
+        if preserve_cancelled_chat or retained_work:
+            session.last_turn_ts = time.time()
         if session.started and run_qids:
             _record_turn_qid(session, run_qids, text)
-        if retained_work or (session.started and run_qids):
+        if preserve_cancelled_chat or retained_work or (session.started and run_qids) or resume:
             session.save()
         if retained_work:
             await sink.usage_update(compaction.compute_pressure(session))
@@ -1190,6 +1281,7 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
         return "cancelled", code, err_tail, answer
     if code == 0:
         session.started = True
+        session.last_turn_cancelled = False
         session.chat_turns = (session.chat_turns + 1) if resume else 1
         if persistent_chat and not resume:
             session.chat_mode = session.mode
@@ -1208,6 +1300,9 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
         await sink.answer(answer, session.chat)
         await sink.usage_update(compaction.compute_pressure(session))
     else:
+        cleared_cancel = session.last_turn_cancelled
+        if cleared_cancel:
+            session.last_turn_cancelled = False
         retained_work = bool(
             resume
             and (not defer_failure or code not in (1, 3))
@@ -1218,13 +1313,14 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
         if not defer_failure:
             if session.started and run_qids:
                 _record_turn_qid(session, run_qids, text)
-            if retained_work or (session.started and run_qids):
+            if cleared_cancel or retained_work or (session.started and run_qids):
                 session.save()
             await sink.failed(code, EXIT_HINTS.get(code, "error"), err_tail, answer)
             if retained_work:
                 await sink.usage_update(compaction.compute_pressure(session))
-        elif retained_work:
+        elif cleared_cancel or retained_work:
             session.save()
-            await sink.usage_update(compaction.compute_pressure(session))
+            if retained_work:
+                await sink.usage_update(compaction.compute_pressure(session))
     await _close_if_needed()
     return "end_turn", code, err_tail, answer

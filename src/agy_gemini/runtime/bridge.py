@@ -90,6 +90,10 @@ class OutsideSandboxError(BridgeError):
     exit_code = 2
 
 
+class ChatBusyError(BridgeError):
+    pass
+
+
 # ---------------------------------------------------------------- settings & helpers
 def account_default() -> str:
     return (os.environ.get("AGY_GEMINI_ACCOUNT") or "").strip()
@@ -1122,7 +1126,7 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: floa
                task: bool = False, account: str | None = None, connector: str | None = None,
                *, reuse_tab: bool = False, resume_chat: str | None = None,
                persistent_chat: bool = False, session_id: str = "",
-               thought_level: str | None = None) -> tuple[str, dict]:
+               thought_level: str | None = None, stop_if_busy: bool = False) -> tuple[str, dict]:
     account = account_default() if account is None else account
     connector = connector or connector_name()
     target_url = chrome.with_ui_lang(resume_chat) if resume_chat else gemini_chat_url(account)
@@ -1138,14 +1142,14 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: floa
                               connector=connector, target_url=target_url, reuse_tab=reuse_tab,
                               resume_chat=resume_chat, persistent_chat=persistent_chat,
                               session_id=session_id, run_owner=run_owner,
-                              thought_level=thought_level)
+                              thought_level=thought_level, stop_if_busy=stop_if_busy)
 
 
 def _start_chat_in_tab(br: Browser, project: Path, qid: str, question: str, window: float, model: str | None,
                        task: bool = False, account: str = "", connector: str = "", target_url: str = "",
                        *, reuse_tab: bool = False, resume_chat: str | None = None,
                        persistent_chat: bool = False, session_id: str = "", run_owner: str = "",
-                       thought_level: str | None = None) -> tuple[str, dict]:
+                       thought_level: str | None = None, stop_if_busy: bool = False) -> tuple[str, dict]:
     if not reuse_tab:
         try:
             _wait_for_gemini_editor(
@@ -1179,15 +1183,31 @@ def _start_chat_in_tab(br: Browser, project: Path, qid: str, question: str, wind
             raise BridgeError(f"The saved Gemini conversation could not be reopened (landed on {landed or 'unknown URL'}).")
         if shown_email.casefold() != account.casefold():
             raise BridgeError("The saved Gemini conversation opened under a different Google account.")
-        if br.eval('!!document.querySelector(\'button[aria-label*="Stop"]\')'):
-            log("saved Gemini conversation is still finishing a prior turn; waiting up to 30s...")
-            busy_deadline = time.monotonic() + 30.0
-            while time.monotonic() < busy_deadline:
-                time.sleep(1.5)
-                if not br.eval('!!document.querySelector(\'button[aria-label*="Stop"]\')'):
-                    break
+        if br.eval(chrome._IS_GENERATING_JS):
+            if stop_if_busy:
+                log("saved Gemini conversation is still generating after prior cancel; clicking Stop...")
+                br.eval(chrome._STOP_GENERATION_JS)
+                busy_deadline = time.monotonic() + 12.0
+                reclicked = False
+                reclick_at = time.monotonic() + 4.0
+                while time.monotonic() < busy_deadline:
+                    time.sleep(0.5)
+                    if br.eval(chrome._IS_GENERATING_JS) is False:
+                        break
+                    if not reclicked and time.monotonic() >= reclick_at:
+                        reclicked = True
+                        br.eval(chrome._STOP_GENERATION_JS)
+                else:
+                    raise ChatBusyError("The saved Gemini conversation is still responding. Try again once it finishes.")
             else:
-                raise BridgeError("The saved Gemini conversation is still responding. Try again once it finishes.")
+                log("saved Gemini conversation is still finishing a prior turn; waiting up to 30s...")
+                busy_deadline = time.monotonic() + 30.0
+                while time.monotonic() < busy_deadline:
+                    time.sleep(1.5)
+                    if br.eval(chrome._IS_GENERATING_JS) is False:
+                        break
+                else:
+                    raise ChatBusyError("The saved Gemini conversation is still responding. Try again once it finishes.")
         log(f"resuming Gemini conversation for {qid}")
 
     if re.fullmatch(r"[^\s@]+@[^\s@]+", shown_email):
@@ -1383,11 +1403,12 @@ def _open_or_reuse_chat(project: Path, qid: str, question: str, a: argparse.Name
     sid = getattr(a, "session_id", "") or ""
     use_task = (a.mode == "task") if getattr(a, "mode", None) else bool(a.task)
     thought_level = getattr(a, "thought_level", None)
+    stop_if_busy = bool(getattr(a, "stop_if_busy", False))
     try:
         url, prev = start_chat(br, project, qid, question, a.window, a.model, use_task, a.account,
                                reuse_tab=(used_warm or reused_open), resume_chat=a.resume_chat,
                                persistent_chat=a.persistent_chat, session_id=sid,
-                               thought_level=thought_level)
+                               thought_level=thought_level, stop_if_busy=stop_if_busy)
     except GoogleVerificationError:
         br.close(close_target=False)
         if used_warm:
@@ -1395,7 +1416,7 @@ def _open_or_reuse_chat(project: Path, qid: str, question: str, a: argparse.Name
         raise
     except Exception as exc:
         close_on_err = os.environ.get("AGY_GEMINI_INTERNAL_COMPACT") == "1"
-        if isinstance(exc, (PlanError, ConnectorError, UsageLimitError, SignedOutError, OutsideSandboxError)):
+        if isinstance(exc, (PlanError, ConnectorError, UsageLimitError, SignedOutError, OutsideSandboxError, ChatBusyError)):
             br.close(close_target=close_on_err)
             if used_warm:
                 release_warm_tab(owner=run_owner, discard=True)
@@ -1405,7 +1426,7 @@ def _open_or_reuse_chat(project: Path, qid: str, question: str, a: argparse.Name
             br = Browser(project, run_key=sess_key)
             url, prev = start_chat(br, project, qid, question, a.window, a.model, use_task, a.account,
                                    resume_chat=a.resume_chat, persistent_chat=a.persistent_chat,
-                                   session_id=sid, thought_level=thought_level)
+                                   session_id=sid, thought_level=thought_level, stop_if_busy=stop_if_busy)
         elif not used_warm:
             if not close_on_err and not a.resume_chat and _is_transient_setup_error(exc):
                 log(f"{qid}: transient setup error ({exc}); retrying once on a fresh tab")
@@ -1694,6 +1715,7 @@ def _main(argv: list[str] | None = None) -> int:
     ap.add_argument("--thought-level", dest="thought_level", default=None, help="thinking level for Chat mode (e.g. low, medium, high)")
     ap.add_argument("--new", action="store_true")
     ap.add_argument("--resume-chat")
+    ap.add_argument("--stop-if-busy", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--persistent-chat", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--session-id", default=os.environ.get("AGY_GEMINI_SESSION_ID", ""), help=argparse.SUPPRESS)
     ap.add_argument("--queue-only", "--inbox-only", dest="queue_only", action="store_true")

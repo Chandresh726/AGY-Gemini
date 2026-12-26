@@ -1201,6 +1201,78 @@ class TestBridge(unittest.TestCase):
             self.assertEqual(browser.stop_chat_tabs("https://gemini.google.com/app/cccc2222dddd"), 1)
         m_stop.assert_called_once_with("T2")
 
+        # stop_generation_on_target clicks Stop and polls until _IS_GENERATING_JS clears
+        eval_returns = [True, True, False]
+        fake_sess = mock.Mock()
+        fake_sess.eval.side_effect = lambda *_a, **_kw: eval_returns.pop(0) if eval_returns else False
+        with mock.patch.object(browser, "cdp_up", return_value=True), \
+             mock.patch.object(browser.cdp, "find_target_ws", return_value="ws://127.0.0.1/t1"), \
+             mock.patch.object(browser.cdp, "CDPSession", return_value=fake_sess), \
+             mock.patch.object(browser.time, "sleep"):
+            self.assertTrue(browser.stop_generation_on_target("T1", settle_timeout=1.0))
+        self.assertEqual(fake_sess.eval.call_count, 3)
+
+        # Abort event short-circuits stop_generation_on_target before touching CDP
+        import threading
+        aborted = threading.Event()
+        aborted.set()
+        with mock.patch.object(browser, "cdp_up") as m_cdp_up:
+            self.assertFalse(browser.stop_generation_on_target("T1", abort=aborted))
+            m_cdp_up.assert_not_called()
+
+    def test_resume_chat_stop_if_busy_clicks_stop_instead_of_waiting_30s(self) -> None:
+        br = mock.Mock(target_id="T-BUSY")
+        br.run.return_value = "https://gemini.google.com/app/aaaa1111bbbb"
+        seen_evals: list[str] = []
+        # Includes None (transient CDPError) before False to verify None does not break early
+        gen_checks = [True, None, False]
+
+        def _fake_eval(expr: str, **_kw):
+            seen_evals.append(expr)
+            if expr == browser._IS_GENERATING_JS:
+                return gen_checks.pop(0) if gen_checks else False
+            if expr == browser._STOP_GENERATION_JS:
+                return True
+            return None
+
+        br.eval.side_effect = _fake_eval
+        br.ref.return_value = "@box"
+        br.poll_state.return_value = {"url": "https://gemini.google.com/app/aaaa1111bbbb"}
+        with mock.patch.object(bridge, "check_account", return_value="u@example.com"), \
+             mock.patch.object(bridge, "_dismiss_apps_promo", return_value=None), \
+             mock.patch.object(bridge, "_type_connector", return_value=("@conn", [])), \
+             mock.patch.object(bridge, "_paste_prompt"), \
+             mock.patch.object(bridge, "_prepare_paste_text", return_value="Steered prompt"), \
+             mock.patch.object(bridge, "_extract_attached_images", return_value=[]), \
+             mock.patch.object(bridge, "_submit_prompt", return_value="https://gemini.google.com/app/aaaa1111bbbb"), \
+             mock.patch.object(bridge.time, "sleep"):
+            url, _ = bridge._start_chat_in_tab(
+                br, Path("."), "q2", "Steered prompt", 0, None,
+                task=False, account="u@example.com", connector="AGY-Gemini",
+                target_url="https://gemini.google.com/app/aaaa1111bbbb",
+                reuse_tab=True, resume_chat="https://gemini.google.com/app/aaaa1111bbbb",
+                persistent_chat=True, stop_if_busy=True,
+            )
+        self.assertEqual(url, "https://gemini.google.com/app/aaaa1111bbbb")
+        self.assertIn(browser._STOP_GENERATION_JS, seen_evals)
+        self.assertEqual(seen_evals.count(browser._IS_GENERATING_JS), 3)
+
+        # ChatBusyError on reused_open tab must NOT spawn a duplicate tab retry
+        ns = mock.Mock(
+            resume_chat="https://gemini.google.com/app/aaaa1111bbbb",
+            window=0, model=None, mode="chat", task=False, account="u@example.com",
+            persistent_chat=True, session_id="agyg-1", thought_level=None, stop_if_busy=True,
+        )
+        fake_br = mock.Mock(target_id="T-BUSY")
+        fake_br.attach_target.return_value = True
+        with mock.patch.object(bridge, "Browser", return_value=fake_br), \
+             mock.patch.object(browser, "find_open_chat_target", return_value="T-BUSY"), \
+             mock.patch.object(bridge, "start_chat", side_effect=bridge.ChatBusyError("still responding")) as m_sc:
+            with self.assertRaises(bridge.ChatBusyError):
+                bridge._open_or_reuse_chat(Path("."), "q3", "Steer", ns, "owner1", None)
+        self.assertEqual(m_sc.call_count, 1)
+        self.assertIs(m_sc.call_args.kwargs.get("stop_if_busy"), True)
+
         with tempfile.TemporaryDirectory(prefix="agyg-evict-") as td:
             tmp = Path(td)
             with mock.patch.object(config, "CACHE_DIR", tmp), \
