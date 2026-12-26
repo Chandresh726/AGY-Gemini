@@ -8,6 +8,7 @@ import io
 import json
 import shutil
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -213,8 +214,9 @@ class TestUsageHTTPAndCLI(unittest.TestCase):
         self.assertEqual(parsed["version"], 1)
         self.assertEqual(parsed["accounts"][0]["providerInstanceId"], "my-agy")
 
-    def test_default_ttl_is_300_and_verification_returns_stale_or_raises(self) -> None:
-        self.assertEqual(usage.DEFAULT_USAGE_CACHE_TTL, 300.0)
+    def test_default_ttl_is_30_and_verification_returns_stale_or_raises(self) -> None:
+        self.assertEqual(usage.DEFAULT_USAGE_CACHE_TTL, 30.0)
+        self.assertEqual(usage.DEFAULT_USAGE_BACKGROUND_MIN_AGE, 300.0)
         tmp = Path(tempfile.mkdtemp(prefix="agyg-usage-verif-"))
         try:
             cache_file = tmp / "usage.json"
@@ -233,6 +235,26 @@ class TestUsageHTTPAndCLI(unittest.TestCase):
                 with self.assertRaises(usage.UsageError):
                     usage.fetch_usage(force_refresh=True, ensure_running=False, allow_stale=True)
 
+            # refresh_usage_if_stale uses 300s background floor even when HTTP debounce TTL is 30s.
+            with mock.patch.object(config, "USAGE_CACHE", cache_file), \
+                 mock.patch.object(config, "CACHE_DIR", tmp), \
+                 mock.patch.object(usage, "usage_cache_ttl", return_value=30.0), \
+                 mock.patch("agy_gemini.browser.chrome.cdp_up", return_value=True), \
+                 mock.patch("agy_gemini.browser.chrome.verification_active", return_value=False), \
+                 mock.patch("agy_gemini.browser.chrome.new_tab_cooldown_remaining", return_value=0.0), \
+                 mock.patch.object(usage, "fetch_usage", return_value=snap) as mock_fetch:
+                data = json.loads(cache_file.read_text(encoding="utf-8"))
+                data["fetched_ts"] = time.time() - 60.0  # older than 30s TTL, fresher than 300s background floor
+                cache_file.write_text(json.dumps(data), encoding="utf-8")
+                self.assertFalse(usage.refresh_usage_if_stale())
+                mock_fetch.assert_not_called()
+
+                # Once older than the 300s background floor, refresh_usage_if_stale fetches live.
+                data["fetched_ts"] = time.time() - 360.0
+                cache_file.write_text(json.dumps(data), encoding="utf-8")
+                self.assertTrue(usage.refresh_usage_if_stale())
+                mock_fetch.assert_called_once_with(force_refresh=True, timeout=12.0, ensure_running=False)
+
             # refresh_usage_if_stale skips without fetching when new-tab cooldown hasn't elapsed.
             with mock.patch.object(config, "USAGE_CACHE", cache_file), \
                  mock.patch.object(config, "CACHE_DIR", tmp), \
@@ -240,6 +262,9 @@ class TestUsageHTTPAndCLI(unittest.TestCase):
                  mock.patch("agy_gemini.browser.chrome.verification_active", return_value=False), \
                  mock.patch("agy_gemini.browser.chrome.new_tab_cooldown_remaining", return_value=3.0), \
                  mock.patch.object(usage, "fetch_usage") as mock_fetch:
+                data = json.loads(cache_file.read_text(encoding="utf-8"))
+                data["fetched_ts"] = 1.0
+                cache_file.write_text(json.dumps(data), encoding="utf-8")
                 self.assertFalse(usage.refresh_usage_if_stale())
                 mock_fetch.assert_not_called()
         finally:

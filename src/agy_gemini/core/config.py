@@ -948,7 +948,7 @@ def documented_keys() -> tuple[tuple[str, str], ...]:
         ("AGY_GEMINI_CLIENT_FS", "0"),
         ("AGY_GEMINI_CLIENT_TERMINAL", "0"),
         ("AGY_GEMINI_REQUIRE_PERMISSION", "0"),
-        ("AGY_GEMINI_USAGE_CACHE_TTL", "300"),
+        ("AGY_GEMINI_USAGE_CACHE_TTL", "30"),
         ("AGY_GEMINI_USAGE_PROVIDER_ID", ""),
         ("AGY_GEMINI_CACHE", str(CACHE_DIR)),
     )

@@ -13,7 +13,8 @@ from agy_gemini.browser import cdp, chrome
 from agy_gemini.core import config
 
 USAGE_URL = "https://gemini.google.com/usage"
-DEFAULT_USAGE_CACHE_TTL = 300.0
+DEFAULT_USAGE_CACHE_TTL = 30.0
+DEFAULT_USAGE_BACKGROUND_MIN_AGE = 300.0
 
 _FETCH_LOCK = threading.Lock()
 
@@ -496,7 +497,11 @@ def refresh_usage_if_stale(*, min_age: float | None = None, timeout: float = 12.
         return False
     if not chrome.cdp_up() or chrome.verification_active() or chrome.new_tab_cooldown_remaining() > 0:
         return False
-    ttl = usage_cache_ttl() if min_age is None else max(0.0, float(min_age))
+    ttl = (
+        max(DEFAULT_USAGE_BACKGROUND_MIN_AGE, usage_cache_ttl())
+        if min_age is None
+        else max(0.0, float(min_age))
+    )
     if ttl > 0 and _read_cache(max_age=ttl) is not None:
         return False
     try:
