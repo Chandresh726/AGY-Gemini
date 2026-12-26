@@ -469,8 +469,8 @@ class TestCompaction(unittest.TestCase):
         self.assertIn("FINAL_REQUIREMENT_MARKER", transcript)
 
     def test_hybrid_pressure_estimation_soft_hard_watermarks_and_rollover(self) -> None:
-        # 1. Default thresholds match 450k tokens, 200 tools, 180k DOM, 30 turns, 80% soft, 15m idle.
-        self.assertEqual(config.compact_max_tokens(), 450_000)
+        # 1. Default thresholds match 600k tokens, 200 tools, 180k DOM, 30 turns, 80% soft, 15m idle.
+        self.assertEqual(config.compact_max_tokens(), 600_000)
         self.assertEqual(config.compact_max_tool_calls(), 200)
         self.assertEqual(config.compact_max_dom_chars(), 180_000)
         self.assertAlmostEqual(config.compact_soft_ratio(), 0.80)
@@ -493,7 +493,7 @@ class TestCompaction(unittest.TestCase):
         s = runner.Session(
             id="comp-hybrid", cwd=str(self.ws), mode="task", started=True,
             chat="https://gemini.google.com/app/aaaa1111bbbb2222", chat_account="u@example.com",
-            chat_mode="task", chat_turns=1, chat_est_tokens=380_000, last_turn_ts=now - 60.0,
+            chat_mode="task", chat_turns=1, chat_est_tokens=504_000, last_turn_ts=now - 60.0,
         )
         # Turn 1 in yellow zone (84%) does not soft-compact.
         trig, reason, p = compaction.should_auto_compact(s, now=now, is_delegate_fn=runner.is_delegate_callback)
@@ -544,7 +544,7 @@ class TestCompaction(unittest.TestCase):
         s_run = runner.Session(
             id="comp-hybrid-run", cwd=str(self.ws), mode="task", started=True,
             chat="https://gemini.google.com/app/cccc3333dddd4444", chat_account="u@example.com",
-            chat_mode="task", chat_turns=4, chat_est_tokens=460_000, chat_tool_calls=95,
+            chat_mode="task", chat_turns=4, chat_est_tokens=610_000, chat_tool_calls=95,
             chat_dom_chars=180_000, qids=["q1"],
         )
         usage_events: list[compaction.ContextPressure] = []
@@ -582,7 +582,7 @@ class TestCompaction(unittest.TestCase):
         s_cli = runner.Session(
             id="comp-cli-sink", cwd=str(self.ws), mode="task", started=True,
             chat="https://gemini.google.com/app/1111aaaa2222bbbb", chat_account="u@example.com",
-            chat_mode="task", chat_turns=4, chat_est_tokens=460_000, qids=["q1"],
+            chat_mode="task", chat_turns=4, chat_est_tokens=610_000, qids=["q1"],
         )
         self._write_turn("q1", "Initial CLI prompt", "Initial CLI answer")
         cli_sink = TerminalSink(quiet=True)
@@ -603,7 +603,7 @@ class TestCompaction(unittest.TestCase):
         s_soft = runner.Session(
             id="comp-soft-skip", cwd=str(self.ws), mode="task", started=True,
             chat=orig_chat, chat_account="u@example.com", chat_mode="task",
-            chat_turns=4, chat_est_tokens=390_000, compact_failures=compaction.MAX_CONSECUTIVE_FAILURES,
+            chat_turns=4, chat_est_tokens=510_000, compact_failures=compaction.MAX_CONSECUTIVE_FAILURES,
             last_turn_ts=time.time() - 3600.0, qids=["q1"],
         )
         seen_resumes: list[str | None] = []
@@ -623,7 +623,7 @@ class TestCompaction(unittest.TestCase):
         s_off_soft = runner.Session(
             id="comp-off-soft", cwd=str(self.ws), mode="task", started=True,
             chat=orig_chat, chat_account="u@example.com", chat_mode="task",
-            chat_turns=4, chat_est_tokens=390_000, last_turn_ts=time.time() - 3600.0, qids=["q1"],
+            chat_turns=4, chat_est_tokens=510_000, last_turn_ts=time.time() - 3600.0, qids=["q1"],
         )
         seen_off_soft: list[str | None] = []
 
@@ -639,7 +639,7 @@ class TestCompaction(unittest.TestCase):
         s_off_hard = runner.Session(
             id="comp-off-hard", cwd=str(self.ws), mode="task", started=True,
             chat=orig_chat, chat_account="u@example.com", chat_mode="task",
-            chat_turns=4, chat_est_tokens=470_000, qids=["q1"],
+            chat_turns=4, chat_est_tokens=620_000, qids=["q1"],
         )
         seen_off_hard: list[tuple[bool, str | None]] = []
 
@@ -818,6 +818,44 @@ class TestCompaction(unittest.TestCase):
         self.assertEqual(s.chat_est_tokens, 50_000)
         self.assertEqual(s.chat_tool_calls, 4)
         self.assertEqual(s.chat_turns, 1)
+
+    def test_resume_failed_logs_pre_rollover_pressure(self) -> None:
+        for i in range(1, 6):
+            self._write_turn(f"q{i}", f"User turn {i}", f"Assistant reply {i}")
+        orig_chat = "https://gemini.google.com/app/dead1111beef2222"
+        s = runner.Session(
+            id="comp-resume-fail-log", cwd=str(self.ws), mode="task", started=True,
+            chat=orig_chat, chat_account="u@example.com", chat_mode="task",
+            chat_turns=5, chat_est_tokens=240_000, chat_tool_calls=64, chat_dom_chars=42_000,
+            qids=[f"q{i}" for i in range(1, 6)],
+        )
+        debug_lines: list[str] = []
+        calls: list[dict] = []
+
+        async def fake_run(session, argv, start, text, window, sink_arg, **kwargs):
+            calls.append({"internal": bool(kwargs.get("internal")), "resume": kwargs.get("resume"), "chat": session.chat})
+            if len(calls) == 1:
+                return "end_turn", 1, ["resume failed"], ""
+            if kwargs.get("internal"):
+                return "end_turn", 0, [], "<summary>\n## Completed Work, Files & Repo State\nCaptured pre-rollover state.\n</summary>"
+            await sink_arg.answer("Recovered on fresh thread.", None)
+            return "end_turn", 0, [], "Recovered on fresh thread."
+
+        with mock.patch.object(runner, "_run", side_effect=fake_run), \
+             mock.patch.object(config, "auto_compact_enabled", return_value=True), \
+             mock.patch.object(config, "debug", side_effect=debug_lines.append):
+            stop_reason = asyncio.run(runner.run_turn(s, "Next turn", RecordingSink(), persistent_chat=True))
+
+        self.assertEqual(stop_reason, "end_turn")
+        self.assertEqual(len(calls), 3)
+        # Dead chat is cleared before compaction runs so cancellation cannot strand a broken resume URL.
+        self.assertTrue(calls[1]["internal"])
+        self.assertIsNone(calls[1]["chat"])
+        compact_logs = [line for line in debug_lines if "compacted sid=comp-resume-fail-log" in line and "reason=resume_failed" in line]
+        self.assertEqual(len(compact_logs), 1)
+        self.assertIn("tok=240000/600000", compact_logs[0])
+        self.assertIn("tools=64/200", compact_logs[0])
+        self.assertIn("turns=5/30", compact_logs[0])
 
 
 if __name__ == "__main__":

@@ -1847,6 +1847,98 @@ class TestBridge(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_internal_compact_requires_valid_summary_for_early_exit(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="agy-bridge-compact-floor-"))
+        try:
+            qdir = tmp / config.STATE_FOLDER / "questions"
+            qdir.mkdir(parents=True, exist_ok=True)
+            app_url = "https://gemini.google.com/app/compact11112222"
+            args = SimpleNamespace(
+                queue_only=False, timeout=300.0, window=0.0, session_id="agyg-cmp1",
+                persistent_chat=True, resume_chat=app_url, mode="task", task=True, model="neon", account="",
+            )
+
+            # 1. Non-summary reply before 60s elapsed does NOT abort early; waits for submit_answer.
+            (qdir / "q1.md").write_text("compact", encoding="utf-8")
+            with inbox.lock(tmp):
+                inbox.write_state(tmp, {
+                    "delivered": [],
+                    "session": {"id": "s1", "chat": app_url, "started": 1000.0, "hb": 1000.0},
+                })
+            t_now = [1010.0]
+            poll_count = [0]
+
+            def _poll_then_submit():
+                poll_count[0] += 1
+                if poll_count[0] == 5:
+                    inbox.write_answer(tmp, "q1", "<summary>\n## Completed Work\nSaved via submit_answer.\n</summary>\n")
+                return {
+                    "url": app_url, "allowed": "", "generating": False, "thought": "",
+                    "reply": "Preparing checkpoint summary...",
+                    "status": "", "thoughtCount": 0, "replyCount": 1, "responseCount": 1, "banners": [],
+                }
+
+            br1 = mock.Mock(target_id="T1")
+            br1.run.return_value = app_url
+            br1.poll_state.side_effect = _poll_then_submit
+            with mock.patch.dict(os.environ, {"AGY_GEMINI_INTERNAL_COMPACT": "1"}), \
+                 mock.patch.object(bridge, "_recent_mcp_activity", return_value=False), \
+                 mock.patch.object(bridge.time, "time", side_effect=lambda: t_now[0]), \
+                 mock.patch.object(bridge.time, "sleep", side_effect=lambda s: t_now.__setitem__(0, t_now[0] + s)):
+                code1 = bridge._poll_until_done(tmp, "q1", "compact", args, br1, False, "own1", "s1", 1000.0, {})
+            self.assertEqual(code1, 0)
+            self.assertGreaterEqual(poll_count[0], 5)
+            self.assertIn("Saved via submit_answer.", inbox.read_answer(tmp, "q1") or "")
+
+            # 2. Valid <summary> reply before 60s elapsed DOES allow early exit once idle threshold is met.
+            (qdir / "q2.md").write_text("compact", encoding="utf-8")
+            with inbox.lock(tmp):
+                inbox.write_state(tmp, {
+                    "delivered": [],
+                    "session": {"id": "s2", "chat": app_url, "started": 2000.0, "hb": 2000.0},
+                })
+            t_now2 = [2005.0]
+            br2 = mock.Mock(target_id="T2")
+            br2.run.return_value = app_url
+            br2.poll_state.return_value = {
+                "url": app_url, "allowed": "", "generating": False, "thought": "",
+                "reply": "<summary>\n## Completed Work\nInline compaction summary completed cleanly.\n</summary>",
+                "status": "", "thoughtCount": 0, "replyCount": 1, "responseCount": 1, "banners": [],
+            }
+            with mock.patch.dict(os.environ, {"AGY_GEMINI_INTERNAL_COMPACT": "1"}), \
+                 mock.patch.object(bridge, "_recent_mcp_activity", return_value=False), \
+                 mock.patch.object(bridge.time, "time", side_effect=lambda: t_now2[0]), \
+                 mock.patch.object(bridge.time, "sleep", side_effect=lambda s: t_now2.__setitem__(0, t_now2[0] + s)):
+                code2 = bridge._poll_until_done(tmp, "q2", "compact", args, br2, False, "own1", "s2", 2000.0, {})
+            self.assertEqual(code2, 0)
+            self.assertLess(t_now2[0] - 2000.0, 60.0)
+            self.assertIn("Inline compaction summary completed cleanly.", inbox.read_answer(tmp, "q2") or "")
+
+            # 3. Non-summary reply after 60s elapsed on internal_compact returns 1 without writing an answer.
+            (qdir / "q3.md").write_text("compact", encoding="utf-8")
+            with inbox.lock(tmp):
+                inbox.write_state(tmp, {
+                    "delivered": [],
+                    "session": {"id": "s3", "chat": app_url, "started": 3000.0, "hb": 3000.0},
+                })
+            t_now3 = [3070.0]
+            br3 = mock.Mock(target_id="T3")
+            br3.run.return_value = app_url
+            br3.poll_state.return_value = {
+                "url": app_url, "allowed": "", "generating": False, "thought": "",
+                "reply": "Still preparing checkpoint...",
+                "status": "", "thoughtCount": 0, "replyCount": 1, "responseCount": 1, "banners": [],
+            }
+            with mock.patch.dict(os.environ, {"AGY_GEMINI_INTERNAL_COMPACT": "1"}), \
+                 mock.patch.object(bridge, "_recent_mcp_activity", return_value=False), \
+                 mock.patch.object(bridge.time, "time", side_effect=lambda: t_now3[0]), \
+                 mock.patch.object(bridge.time, "sleep", side_effect=lambda s: t_now3.__setitem__(0, t_now3[0] + s)):
+                code3 = bridge._poll_until_done(tmp, "q3", "compact", args, br3, False, "own1", "s3", 3000.0, {})
+            self.assertEqual(code3, 1)
+            self.assertIsNone(inbox.read_answer(tmp, "q3"))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

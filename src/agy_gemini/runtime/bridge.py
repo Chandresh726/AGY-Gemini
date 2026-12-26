@@ -1593,10 +1593,15 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                         inbox.touch_heartbeat(project, s.get("id"), qid=qid)
                         last_hb = now
                 idle_checks = 0 if (generating or active_mcp) else idle_checks + 1
-                ended = idle_checks >= (6 if delivered else 3) and (
-                    now - float(s.get("started", 0)) > 60
-                    or (internal_compact and bool(state["reply"].strip()))
-                )
+                idle_threshold = 6 if delivered else 3
+                ended = False
+                if idle_checks >= idle_threshold:
+                    if now - float(s.get("started", 0)) > 60:
+                        ended = True
+                    elif internal_compact and state["reply"].strip():
+                        from agy_gemini.runtime import compaction
+
+                        ended = bool(compaction.extract_summary(state["reply"]))
             else:
                 poll_interval = 10.0
                 off_chat_checks = 0 if active_mcp else off_chat_checks + 1
@@ -1646,7 +1651,11 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                 no_tools = False if is_compact_reply else bool(no_tools_re().search(reply[:600]))
                 if no_tools:
                     log(f"{qid}: model says it has no tools in that chat: {reply[:160]!r}")
-                if reply and not no_tools and not _is_permission_prompt_reply(reply) and (delivered or getattr(a, "resume_chat", None) or getattr(a, "persistent_chat", False) or is_compact_reply):
+                if reply and not no_tools and not _is_permission_prompt_reply(reply) and (
+                    is_compact_reply
+                    if internal_compact
+                    else (delivered or getattr(a, "resume_chat", None) or getattr(a, "persistent_chat", False))
+                ):
                     log(f"{qid}: turn ended without submitting an answer; using its chat reply")
                     inbox.write_answer(project, qid, reply + "\n")
                     continue

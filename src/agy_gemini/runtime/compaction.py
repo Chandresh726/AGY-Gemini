@@ -501,6 +501,7 @@ async def run_compaction(
     allow_in_place: bool = True,
     allow_fallback: bool = True,
     force: bool = False,
+    pre_pressure: ContextPressure | None = None,
     window: str = "0",
     timeout: str | None = None,
     defer_housekeeping: bool = False,
@@ -526,7 +527,7 @@ async def run_compaction(
 
     active = active_qids_fn(session)
     through_qid = active[-1] if active else ""
-    pre_pressure = compute_pressure(session)
+    pre_pressure = pre_pressure if pre_pressure is not None else compute_pressure(session)
     timeout_s = str(timeout if timeout is not None else (session.timeout if session.timeout is not None else config.TIMEOUT))
     quiet: Any = CompactionSink()
     attempted = False

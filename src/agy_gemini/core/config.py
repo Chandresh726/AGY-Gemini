@@ -557,7 +557,7 @@ def compact_min_uncompacted_turns() -> int:
 
 
 def compact_max_tokens() -> int:
-    return _int_setting("AGY_GEMINI_COMPACT_MAX_TOKENS", 450_000, minimum=0)
+    return _int_setting("AGY_GEMINI_COMPACT_MAX_TOKENS", 600_000, minimum=0)
 
 
 def compact_max_tool_calls() -> int:
@@ -929,7 +929,7 @@ def documented_keys() -> tuple[tuple[str, str], ...]:
         ("AGY_GEMINI_COMPACT_MODE", "chat"),
         ("AGY_GEMINI_COMPACT_MODEL", "auto"),
         ("AGY_GEMINI_COMPACT_MIN_TURNS", "4"),
-        ("AGY_GEMINI_COMPACT_MAX_TOKENS", "450000"),
+        ("AGY_GEMINI_COMPACT_MAX_TOKENS", "600000"),
         ("AGY_GEMINI_COMPACT_MAX_TOOL_CALLS", "200"),
         ("AGY_GEMINI_COMPACT_MAX_DOM_CHARS", "180000"),
         ("AGY_GEMINI_COMPACT_SOFT_RATIO", "0.80"),

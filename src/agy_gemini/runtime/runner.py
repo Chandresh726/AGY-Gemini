@@ -783,6 +783,7 @@ async def compact_session(
     allow_in_place: bool = True,
     allow_fallback: bool = True,
     force: bool = False,
+    pre_pressure: compaction.ContextPressure | None = None,
     window: str = "0",
     timeout: str | None = None,
     defer_housekeeping: bool = False,
@@ -797,6 +798,7 @@ async def compact_session(
         allow_in_place=allow_in_place,
         allow_fallback=allow_fallback,
         force=force,
+        pre_pressure=pre_pressure,
         window=window,
         timeout=timeout,
         defer_housekeeping=defer_housekeeping,
@@ -877,10 +879,18 @@ async def run_turn(
     marker = config.ACTIVE_DIR / session.run_key
     if not await _acquire_concurrency_slot(session, marker, sink):
         return "cancelled"
-    async def _compact(reason: str, *, focus: str = "", allow_in_place: bool = True, force: bool = False) -> tuple[str, str]:
+    async def _compact(
+        reason: str,
+        *,
+        focus: str = "",
+        allow_in_place: bool = True,
+        force: bool = False,
+        pre_pressure: compaction.ContextPressure | None = None,
+    ) -> tuple[str, str]:
         return await compact_session(
             session, sink, reason=reason, focus=focus,
             allow_in_place=allow_in_place, allow_fallback=True, force=force,
+            pre_pressure=pre_pressure,
             window=window, timeout=timeout, defer_housekeeping=defer_housekeeping,
             skip_local_health=skip_local_health,
         )
@@ -963,10 +973,11 @@ async def run_turn(
             skip_history=forced_new, defer_failure=bool(persistent_chat and resume),
             defer_housekeeping=defer_housekeeping, skip_local_health=skip_local_health)
         if status != "cancelled" and code in (1, 3) and persistent_chat and resume:
+            pre_pressure = compaction.compute_pressure(session)
             _rollover_chat(session, resume)
             await sink.usage_update(compaction.compute_pressure(session))
             await sink.progress("[agy-gemini] saved Gemini chat could not be resumed; rolling over to a fresh thread")
-            outcome, _ = await _compact("resume_failed", allow_in_place=False)
+            outcome, _ = await _compact("resume_failed", allow_in_place=False, pre_pressure=pre_pressure)
             if outcome == "cancelled":
                 return "cancelled"
             retry_start = _activity_offset()

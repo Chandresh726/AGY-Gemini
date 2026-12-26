@@ -1068,13 +1068,13 @@ class TestACP(unittest.TestCase):
             ]
             self.assertEqual(len(usage_new), 1)
             self.assertEqual(usage_new[0]["used"], 0)
-            self.assertEqual(usage_new[0]["size"], 450_000)
+            self.assertEqual(usage_new[0]["size"], 600_000)
             self.assertEqual(usage_new[0]["_meta"]["zone"], "green")
 
             # Persist non-zero telemetry and verify session/load + /status surface it accurately.
             s = acp.sessions[sid]
             s.chat_turns = 5
-            s.chat_est_tokens = 365_000
+            s.chat_est_tokens = 486_000
             s.chat_tool_calls = 72
             s.chat_dom_chars = 120_000
             s.save()
@@ -1086,8 +1086,8 @@ class TestACP(unittest.TestCase):
                 if m.get("method") == "session/update" and m["params"]["update"].get("sessionUpdate") == "usage_update"
             ]
             self.assertEqual(len(usage_load), 1)
-            self.assertEqual(usage_load[0]["used"], 365_000)
-            self.assertEqual(usage_load[0]["size"], 450_000)
+            self.assertEqual(usage_load[0]["used"], 486_000)
+            self.assertEqual(usage_load[0]["size"], 600_000)
             self.assertEqual(usage_load[0]["_meta"]["zone"], "yellow")
             self.assertEqual(usage_load[0]["_meta"]["toolCalls"], 72)
 
@@ -1102,7 +1102,7 @@ class TestACP(unittest.TestCase):
             )
             self.assertIn("Context pressure:", status_text)
             self.assertIn("81%", status_text)
-            self.assertIn("365k/450k", status_text)
+            self.assertIn("486k/600k", status_text)
             self.assertIn("72/200", status_text)
 
             # When max_tokens == 0, usage_update is omitted per ACP spec.
