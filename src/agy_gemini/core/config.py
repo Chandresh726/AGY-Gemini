@@ -612,6 +612,18 @@ def chat_ttl_hours() -> float:
     return _float_setting("AGY_GEMINI_CHAT_TTL_HOURS", 24.0)
 
 
+def auto_delete_max_tabs() -> int:
+    return _int_setting("AGY_GEMINI_AUTO_DELETE_MAX_TABS", 2, minimum=0)
+
+
+def auto_delete_max_items() -> int:
+    return _int_setting("AGY_GEMINI_AUTO_DELETE_MAX_ITEMS", 5, minimum=1)
+
+
+def auto_delete_delay() -> float:
+    return _float_setting("AGY_GEMINI_AUTO_DELETE_DELAY", 10.0)
+
+
 def require_permission_enabled() -> bool:
     raw = child_env().get("AGY_GEMINI_REQUIRE_PERMISSION")
     if raw is None or not raw.strip():
@@ -930,10 +942,13 @@ def documented_keys() -> tuple[tuple[str, str], ...]:
         ("AGY_GEMINI_VERIFY_WAIT", "180"),
         ("AGY_GEMINI_AUTO_DELETE_CHATS", "1"),
         ("AGY_GEMINI_CHAT_TTL_HOURS", "24"),
+        ("AGY_GEMINI_AUTO_DELETE_MAX_TABS", "2"),
+        ("AGY_GEMINI_AUTO_DELETE_MAX_ITEMS", "5"),
+        ("AGY_GEMINI_AUTO_DELETE_DELAY", "10.0"),
         ("AGY_GEMINI_CLIENT_FS", "0"),
         ("AGY_GEMINI_CLIENT_TERMINAL", "0"),
         ("AGY_GEMINI_REQUIRE_PERMISSION", "0"),
-        ("AGY_GEMINI_USAGE_CACHE_TTL", "90"),
+        ("AGY_GEMINI_USAGE_CACHE_TTL", "300"),
         ("AGY_GEMINI_USAGE_PROVIDER_ID", ""),
         ("AGY_GEMINI_CACHE", str(CACHE_DIR)),
     )

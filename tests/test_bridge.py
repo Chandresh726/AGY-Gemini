@@ -1760,6 +1760,93 @@ class TestBridge(unittest.TestCase):
         self.assertEqual(m_start.call_count, 2)
         br1.close.assert_called_once_with(close_target=True)
 
+    def test_consuming_warm_tab_releases_slot_and_replenishes_async(self) -> None:
+        args = SimpleNamespace(
+            window=0, model="neon", task=True, mode="task", account="me@example.com",
+            resume_chat=None, persistent_chat=True, session_id="agyg-w1", thought_level="medium",
+        )
+        br = mock.Mock(target_id="WARM1")
+        br.attach_target.return_value = True
+        with mock.patch.object(bridge, "claim_warm_tab", return_value=True), \
+             mock.patch.object(bridge.chrome, "claimed_warm_target_id", return_value="WARM1"), \
+             mock.patch.object(bridge, "Browser", return_value=br), \
+             mock.patch.object(bridge, "_record_chat_url"), \
+             mock.patch.object(bridge.chrome, "record_session_tab"), \
+             mock.patch.object(bridge.chrome, "verification_active", return_value=False), \
+             mock.patch.object(bridge.config, "warm_tab_enabled", return_value=True), \
+             mock.patch.object(bridge, "release_warm_tab") as m_release, \
+             mock.patch.object(bridge, "prewarm_tab") as m_prewarm, \
+             mock.patch.object(bridge, "start_chat", return_value=("https://gemini.google.com/app/abcdef123456", {})):
+            out_br, used_warm, _ = bridge._open_or_reuse_chat(Path("."), "q1", "hi", args, "own-warm", None)
+        self.assertIs(out_br, br)
+        self.assertFalse(used_warm)
+        m_release.assert_called_once_with(owner="own-warm", discard=False)
+        m_prewarm.assert_called_once_with(account="me@example.com", sync=False)
+
+    def test_prewarm_tab_lifecycle_verification_active_pace_abort_and_prune_guard(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="agyg-prewarm-"))
+        try:
+            warm_file = tmp / "warm-tab.json"
+            with mock.patch.object(config, "CACHE_DIR", tmp), \
+                 mock.patch.object(config, "WARM_TAB_FILE", warm_file), \
+                 mock.patch.object(config, "SESSION_TABS_FILE", tmp / "session-tabs.json"), \
+                 mock.patch.object(config, "ACTIVE_TABS_DIR", tmp / "active-tabs"), \
+                 mock.patch.object(config, "warm_tab_enabled", return_value=True), \
+                 mock.patch.object(config, "new_tab_cooldown", return_value=5.0):
+                # 1. verification_active() detects held verification.lock and /sorry tabs.
+                with mock.patch.object(bridge.chrome, "cdp_up", return_value=False):
+                    self.assertFalse(bridge.chrome.verification_active())
+                    with config.file_lock(tmp / "verification.lock", blocking=False):
+                        self.assertTrue(bridge.chrome.verification_active())
+                with mock.patch.object(bridge.chrome, "cdp_up", return_value=True), \
+                     mock.patch.object(bridge.chrome, "cdp_pages", return_value=[{"id": "v1", "url": "https://www.google.com/sorry/index"}]):
+                    self.assertTrue(bridge.chrome.verification_active())
+
+                # 2. pace_new_tab() abort_fn returns False without overwriting last-new-tab.ts.
+                stamp = tmp / "last-new-tab.ts"
+                stamp.write_text(f"{bridge.time.time():.3f}\n", encoding="utf-8")
+                orig_stamp = stamp.read_text(encoding="utf-8")
+                self.assertFalse(bridge.chrome.pace_new_tab(abort_fn=lambda: True))
+                self.assertEqual(stamp.read_text(encoding="utf-8"), orig_stamp)
+
+                # 3. prewarm_tab(sync=True) closes target on /sorry redirect (never leaks tab).
+                br_sorry = mock.Mock(target_id="T_SORRY")
+                br_sorry.run.side_effect = ["", "https://www.google.com/sorry/index"]
+                with mock.patch.object(bridge.chrome, "cdp_up", return_value=True), \
+                     mock.patch.object(bridge.chrome, "verification_active", return_value=False), \
+                     mock.patch.object(bridge.chrome, "pace_new_tab", return_value=True), \
+                     mock.patch.object(bridge.chrome, "cdp_pages", return_value=[]), \
+                     mock.patch.object(bridge.chrome, "Browser", return_value=br_sorry):
+                    self.assertFalse(bridge.chrome.prewarm_tab(account="me@example.com", sync=True))
+                br_sorry.close.assert_called_once_with(close_target=True)
+                self.assertFalse(warm_file.exists())
+
+                # 4. prewarm_tab(sync=True) closes target on wait_fn error and deduplicates when warm-prewarm.lock is held.
+                br_err = mock.Mock(target_id="T_ERR")
+                br_err.wait_fn.side_effect = TimeoutError("timed out")
+                with mock.patch.object(bridge.chrome, "cdp_up", return_value=True), \
+                     mock.patch.object(bridge.chrome, "verification_active", return_value=False), \
+                     mock.patch.object(bridge.chrome, "pace_new_tab", return_value=True), \
+                     mock.patch.object(bridge.chrome, "cdp_pages", return_value=[]), \
+                     mock.patch.object(bridge.chrome, "Browser", return_value=br_err):
+                    self.assertFalse(bridge.chrome.prewarm_tab(account="me@example.com", sync=True))
+                br_err.close.assert_called_once_with(close_target=True)
+
+                with config.file_lock(tmp / "warm-prewarm.lock", blocking=False), \
+                     mock.patch.object(bridge.chrome, "cdp_up", return_value=True), \
+                     mock.patch.object(bridge.chrome, "verification_active", return_value=False):
+                    self.assertFalse(bridge.chrome.prewarm_tab(account="me@example.com", sync=True))
+
+                    # 5. prune_idle_tabs() skips blank Gemini tabs while warm-prewarm.lock is held.
+                    with mock.patch.object(bridge.chrome, "cdp_pages", return_value=[
+                        {"id": "B1", "url": "https://gemini.google.com/app"},
+                        {"id": "C1", "url": "https://gemini.google.com/app/1234567890abcdef"},
+                    ]), mock.patch.object(bridge.chrome, "close_cdp_target") as m_close:
+                        bridge.chrome.prune_idle_tabs()
+                    m_close.assert_not_called()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

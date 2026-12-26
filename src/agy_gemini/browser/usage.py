@@ -13,7 +13,7 @@ from agy_gemini.browser import cdp, chrome
 from agy_gemini.core import config
 
 USAGE_URL = "https://gemini.google.com/usage"
-DEFAULT_USAGE_CACHE_TTL = 90.0
+DEFAULT_USAGE_CACHE_TTL = 300.0
 
 _FETCH_LOCK = threading.Lock()
 
@@ -420,6 +420,20 @@ def fetch_usage(
                         "Bridge browser is not running. Start it with `agy-gemini browser open` or send a prompt first."
                     )
 
+            if chrome.verification_active():
+                if allow_stale and not force_refresh:
+                    stale = _read_cache(max_age=None)
+                    if stale is not None:
+                        return dataclasses.replace(stale, source="stale")
+                raise UsageError(
+                    "Google browser verification is active in Chrome. Complete verification and retry."
+                )
+
+            if not force_refresh:
+                chrome.pace_new_tab()
+            else:
+                chrome.mark_new_tab_opened()
+
             port = config.cdp_port()
             usage_url = chrome.with_ui_lang(USAGE_URL)
             try:
@@ -436,6 +450,14 @@ def fetch_usage(
                 deadline = time.monotonic() + max(5.0, float(timeout))
                 result: dict[str, Any] = {}
                 while time.monotonic() < deadline:
+                    if chrome.is_verification_url(br.run("get", "url", check=False) or ""):
+                        if allow_stale and not force_refresh:
+                            stale = _read_cache(max_age=None)
+                            if stale is not None:
+                                return dataclasses.replace(stale, source="stale")
+                        raise UsageError(
+                            "Google browser verification is active in Chrome. Complete verification and retry."
+                        )
                     raw = br.eval(_EXTRACT_USAGE_JS)
                     if isinstance(raw, dict):
                         result = raw
@@ -472,7 +494,7 @@ def refresh_usage_if_stale(*, min_age: float | None = None, timeout: float = 12.
     """
     if not (config.USAGE_CACHE.exists() or usage_provider_id()):
         return False
-    if not chrome.cdp_up():
+    if not chrome.cdp_up() or chrome.verification_active() or chrome.new_tab_cooldown_remaining() > 0:
         return False
     ttl = usage_cache_ttl() if min_age is None else max(0.0, float(min_age))
     if ttl > 0 and _read_cache(max_age=ttl) is not None:

@@ -29,14 +29,26 @@ class TestChatsCleanup(unittest.TestCase):
         self.queue_file = self.cache_dir / "delete-queue.json"
         self.failed_file = self.cache_dir / "delete-failed.json"
         self._patches = [
+            mock.patch.object(config, "CONFIG", self.tmp / "config.env"),
+            mock.patch.dict(os.environ, {}, clear=False),
             mock.patch.object(config, "CACHE_DIR", self.cache_dir),
             mock.patch.object(config, "SESS_DIR", self.sess_dir),
             mock.patch.object(config, "ACTIVE_DIR", self.active_dir),
             mock.patch.object(config, "DELETE_QUEUE_FILE", self.queue_file),
             mock.patch.object(config, "DELETE_FAILED_FILE", self.failed_file),
+            mock.patch.object(chats.chrome, "cdp_up", return_value=False),
+            mock.patch.object(chats.chrome, "verification_active", return_value=False),
+            mock.patch.object(config, "auto_delete_delay", return_value=0.0),
         ]
         for p in self._patches:
             p.start()
+        for key in (
+            "AGY_GEMINI_AUTO_DELETE_CHATS",
+            "AGY_GEMINI_AUTO_DELETE_MAX_TABS",
+            "AGY_GEMINI_AUTO_DELETE_MAX_ITEMS",
+            "AGY_GEMINI_AUTO_DELETE_DELAY",
+        ):
+            os.environ.pop(key, None)
 
     def tearDown(self) -> None:
         for p in reversed(self._patches):
@@ -319,7 +331,8 @@ class TestChatsCleanup(unittest.TestCase):
         self.assertEqual(q["f111111111111111"]["reason"], "failed")
         self.assertEqual(q["f111111111111111"]["account"], "user@example.com")
 
-        # 2. Cancelled brand-new chat enqueues it with reason="cancelled".
+        # 2. Cancelled brand-new persistent chat is preserved for in-thread steer (not enqueued),
+        # while a cancelled non-persistent chat IS enqueued with reason="cancelled".
         s_cancel = runner.Session(id="agyg-cancel1", cwd=str(self.tmp))
         proc_cancel = _FakeProc("https://gemini.google.com/app/f222222222222222", rc=1)
 
@@ -337,9 +350,29 @@ class TestChatsCleanup(unittest.TestCase):
                 persistent_chat=True, resume=None,
             ))
         self.assertEqual(status, "cancelled")
+        self.assertEqual(s_cancel.chat, "https://gemini.google.com/app/f222222222222222")
+        self.assertNotIn("f222222222222222", chats.read_queue())
+
+        s_cancel_np = runner.Session(id="agyg-cancel2", cwd=str(self.tmp))
+        proc_cancel_np = _FakeProc("https://gemini.google.com/app/f222222222222223", rc=1)
+
+        async def _cancel_wait_np() -> int:
+            s_cancel_np.cancelled = True
+            proc_cancel_np.returncode = 1
+            return 1
+
+        proc_cancel_np.wait = _cancel_wait_np  # type: ignore[method-assign]
+        with mock.patch("asyncio.create_subprocess_exec", return_value=proc_cancel_np), \
+             mock.patch.object(runner, "tail_activity", new=mock.AsyncMock()), \
+             mock.patch.object(runner, "close_tab"):
+            status_np, *_ = asyncio.run(runner._run(
+                s_cancel_np, ["fake"], 0, "hi", "0", _NullSink(),
+                persistent_chat=False, resume=None,
+            ))
+        self.assertEqual(status_np, "cancelled")
         q = chats.read_queue()
-        self.assertIn("f222222222222222", q)
-        self.assertEqual(q["f222222222222222"]["reason"], "cancelled")
+        self.assertIn("f222222222222223", q)
+        self.assertEqual(q["f222222222222223"]["reason"], "cancelled")
 
         # 3. Windowed reuse (non-resume with existing saved chat) failing before creating a new chat must NOT enqueue it.
         s_win = runner.Session(id="agyg-win1", cwd=str(self.tmp), chat="https://gemini.google.com/app/f333333333333333")
@@ -365,6 +398,77 @@ class TestChatsCleanup(unittest.TestCase):
         self.assertEqual(stats["queued"], 0)
         self.assertGreaterEqual(stats["skipped_active"], 1)
         self.assertNotIn("f444444444444444", chats.read_queue())
+
+    def test_can_auto_drain_tab_gate_and_verification_backoff(self) -> None:
+        # 1. Tab gate blocks auto-drain when non-warm Gemini tabs exceed max_tabs (default 2).
+        pages_busy = [
+            {"id": "t1", "url": "https://gemini.google.com/app/1111111111111111"},
+            {"id": "t2", "url": "https://gemini.google.com/app/2222222222222222"},
+            {"id": "t3", "url": "https://gemini.google.com/app/3333333333333333"},
+            {"id": "tw", "url": "https://gemini.google.com/app"},
+        ]
+        warm_state = {"target_id": "tw", "busy": False, "pid": 0, "account": ""}
+        with mock.patch.object(chats.chrome, "cdp_up", return_value=True), \
+             mock.patch.object(chats.chrome, "cdp_pages", return_value=pages_busy), \
+             mock.patch.object(chats.chrome, "read_warm_state", return_value=warm_state), \
+             mock.patch.object(config, "auto_delete_max_tabs", return_value=2):
+            self.assertEqual(chats.chrome.open_gemini_tab_count(exclude_warm=True), 3)
+            self.assertFalse(chats.can_auto_drain())
+
+        # 2. Idle warm tab is excluded, so 2 real chat tabs + 1 idle warm tab passes the <= 2 gate.
+        pages_ok = [
+            {"id": "t1", "url": "https://gemini.google.com/app/1111111111111111"},
+            {"id": "t2", "url": "https://gemini.google.com/app/2222222222222222"},
+            {"id": "tw", "url": "https://gemini.google.com/app"},
+        ]
+        with mock.patch.object(chats.chrome, "cdp_up", return_value=True), \
+             mock.patch.object(chats.chrome, "cdp_pages", return_value=pages_ok), \
+             mock.patch.object(chats.chrome, "read_warm_state", return_value=warm_state), \
+             mock.patch.object(config, "auto_delete_max_tabs", return_value=2):
+            self.assertEqual(chats.chrome.open_gemini_tab_count(exclude_warm=True), 2)
+            self.assertTrue(chats.can_auto_drain())
+
+        # 3. drain_delete_queue yields when tab gate is exceeded unless force=True.
+        chats.enqueue_chat("https://gemini.google.com/app/aaaaaaaaaaaaaaaa", reason="ttl")
+        with mock.patch.object(chats, "can_auto_drain", return_value=False), \
+             mock.patch.object(chats, "delete_chat_in_browser") as mock_del:
+            res = chats.drain_delete_queue(max_items=5, force=False)
+        self.assertEqual(res["yielded"], 1)
+        self.assertEqual(res["deleted"], 0)
+        mock_del.assert_not_called()
+
+        # 4. verification_required aborts cleanly without incrementing attempts or dead-lettering.
+        with mock.patch.object(chats, "delete_chat_in_browser", return_value=(False, "verification_required")):
+            res_v = chats.drain_delete_queue(max_items=5)
+        self.assertEqual(res_v["yielded"], 1)
+        self.assertEqual(res_v["failed"], 0)
+        self.assertEqual(res_v["dropped"], 0)
+        self.assertEqual(chats.read_queue()["aaaaaaaaaaaaaaaa"]["attempts"], 0)
+
+    def test_drain_delete_queue_respects_default_batch_cap_and_inter_item_delay(self) -> None:
+        for i in range(7):
+            chats.enqueue_chat(f"https://gemini.google.com/app/{i:016x}", reason="ttl")
+        sleeps: list[float] = []
+        with mock.patch.object(chats, "delete_chat_in_browser", return_value=(True, "deleted")), \
+             mock.patch.object(chats, "_sleep_interruptible", side_effect=lambda s, **kw: (sleeps.append(s), True)[1]):
+            summary = chats.drain_delete_queue(delay=10.0)
+        # Default AGY_GEMINI_AUTO_DELETE_MAX_ITEMS is 5, leaving 2 remaining and sleeping 4 times between items.
+        self.assertEqual(summary["deleted"], 5)
+        self.assertEqual(summary["remaining"], 2)
+        self.assertEqual(sleeps, [10.0, 10.0, 10.0, 10.0])
+
+        # force=True bypasses can_auto_drain() gate.
+        with mock.patch.object(chats, "can_auto_drain", return_value=False), \
+             mock.patch.object(chats, "delete_chat_in_browser", return_value=(True, "deleted")):
+            forced = chats.drain_delete_queue(max_items=2, force=True, delay=0.0)
+        self.assertEqual(forced["deleted"], 2)
+        self.assertEqual(forced["yielded"], 0)
+        self.assertEqual(forced["remaining"], 0)
+
+        # _sleep_interruptible aborts early when abort_fn flips to True.
+        checks = iter([False, True])
+        with mock.patch.object(chats.time, "sleep", return_value=None):
+            self.assertFalse(chats._sleep_interruptible(5.0, abort_fn=lambda: next(checks)))
 
 
 if __name__ == "__main__":

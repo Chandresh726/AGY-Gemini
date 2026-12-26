@@ -1090,7 +1090,8 @@ async def handle(msg: dict) -> None:
                         )
                         if payload:
                             chats.enqueue_session_chats(payload, reason="session_delete")
-                        chats.spawn_drain_background()
+                        if await asyncio.to_thread(chats.can_auto_drain):
+                            await asyncio.to_thread(chats.spawn_drain_background)
                     except OSError:
                         pass
                 try:

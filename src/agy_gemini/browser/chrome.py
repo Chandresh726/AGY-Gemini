@@ -13,6 +13,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 from agy_gemini.browser import cdp
@@ -21,6 +22,7 @@ from agy_gemini.core import config, winplat
 WARM_SESSION = "agyg-warm"
 _WARM_MAX_AGE = 30 * 60
 _MAX_KEPT_SESSION_TABS = 4
+_GOOGLE_VERIFICATION_URL_RE = re.compile(r"^https://(?:www\.)?google\.[^/]+/sorry(?:[/?#]|$)")
 
 SIGNED_OUT_JS = (
     'location.hostname === "accounts.google.com" || '
@@ -888,21 +890,132 @@ def prune_idle_tabs() -> None:
         pages, state = cdp_pages(), read_warm_state()
         if state.get("busy") and winplat.pid_alive(int(state.get("pid") or 0)):
             return
+        prewarming = _prewarm_in_progress()
         empty = [p for p in pages if p.get("url") == "about:blank" or _is_blank_gemini_url(str(p.get("url") or ""))]
         keep = next((p for p in empty if p.get("id") == state.get("target_id")), None)
         if not keep and len(empty) == len(pages):
             keep = next((p for p in empty if p.get("url") == "about:blank"), None) or next(iter(empty), None)
         for tab in empty:
             tid = str(tab.get("id") or "")
+            if prewarming and _is_blank_gemini_url(str(tab.get("url") or "")):
+                continue
             if tab is not keep and tid not in protected:
                 close_cdp_target(tid)
 
 
+def _prewarm_in_progress() -> bool:
+    try:
+        with config.file_lock(config.CACHE_DIR / "warm-prewarm.lock", blocking=False):
+            return False
+    except (BlockingIOError, TimeoutError):
+        return True
+    except OSError:
+        return False
+
+
+def is_verification_url(url: str) -> bool:
+    return isinstance(url, str) and bool(_GOOGLE_VERIFICATION_URL_RE.match(url))
+
+
+def verification_active() -> bool:
+    """Return True when a Google browser verification challenge or recovery lock is active."""
+    lock_path = config.CACHE_DIR / "verification.lock"
+    try:
+        with config.file_lock(lock_path, blocking=False):
+            pass
+    except (BlockingIOError, TimeoutError):
+        return True
+    except OSError:
+        pass
+    if cdp_up():
+        try:
+            for page in cdp_pages():
+                if is_verification_url(str(page.get("url") or "")):
+                    return True
+        except Exception:
+            pass
+    return False
+
+
+def new_tab_cooldown_remaining() -> float:
+    """Return seconds remaining on AGY_GEMINI_NEW_TAB_COOLDOWN (0.0 if ready)."""
+    cooldown = config.new_tab_cooldown()
+    if cooldown <= 0:
+        return 0.0
+    stamp = config.CACHE_DIR / "last-new-tab.ts"
+    try:
+        if stamp.exists():
+            rem = cooldown - (time.time() - float(stamp.read_text(encoding="utf-8").strip()))
+            if rem > 0:
+                return min(rem, cooldown)
+    except (OSError, ValueError):
+        pass
+    return 0.0
+
+
+def mark_new_tab_opened() -> None:
+    try:
+        config.write_private(config.CACHE_DIR / "last-new-tab.ts", f"{time.time():.3f}\n", fsync=False)
+    except OSError:
+        pass
+
+
+def pace_new_tab(*, abort_fn: Callable[[], bool] | None = None) -> bool:
+    """Enforce AGY_GEMINI_NEW_TAB_COOLDOWN across all Gemini tab opens.
+
+    Returns False if aborted via ``abort_fn`` before the cooldown elapsed.
+    """
+    wait = new_tab_cooldown_remaining()
+    if wait > 0:
+        if abort_fn is None:
+            time.sleep(wait)
+        else:
+            deadline = time.monotonic() + wait
+            while True:
+                if abort_fn():
+                    return False
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                time.sleep(min(0.5, left))
+    if abort_fn and abort_fn():
+        return False
+    mark_new_tab_opened()
+    return True
+
+
+def open_gemini_tab_count(*, exclude_warm: bool = True) -> int:
+    """Count open gemini.google.com tabs, optionally excluding an idle blank warm tab."""
+    if not cdp_up():
+        return 0
+    warm_tid = ""
+    if exclude_warm:
+        st = read_warm_state()
+        if st and not (st.get("busy") and winplat.pid_alive(int(st.get("pid") or 0))):
+            warm_tid = str(st.get("target_id") or "")
+    count = 0
+    for page in cdp_pages():
+        url = str(page.get("url") or "")
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        if host != "gemini.google.com":
+            continue
+        if exclude_warm and warm_tid and str(page.get("id") or "") == warm_tid and _is_blank_gemini_url(url):
+            continue
+        count += 1
+    return count
+
+
+_PREWARM_READY_JS = f"({EDITOR_READY_JS}) || /^https:\\/\\/(?:www\\.)?google\\.[^/]+\\/sorry(?:[/?#]|$)/.test(location.href)"
+
+
 def prewarm_tab(account: str | None = None, *, sync: bool = False) -> bool:
-    if not config.warm_tab_enabled() or not cdp_up():
+    if not config.warm_tab_enabled() or not cdp_up() or verification_active():
         return False
     acct = ((os.environ.get("AGY_GEMINI_ACCOUNT") or "").strip() if account is None else account).strip()
+    prewarm_lock = config.CACHE_DIR / "warm-prewarm.lock"
     if not sync:
+        if _prewarm_in_progress():
+            return False
         log_fd = None
         try:
             try:
@@ -924,31 +1037,55 @@ def prewarm_tab(account: str | None = None, *, sync: bool = False) -> bool:
                 except OSError:
                     pass
     try:
-        with config.file_lock(config.WARM_TAB_FILE.with_suffix(".lock")):
-            st = read_warm_state()
-            if st:
-                if st.get("busy") and winplat.pid_alive(int(st.get("pid") or 0)):
-                    return False
-                tab = next((p for p in cdp_pages() if p.get("id") == st.get("target_id")), None)
-                if tab and _is_blank_gemini_url(str(tab.get("url") or "")):
-                    if (st.get("account") or "").strip().lower() == acct.lower():
-                        return True
-                    close_cdp_target(str(tab["id"]))
+        with config.file_lock(prewarm_lock, blocking=False):
+            with config.file_lock(config.WARM_TAB_FILE.with_suffix(".lock")):
+                st = read_warm_state()
+                if st:
+                    if st.get("busy") and winplat.pid_alive(int(st.get("pid") or 0)):
+                        return False
+                    tab = next((p for p in cdp_pages() if p.get("id") == st.get("target_id")), None)
+                    if tab and _is_blank_gemini_url(str(tab.get("url") or "")):
+                        if (st.get("account") or "").strip().lower() == acct.lower():
+                            return True
+                        close_cdp_target(str(tab["id"]))
+                        config.WARM_TAB_FILE.unlink(missing_ok=True)
+            if not pace_new_tab(abort_fn=lambda: not config.warm_tab_enabled() or verification_active()):
+                return False
+            if not config.warm_tab_enabled() or not cdp_up() or verification_active():
+                return False
             before = {p.get("id") for p in cdp_pages()}
             br = Browser(session=WARM_SESSION)
-            br.run("tab", "new", gemini_chat_url(acct), check=False, timeout=30)
+            keep_target = False
             try:
-                br.wait_fn(EDITOR_READY_JS, 25000)
-                target_id = br.target_id
+                br.run("tab", "new", gemini_chat_url(acct), check=False, timeout=30)
+                br.wait_fn(_PREWARM_READY_JS, 25000)
+                landed = br.run("get", "url", check=False) or ""
+                if is_verification_url(landed):
+                    return False
+                target_id = br.target_id or ""
                 if not target_id:
                     new_tabs = [p for p in cdp_pages() if p.get("id") not in before and _is_blank_gemini_url(str(p.get("url") or ""))]
                     if not new_tabs:
                         return False
                     target_id = str(new_tabs[-1]["id"])
+                with config.file_lock(config.WARM_TAB_FILE.with_suffix(".lock")):
+                    live_pages = cdp_pages()
+                    if not any(p.get("id") == target_id for p in live_pages):
+                        return False
+                    existing = read_warm_state()
+                    if existing:
+                        if existing.get("busy") and winplat.pid_alive(int(existing.get("pid") or 0)):
+                            return False
+                        ex_tab = next((p for p in live_pages if p.get("id") == existing.get("target_id")), None)
+                        if ex_tab and _is_blank_gemini_url(str(ex_tab.get("url") or "")) and (existing.get("account") or "").strip().lower() == acct.lower():
+                            return True
+                    write_warm_state({"session": WARM_SESSION, "target_id": target_id, "account": acct,
+                                      "created": time.time(), "busy": False, "pid": 0, "owner": ""})
+                    keep_target = True
+                return True
             finally:
-                br.close(close_target=False)
-            write_warm_state({"session": WARM_SESSION, "target_id": target_id, "account": acct,
-                              "created": time.time(), "busy": False, "pid": 0, "owner": ""})
-            return True
+                br.close(close_target=not keep_target)
+    except (BlockingIOError, TimeoutError):
+        return False
     except Exception:
         return False

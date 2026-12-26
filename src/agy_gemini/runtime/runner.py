@@ -821,7 +821,7 @@ async def _post_turn_housekeeping(session: Session, *, cancelled: bool, account:
             await asyncio.to_thread(chats.prune_empty_sessions)
         if config.auto_delete_chats_enabled():
             await asyncio.to_thread(chats.enqueue_stale_sessions)
-            if idle and chats.pending_count() > 0:
+            if idle and chats.pending_count() > 0 and await asyncio.to_thread(chats.can_auto_drain):
                 await asyncio.to_thread(chats.spawn_drain_background)
     except Exception as exc:
         config.debug(f"post-turn housekeeping: {exc}")

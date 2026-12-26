@@ -213,6 +213,38 @@ class TestUsageHTTPAndCLI(unittest.TestCase):
         self.assertEqual(parsed["version"], 1)
         self.assertEqual(parsed["accounts"][0]["providerInstanceId"], "my-agy")
 
+    def test_default_ttl_is_300_and_verification_returns_stale_or_raises(self) -> None:
+        self.assertEqual(usage.DEFAULT_USAGE_CACHE_TTL, 300.0)
+        tmp = Path(tempfile.mkdtemp(prefix="agyg-usage-verif-"))
+        try:
+            cache_file = tmp / "usage.json"
+            snap = usage.parse_usage_text(SAMPLE_GEMINI_USAGE_TEXT, account="user@example.com")
+            with mock.patch.object(config, "USAGE_CACHE", cache_file), \
+                 mock.patch.object(config, "CACHE_DIR", tmp), \
+                 mock.patch("agy_gemini.browser.chrome.cdp_up", return_value=True), \
+                 mock.patch("agy_gemini.browser.chrome.verification_active", return_value=True):
+                usage._write_cache(snap)
+                data = json.loads(cache_file.read_text(encoding="utf-8"))
+                data["fetched_ts"] = 1.0
+                cache_file.write_text(json.dumps(data), encoding="utf-8")
+
+                stale = usage.fetch_usage(force_refresh=False, ensure_running=False, allow_stale=True)
+                self.assertEqual(stale.source, "stale")
+                with self.assertRaises(usage.UsageError):
+                    usage.fetch_usage(force_refresh=True, ensure_running=False, allow_stale=True)
+
+            # refresh_usage_if_stale skips without fetching when new-tab cooldown hasn't elapsed.
+            with mock.patch.object(config, "USAGE_CACHE", cache_file), \
+                 mock.patch.object(config, "CACHE_DIR", tmp), \
+                 mock.patch("agy_gemini.browser.chrome.cdp_up", return_value=True), \
+                 mock.patch("agy_gemini.browser.chrome.verification_active", return_value=False), \
+                 mock.patch("agy_gemini.browser.chrome.new_tab_cooldown_remaining", return_value=3.0), \
+                 mock.patch.object(usage, "fetch_usage") as mock_fetch:
+                self.assertFalse(usage.refresh_usage_if_stale())
+                mock_fetch.assert_not_called()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

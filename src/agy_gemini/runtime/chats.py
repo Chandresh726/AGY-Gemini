@@ -234,11 +234,42 @@ def _retry_click(br: chrome.Browser, js: str, tries: int, delay: float, *, sleep
     return False
 
 
+def can_auto_drain() -> bool:
+    """Return True when the browser is quiet enough for background chat deletion."""
+    if config.active_session_ids():
+        return False
+    if chrome.verification_active():
+        return False
+    if chrome.cdp_up() and chrome.open_gemini_tab_count(exclude_warm=True) > config.auto_delete_max_tabs():
+        return False
+    return True
+
+
+def _sleep_interruptible(seconds: float, *, abort_fn: Callable[[], bool] | None = None) -> bool:
+    """Sleep for ``seconds`` in short slices; return False if aborted early."""
+    if seconds <= 0:
+        return not (abort_fn and abort_fn())
+    deadline = time.monotonic() + seconds
+    while True:
+        if abort_fn and abort_fn():
+            return False
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return True
+        time.sleep(min(0.5, left))
+
+
 def delete_chat_in_browser(url: str, *, account: str = "") -> tuple[bool, str]:
     target_cid = chrome.conversation_id(url or "")
     if not target_cid:
         return True, "invalid_url"
+    if chrome.verification_active():
+        return False, "verification_required"
     chrome.ensure_browser()
+    if not chrome.pace_new_tab(abort_fn=chrome.verification_active):
+        return False, "verification_required"
+    if chrome.verification_active():
+        return False, "verification_required"
     br = chrome.Browser(session=_DELETE_SESSION)
     try:
         br.run("tab", "new", _url_with_account(url, account), timeout=30)
@@ -247,26 +278,32 @@ def delete_chat_in_browser(url: str, *, account: str = "") -> tuple[bool, str]:
         except Exception:
             pass
         time.sleep(0.8)
+        landed = br.run("get", "url", check=False) or ""
+        if chrome.is_verification_url(landed):
+            return False, "verification_required"
         if br.eval(chrome.SIGNED_OUT_JS):
             return False, "signed_out"
-        landed = br.run("get", "url", check=False) or ""
         if chrome.conversation_id(landed) != target_cid:
             time.sleep(1.0)
             landed = br.run("get", "url", check=False) or ""
+            if chrome.is_verification_url(landed):
+                return False, "verification_required"
         if chrome.conversation_id(landed) != target_cid:
             return True, "already_gone"
-        if not _retry_click(br, _CLICK_ACTIONS_MENU_JS, 8, 0.4):
+        if not _retry_click(br, _CLICK_ACTIONS_MENU_JS, 8, 0.6):
             return False, "menu_not_found"
-        if not _retry_click(br, _CLICK_DELETE_MENUITEM_JS, 6, 0.3, sleep_first=True):
+        if not _retry_click(br, _CLICK_DELETE_MENUITEM_JS, 6, 0.5, sleep_first=True):
             br.run("press", "Escape", check=False)
             return False, "delete_item_not_found"
-        if not _retry_click(br, _CLICK_CONFIRM_DELETE_JS, 8, 0.3, sleep_first=True):
+        if not _retry_click(br, _CLICK_CONFIRM_DELETE_JS, 8, 0.5, sleep_first=True):
             br.run("press", "Escape", check=False)
             return False, "confirm_not_found"
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             time.sleep(0.4)
             cur = br.run("get", "url", check=False) or ""
+            if chrome.is_verification_url(cur):
+                return False, "verification_required"
             if chrome.conversation_id(cur) != target_cid or br.eval(_CHAT_DELETED_JS) is True:
                 return True, "deleted"
         return False, "not_deleted"
@@ -280,10 +317,18 @@ def delete_chat_in_browser(url: str, *, account: str = "") -> tuple[bool, str]:
                 pass
 
 
-def drain_delete_queue(*, max_items: int = 50, force: bool = False, on_item: Callable[[str, bool, str], None] | None = None) -> dict[str, int]:
+def drain_delete_queue(
+    *,
+    max_items: int | None = None,
+    force: bool = False,
+    delay: float | None = None,
+    on_item: Callable[[str, bool, str], None] | None = None,
+) -> dict[str, int]:
     summary = {"deleted": 0, "already_gone": 0, "failed": 0, "dropped": 0, "remaining": 0, "yielded": 0}
     if not read_queue():
         return summary
+    limit = max(1, int(config.auto_delete_max_items() if max_items is None else max_items))
+    item_delay = max(0.0, float(config.auto_delete_delay() if delay is None else delay))
     try:
         lock_ctx = config.file_lock(config.CACHE_DIR / "delete-drain.lock", blocking=False)
         lock_ctx.__enter__()
@@ -292,8 +337,8 @@ def drain_delete_queue(*, max_items: int = 50, force: bool = False, on_item: Cal
         return summary
     try:
         processed, attempted = 0, set()
-        while processed < max(1, int(max_items)):
-            if not force and config.active_session_ids():
+        while processed < limit:
+            if not force and not can_auto_drain():
                 summary["yielded"] = 1
                 break
             with config.file_lock(config.DELETE_QUEUE_FILE.with_suffix(".lock")):
@@ -301,10 +346,15 @@ def drain_delete_queue(*, max_items: int = 50, force: bool = False, on_item: Cal
                 if not candidates:
                     break
                 cid, item = min(candidates, key=lambda kv: float((kv[1] or {}).get("queued_at") or 0))
+            if processed > 0 and item_delay > 0:
+                abort = None if force else (lambda: not can_auto_drain())
+                if not _sleep_interruptible(item_delay, abort_fn=abort):
+                    summary["yielded"] = 1
+                    break
             attempted.add(cid)
             try:
                 with config.file_lock(config.CACHE_DIR / "browser-probe.lock", timeout=15):
-                    if not force and config.active_session_ids():
+                    if not force and not can_auto_drain():
                         summary["yielded"] = 1
                         break
                     ok, status = delete_chat_in_browser(str(item.get("url") or ""), account=str(item.get("account") or ""))
@@ -314,6 +364,9 @@ def drain_delete_queue(*, max_items: int = 50, force: bool = False, on_item: Cal
             processed += 1
             if on_item:
                 on_item(cid, ok, status)
+            if status == "verification_required":
+                summary["yielded"] = 1
+                break
             with config.file_lock(config.DELETE_QUEUE_FILE.with_suffix(".lock")):
                 q = read_queue()
                 if ok:
@@ -348,9 +401,10 @@ def drain_delete_queue(*, max_items: int = 50, force: bool = False, on_item: Cal
             pass
 
 
-def spawn_drain_background(*, max_items: int = 50) -> bool:
+def spawn_drain_background(*, max_items: int | None = None) -> bool:
     if not pending_count():
         return False
+    limit = max(1, int(config.auto_delete_max_items() if max_items is None else max_items))
     try:
         with config.file_lock(config.CACHE_DIR / "delete-drain.lock", blocking=False):
             pass
@@ -363,7 +417,7 @@ def spawn_drain_background(*, max_items: int = 50) -> bool:
         except OSError:
             log_fd = None
         argv = [winplat.pythonw_executable(config.BRIDGE_CMD[0]), *config.BRIDGE_CMD[1:],
-                "--drain-delete-queue", "--max-items", str(max(1, int(max_items)))]
+                "--drain-delete-queue", "--max-items", str(limit)]
         winplat.popen_detached(
             argv,
             stdout=log_fd if log_fd is not None else subprocess.DEVNULL,

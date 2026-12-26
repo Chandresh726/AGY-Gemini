@@ -948,7 +948,7 @@ def _drain_chats_foreground(*, max_items: int = 100, force: bool = False) -> int
     print(f"Deleted {summary['deleted']}, already gone {summary['already_gone']}, "
           f"failed {summary['failed']}, dropped {summary['dropped']}, remaining {summary['remaining']}.")
     if summary.get("yielded"):
-        print("Paused because an AGY-Gemini turn is currently active; remaining items stay queued.")
+        print("Paused (active turn, open-tab limit, or Google verification active); remaining items stay queued.")
     return 0
 
 

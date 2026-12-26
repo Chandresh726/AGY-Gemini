@@ -1107,19 +1107,7 @@ def _extract_attached_images(question: str) -> list[str]:
 
 
 def _pace_new_tab() -> None:
-    cooldown = config.new_tab_cooldown()
-    if cooldown <= 0:
-        return
-    stamp = config.CACHE_DIR / "last-new-tab.ts"
-    try:
-        if stamp.exists() and (rem := cooldown - (time.time() - float(stamp.read_text(encoding="utf-8").strip()))) > 0:
-            time.sleep(min(rem, cooldown))
-    except (OSError, ValueError):
-        pass
-    try:
-        config.write_private(stamp, f"{time.time():.3f}\n", fsync=False)
-    except OSError:
-        pass
+    chrome.pace_new_tab()
 
 
 def start_chat(br: Browser, project: Path, qid: str, question: str, window: float, model: str | None,
@@ -1447,6 +1435,12 @@ def _open_or_reuse_chat(project: Path, qid: str, question: str, a: argparse.Name
     _record_chat_url(project, qid, url, a.window)
     if not internal_compact and a.persistent_chat and config.keep_session_tab_enabled() and br.target_id and chrome.conversation_id(url):
         chrome.record_session_tab(url, br.target_id)
+    if used_warm:
+        # Detach the consumed warm slot now that this tab is an active chat, then replenish asynchronously.
+        release_warm_tab(owner=run_owner, discard=False)
+        used_warm = False
+        if not internal_compact and config.warm_tab_enabled() and not chrome.verification_active():
+            prewarm_tab(account=a.account, sync=False)
     log(f"chat: {url}")
     return br, used_warm, prev
 
@@ -1727,7 +1721,7 @@ def _main(argv: list[str] | None = None) -> int:
     ap.add_argument("--probe", action="store_true")
     ap.add_argument("--prewarm", action="store_true")
     ap.add_argument("--drain-delete-queue", action="store_true")
-    ap.add_argument("--max-items", type=int, default=50)
+    ap.add_argument("--max-items", type=int, default=None)
     a = ap.parse_args(argv)
     if a.resume_chat:
         if not chrome.conversation_id(a.resume_chat) or not a.account or a.window != 0 or a.queue_only:
