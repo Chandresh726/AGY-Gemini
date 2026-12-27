@@ -39,13 +39,66 @@ _FIND_STOP_BTN_JS = """(() => {
   return [...document.querySelectorAll(sel)].find(visible) || null;
 })"""
 
-_IS_GENERATING_JS = f"(() => !!{_FIND_STOP_BTN_JS}())()"
+_FIND_CONFIRM_CANCEL_BTN_JS = """(() => {
+  const vis = el => {
+    if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+    const st = getComputedStyle(el);
+    if (st.visibility === 'hidden' || st.display === 'none' || parseFloat(st.opacity || '1') <= 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const direct = [...document.querySelectorAll(
+    'response-generation-cancel-dialog button[data-test-id="confirm-cancel-button"], ' +
+    '[role="dialog"] button[data-test-id="confirm-cancel-button"], ' +
+    'mat-dialog-container button[data-test-id="confirm-cancel-button"]'
+  )].find(vis);
+  if (direct) return direct;
+  const dialogs = [...document.querySelectorAll(
+    'response-generation-cancel-dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"], mat-dialog-container'
+  )].filter(vis);
+  for (const dlg of dialogs) {
+    const isCancelDlg = dlg.tagName.toLowerCase() === 'response-generation-cancel-dialog'
+      || /cancel response generation/i.test(dlg.innerText || '');
+    if (!isCancelDlg) continue;
+    const btn = [...dlg.querySelectorAll('button')].find(b => {
+      if (!vis(b)) return false;
+      if ((b.getAttribute('data-test-id') || '').toLowerCase() === 'close-button') return false;
+      const txt = (b.innerText || '').replace(/\\s+/g, ' ').trim();
+      return /^(?:yes,?\\s*cancel|cancel(?:\\s+response)?|stop(?:\\s+generating)?|confirm)$/i.test(txt);
+    });
+    if (btn) return btn;
+  }
+  return null;
+})"""
+
+_CONFIRM_CANCEL_DIALOG_JS = f"""(() => {{
+  const btn = {_FIND_CONFIRM_CANCEL_BTN_JS}();
+  if (!btn) return false;
+  btn.click();
+  return true;
+}})()"""
+
+_IS_GENERATING_JS = f"(() => !!({_FIND_STOP_BTN_JS}() || {_FIND_CONFIRM_CANCEL_BTN_JS}()))()"
 
 _STOP_GENERATION_JS = f"""(() => {{
+  const confirmBtn = {_FIND_CONFIRM_CANCEL_BTN_JS}();
+  if (confirmBtn) {{
+    confirmBtn.click();
+    return true;
+  }}
   const btn = {_FIND_STOP_BTN_JS}();
   if (!btn) return false;
   btn.click();
   return true;
+}})()"""
+
+_POLL_OR_CONFIRM_STOP_JS = f"""(() => {{
+  const confirmBtn = {_FIND_CONFIRM_CANCEL_BTN_JS}();
+  if (confirmBtn) {{
+    confirmBtn.click();
+    return 'confirmed';
+  }}
+  return {_FIND_STOP_BTN_JS}() ? 'generating' : 'stopped';
 }})()"""
 
 
@@ -53,10 +106,10 @@ def stop_generation_on_target(
     target_id: str,
     *,
     timeout: float = 4.0,
-    settle_timeout: float = 5.0,
+    settle_timeout: float = 8.0,
     abort: threading.Event | None = None,
 ) -> bool:
-    """Click Gemini's Stop button on a live tab over CDP and wait for generation to settle."""
+    """Click Gemini's Stop button on a live tab over CDP, confirm any cancel dialog, and wait for generation to settle."""
     tid = (target_id or "").strip()
     if not tid or (abort is not None and abort.is_set()) or not launcher.cdp_up():
         return False
@@ -81,8 +134,13 @@ def stop_generation_on_target(
             time.sleep(0.25)
             if abort is not None and abort.is_set():
                 return False
-            if sess.eval(_IS_GENERATING_JS, timeout=min(timeout, 2.0)) is False:
+            state = sess.eval(_POLL_OR_CONFIRM_STOP_JS, timeout=min(timeout, 2.0))
+            if state in ("stopped", False):
                 return True
+            if state == "confirmed":
+                reclicked = False
+                reclick_at = time.monotonic() + max(1.5, float(settle_timeout) / 2.0)
+                continue
             if not reclicked and time.monotonic() >= reclick_at:
                 reclicked = True
                 if abort is not None and abort.is_set():
@@ -90,7 +148,7 @@ def stop_generation_on_target(
                 sess.eval(_STOP_GENERATION_JS, timeout=min(timeout, 2.0))
         if abort is not None and abort.is_set():
             return False
-        return sess.eval(_IS_GENERATING_JS, timeout=min(timeout, 2.0)) is False
+        return sess.eval(_POLL_OR_CONFIRM_STOP_JS, timeout=min(timeout, 2.0)) in ("stopped", False)
     except (cdp.CDPError, OSError):
         return False
     finally:

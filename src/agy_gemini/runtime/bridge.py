@@ -101,7 +101,7 @@ class OutsideSandboxError(BridgeError):
 
 
 class ChatBusyError(BridgeError):
-    pass
+    exit_code = runner.CHAT_BUSY_EXIT
 
 
 # ---------------------------------------------------------------- settings & helpers
@@ -928,13 +928,22 @@ def _start_chat_in_tab(br: Browser, project: Path, qid: str, question: str, wind
             if stop_if_busy:
                 log("saved Gemini conversation is still generating after prior cancel; clicking Stop...")
                 br.eval(chrome._STOP_GENERATION_JS)
-                busy_deadline = time.monotonic() + 12.0
+                busy_deadline = time.monotonic() + 20.0
                 reclicked = False
-                reclick_at = time.monotonic() + 4.0
+                reclick_at = time.monotonic() + 5.0
+                confirmed_logged = False
                 while time.monotonic() < busy_deadline:
                     time.sleep(0.5)
-                    if br.eval(chrome._IS_GENERATING_JS) is False:
+                    stop_state = br.eval(chrome._POLL_OR_CONFIRM_STOP_JS)
+                    if stop_state in ("stopped", False):
                         break
+                    if stop_state == "confirmed":
+                        if not confirmed_logged:
+                            confirmed_logged = True
+                            log("confirmed Gemini cancel response generation dialog; waiting for turn to stop...")
+                        reclicked = False
+                        reclick_at = time.monotonic() + 5.0
+                        continue
                     if not reclicked and time.monotonic() >= reclick_at:
                         reclicked = True
                         br.eval(chrome._STOP_GENERATION_JS)

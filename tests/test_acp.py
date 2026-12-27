@@ -368,6 +368,15 @@ class TestACP(unittest.TestCase):
             msg_chunks = [u["content"]["text"] for u in updates if u.get("sessionUpdate") == "agent_message_chunk"]
             self.assertEqual(msg_chunks, ["All done."])
             self.assertFalse(any("abc123" in str(u) for u in updates))
+            await sink.failed(
+                runner.CHAT_BUSY_EXIT,
+                runner.EXIT_HINTS[runner.CHAT_BUSY_EXIT],
+                ["[agy-gemini 10:00:01] error: The saved Gemini conversation is still responding. Try again once it finishes."],
+                "",
+            )
+            self.assertEqual(sink.error_code, acp.ACP_SESSION_BUSY)
+            self.assertEqual(sink.error_data, {"reason": "chat_busy"})
+            self.assertIn("still responding", sink.error_message or "")
 
         with mock.patch.object(acp, "send", side_effect=fake_send), mock.patch.object(acp, "_sync_bridge"):
             asyncio.run(flow())

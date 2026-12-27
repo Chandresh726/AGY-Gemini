@@ -809,6 +809,46 @@ class TestRunner(unittest.TestCase):
         self.assertIsNone(s3.chat)
         self.assertEqual(closed_t3, ["TGT-EARLY"])
 
+    def test_chat_busy_exit_does_not_rollover_or_clear_last_turn_cancelled(self) -> None:
+        chat_url = "https://gemini.google.com/app/b05112345678"
+        s = runner.Session(
+            id="agyg-busy-no-rollover",
+            cwd=str(self.ws),
+            account="u@example.com",
+            chat=chat_url,
+            chat_account="u@example.com",
+            chat_mode="task",
+            mode="task",
+            started=True,
+            last_turn_cancelled=True,
+        )
+        s.save()
+        sink = RecordingSink()
+        err_line = b"[agy-gemini 00:50:00] error: The saved Gemini conversation is still responding. Try again once it finishes.\n"
+
+        async def _fake_busy_exec(*_a, **_kw):
+            return FakeProc(stderr_lines=[err_line, b""], rc=runner.CHAT_BUSY_EXIT, pid=77781)
+
+        async def _fake_tail(*_a, **_kw):
+            return None
+
+        with mock.patch.object(runner.asyncio, "create_subprocess_exec", side_effect=_fake_busy_exec) as m_exec, \
+             mock.patch.object(runner, "tail_activity", side_effect=_fake_tail), \
+             mock.patch.object(runner, "close_tab") as m_close, \
+             mock.patch.object(runner, "_rollover_chat") as m_rollover, \
+             mock.patch.object(config, "keep_session_tab_enabled", return_value=True):
+            status = asyncio.run(
+                runner.run_turn(s, "Steer message", sink, persistent_chat=True, defer_housekeeping=True)
+            )
+        self.assertEqual(status, "end_turn")
+        self.assertEqual(m_exec.call_count, 1)
+        m_rollover.assert_not_called()
+        m_close.assert_not_called()
+        self.assertEqual(s.chat, chat_url)
+        self.assertTrue(s.last_turn_cancelled)
+        self.assertEqual(len(sink.failures), 1)
+        self.assertEqual(sink.failures[0][0], runner.CHAT_BUSY_EXIT)
+
 
 if __name__ == "__main__":
     unittest.main()

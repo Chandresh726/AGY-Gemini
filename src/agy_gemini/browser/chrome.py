@@ -52,8 +52,11 @@ from agy_gemini.browser.launcher import (  # noqa: F401
     stop_browser,
 )
 from agy_gemini.browser.stop_controller import (  # noqa: F401
+    _CONFIRM_CANCEL_DIALOG_JS,
+    _FIND_CONFIRM_CANCEL_BTN_JS,
     _FIND_STOP_BTN_JS,
     _IS_GENERATING_JS,
+    _POLL_OR_CONFIRM_STOP_JS,
     _STOP_GENERATION_JS,
     stop_chat_tabs,
     stop_generation_on_target,

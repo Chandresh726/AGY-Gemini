@@ -1189,16 +1189,20 @@ class TestBridge(unittest.TestCase):
             self.assertEqual(browser.stop_chat_tabs("https://gemini.google.com/app/cccc2222dddd"), 1)
         m_stop.assert_called_once_with("T2")
 
-        # stop_generation_on_target clicks Stop and polls until _IS_GENERATING_JS clears
-        eval_returns = [True, True, False]
+        # stop_generation_on_target clicks Stop, confirms any cancel dialog, and polls until stopped
+        eval_returns = [True, "confirmed", "generating", "stopped"]
         fake_sess = mock.Mock()
-        fake_sess.eval.side_effect = lambda *_a, **_kw: eval_returns.pop(0) if eval_returns else False
+        fake_sess.eval.side_effect = lambda *_a, **_kw: eval_returns.pop(0) if eval_returns else "stopped"
         with mock.patch.object(browser, "cdp_up", return_value=True), \
              mock.patch.object(browser.cdp, "find_target_ws", return_value="ws://127.0.0.1/t1"), \
              mock.patch.object(browser.cdp, "CDPSession", return_value=fake_sess), \
              mock.patch.object(browser.time, "sleep"):
             self.assertTrue(browser.stop_generation_on_target("T1", settle_timeout=1.0))
-        self.assertEqual(fake_sess.eval.call_count, 3)
+        self.assertEqual(fake_sess.eval.call_count, 4)
+        self.assertEqual(fake_sess.eval.call_args_list[0].args[0], browser._STOP_GENERATION_JS)
+        self.assertEqual(fake_sess.eval.call_args_list[1].args[0], browser._POLL_OR_CONFIRM_STOP_JS)
+        self.assertIn('confirm-cancel-button', browser._STOP_GENERATION_JS)
+        self.assertIn('response-generation-cancel-dialog', browser._POLL_OR_CONFIRM_STOP_JS)
 
         # Abort event short-circuits stop_generation_on_target before touching CDP
         import threading
@@ -1212,15 +1216,17 @@ class TestBridge(unittest.TestCase):
         br = mock.Mock(target_id="T-BUSY")
         br.run.return_value = "https://gemini.google.com/app/aaaa1111bbbb"
         seen_evals: list[str] = []
-        # Includes None (transient CDPError) before False to verify None does not break early
-        gen_checks = [True, None, False]
+        # Includes None (transient CDPError) and "confirmed" (cancel dialog) before "stopped"
+        poll_states = [None, "confirmed", "stopped"]
 
         def _fake_eval(expr: str, **_kw):
             seen_evals.append(expr)
             if expr == browser._IS_GENERATING_JS:
-                return gen_checks.pop(0) if gen_checks else False
+                return True
             if expr == browser._STOP_GENERATION_JS:
                 return True
+            if expr == browser._POLL_OR_CONFIRM_STOP_JS:
+                return poll_states.pop(0) if poll_states else "stopped"
             return None
 
         br.eval.side_effect = _fake_eval
@@ -1243,7 +1249,9 @@ class TestBridge(unittest.TestCase):
             )
         self.assertEqual(url, "https://gemini.google.com/app/aaaa1111bbbb")
         self.assertIn(browser._STOP_GENERATION_JS, seen_evals)
-        self.assertEqual(seen_evals.count(browser._IS_GENERATING_JS), 3)
+        self.assertEqual(seen_evals.count(browser._IS_GENERATING_JS), 1)
+        self.assertEqual(seen_evals.count(browser._POLL_OR_CONFIRM_STOP_JS), 3)
+        self.assertEqual(bridge.ChatBusyError.exit_code, bridge.runner.CHAT_BUSY_EXIT)
 
         # ChatBusyError on reused_open tab must NOT spawn a duplicate tab retry
         ns = mock.Mock(

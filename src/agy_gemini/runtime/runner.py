@@ -27,6 +27,7 @@ from agy_gemini.runtime.session import (  # noqa: F401
     _COMPACT_CMD_PREFIX_RE,
     _DELEGATE_CALLBACK_RE,
     _NEW_CMD_PREFIX_RE,
+    CHAT_BUSY_EXIT,
     COMPACTED_RECENT_KEEP,
     EXIT_HINTS,
     GOOGLE_VERIFICATION_EXIT,
@@ -665,7 +666,7 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
         stop_t, session._stop_thread = session._stop_thread, None
         stop_abort, session._stop_abort = session._stop_abort, None
         if stop_t is not None:
-            await asyncio.to_thread(stop_t.join, 6.0)
+            await asyncio.to_thread(stop_t.join, 10.0)
             if stop_t.is_alive() and stop_abort is not None:
                 stop_abort.set()
         elif not session._stop_sent and (active_tid or session.chat or resume):
@@ -684,7 +685,7 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
         and persistent_chat
         and config.keep_session_tab_enabled()
         and bool(effective_cid)
-        and ((code == 0 and not session.cancelled) or preserve_cancelled_chat)
+        and ((code == 0 and not session.cancelled) or preserve_cancelled_chat or code == CHAT_BUSY_EXIT)
     )
     need_close = (window == "0" or session.cancelled or internal) and not keep_tab
     new_cid = chrome.conversation_id(session.chat or "")
@@ -815,7 +816,7 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
         await sink.answer(answer, session.chat)
         await sink.usage_update(compaction.compute_pressure(session))
     else:
-        cleared_cancel = session.last_turn_cancelled
+        cleared_cancel = session.last_turn_cancelled and code != CHAT_BUSY_EXIT
         if cleared_cancel:
             session.last_turn_cancelled = False
         retained_work = bool(

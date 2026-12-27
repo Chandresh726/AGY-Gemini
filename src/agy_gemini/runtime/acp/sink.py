@@ -285,6 +285,11 @@ class ACPSink(Sink):
             self.error_code = ACP_AUTH_REQUIRED
             self.error_data = {"reason": "verification_required"}
             await srv.emit_notice(self.sid, "warning", "Google verification required", self.error_message)
+        elif code == runner.CHAT_BUSY_EXIT:
+            messages = (_BRIDGE_LOG_RE.sub("", line, count=1) for line in reversed(stderr_tail))
+            self.error_message = next((line.removeprefix("error: ") for line in messages if line.startswith("error: ")), hint)
+            self.error_code = ACP_SESSION_BUSY
+            self.error_data = {"reason": "chat_busy"}
         else:
             self.error_code = ACP_INTERNAL_ERROR
             self.error_data = {"exitCode": code}

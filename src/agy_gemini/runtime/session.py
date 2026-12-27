@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 USAGE_LIMIT_EXIT = 7
 GOOGLE_VERIFICATION_EXIT = 9
+CHAT_BUSY_EXIT = 10
 GOOGLE_VERIFICATION_HINT = (
     "Google requires browser verification. Run `agy-gemini browser open` on the bridge machine, "
     "complete verification in Chrome, then retry."
@@ -31,6 +32,7 @@ EXIT_HINTS = {
     USAGE_LIMIT_EXIT: "Gemini usage limit reached.",
     8: "MCP server or tunnel is down",
     GOOGLE_VERIFICATION_EXIT: GOOGLE_VERIFICATION_HINT,
+    CHAT_BUSY_EXIT: "The saved Gemini conversation is still responding. Try again once it finishes.",
 }
 SAVED = (
     "cwd", "mode", "model", "thought_level", "started", "chat", "chat_account", "chat_mode",
