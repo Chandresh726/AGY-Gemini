@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import tests  # noqa: F401
 from agy_gemini.browser import chrome, tab_pool
 from agy_gemini.core import accounts, config
 from agy_gemini.mcp import routes
@@ -40,6 +41,7 @@ class AccountsRegistryTests(unittest.TestCase):
             mock.patch.object(config, "ACCOUNTS_REGISTRY", self.home / "accounts.json"),
             mock.patch.object(config, "setting", side_effect=self._fake_setting),
             mock.patch.object(config, "cdp_port", return_value=9333),
+            mock.patch.object(accounts, "_port_in_use", return_value=False),
         ]
         self._env_vals: dict[str, str] = {"AGY_GEMINI_ACCOUNT": "primary@example.com"}
         for p in self._patches:

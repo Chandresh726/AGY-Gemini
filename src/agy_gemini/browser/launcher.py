@@ -92,7 +92,7 @@ def _cdp_json(path: str, port: int | None = None, timeout: float = 2.0, *, acct:
         return None
 
 
-def cdp_version(port: int | None = None, timeout: float = 2.0, *, acct: accounts.AccountContext | str | None = None) -> tuple[bool, str]:
+def cdp_version(port: int | None = None, timeout: float = 0.5, *, acct: accounts.AccountContext | str | None = None) -> tuple[bool, str]:
     info = _cdp_json("/json/version", port, timeout, acct=acct) if acct is not None else _cdp_json("/json/version", port, timeout)
     if not isinstance(info, dict) or not info:
         return False, ""
@@ -106,10 +106,10 @@ def running_headless(*, port: int | None = None, acct: accounts.AccountContext |
     return "HeadlessChrome" in str(info.get("User-Agent", "")) or "HeadlessChrome" in str(info.get("Browser", ""))
 
 
-def cdp_up(*, port: int | None = None, acct: accounts.AccountContext | str | None = None) -> bool:
+def cdp_up(*, port: int | None = None, timeout: float = 0.5, acct: accounts.AccountContext | str | None = None) -> bool:
     if port is not None or acct is not None:
-        return cdp_version(port, acct=acct)[0]
-    return cdp_version()[0]
+        return cdp_version(port, timeout=timeout, acct=acct)[0]
+    return cdp_version(timeout=timeout)[0]
 
 
 def cdp_pages(port: int | None = None, *, acct: accounts.AccountContext | str | None = None) -> list[dict]:

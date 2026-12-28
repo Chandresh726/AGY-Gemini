@@ -136,7 +136,8 @@ def stop_server(*, quiet: bool = False) -> int:
         if not quiet:
             print("AGY-Gemini server is not running.")
         return 0
-    winplat.kill_tree(pid)
+    # Kill only the server PID (not /T) so dedicated Chrome browsers launched via /browser/ensure survive restarts.
+    winplat.kill_pid(pid)
     winplat.wait_pid_gone(pid, 8)
     _paths.SERVER_PID.unlink(missing_ok=True)
     deadline = time.monotonic() + 5

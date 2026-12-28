@@ -12,6 +12,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401
 from agy_gemini.browser import chrome, usage
 from agy_gemini.cli import browser_cmd, chats_cmd, info_cmd, settings_cmd
 from agy_gemini.core import accounts, config

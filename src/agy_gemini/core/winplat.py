@@ -113,6 +113,24 @@ def run_hidden(argv: list[str], timeout: float = 15, **kwargs) -> subprocess.Com
     )
 
 
+def kill_pid(pid: int, timeout: float = 10) -> bool:
+    """Terminate only ``pid`` without killing its child processes."""
+    if not pid or pid <= 0:
+        return False
+    if not IS_WINDOWS:
+        import signal
+
+        try:
+            os.kill(pid, signal.SIGTERM)
+            return True
+        except OSError:
+            return False
+    try:
+        return run_hidden(["taskkill", "/PID", str(int(pid)), "/F"], timeout=timeout).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def kill_tree(pid: int, timeout: float = 10) -> bool:
     """Terminate ``pid`` and its children (taskkill /T /F on Windows)."""
     if not pid or pid <= 0:

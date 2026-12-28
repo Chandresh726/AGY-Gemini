@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: F401
 from agy_gemini.browser import usage
 from agy_gemini.core import accounts, config
 from agy_gemini.runtime import activity, commands, pool, runner
@@ -691,6 +692,92 @@ class PoolAndRoutingTests(unittest.TestCase):
             until=t_3h_ts,
         )
         self.assertEqual(pool.earliest_pool_reset_iso(now=now), t_2h)
+
+    def test_cdp_up_uses_short_loopback_timeout(self) -> None:
+        from agy_gemini.browser import launcher
+
+        with mock.patch.object(launcher, "cdp_version", return_value=(False, "")) as m_ver:
+            self.assertFalse(launcher.cdp_up())
+            m_ver.assert_called_once_with(timeout=0.5)
+            m_ver.reset_mock()
+            self.assertFalse(launcher.cdp_up(acct=self.primary, timeout=0.25))
+            m_ver.assert_called_once_with(None, timeout=0.25, acct=self.primary)
+
+    def test_winplat_kill_pid_does_not_pass_tree_flag(self) -> None:
+        from agy_gemini.core import winplat
+
+        self.assertFalse(winplat.kill_pid(0))
+        self.assertFalse(winplat.kill_pid(-1))
+        fake_cp = mock.Mock(returncode=0)
+        with (
+            mock.patch.object(winplat, "IS_WINDOWS", True),
+            mock.patch.object(winplat, "run_hidden", return_value=fake_cp) as m_run,
+        ):
+            self.assertTrue(winplat.kill_pid(12345))
+            argv = m_run.call_args[0][0]
+            self.assertEqual(argv, ["taskkill", "/PID", "12345", "/F"])
+            self.assertNotIn("/T", argv)
+        with (
+            mock.patch.object(winplat, "IS_WINDOWS", True),
+            mock.patch.object(winplat, "run_hidden", side_effect=OSError("boom")),
+        ):
+            self.assertFalse(winplat.kill_pid(12345))
+
+    def test_inspect_pool_parallel_verification_handles_worker_exception(self) -> None:
+        def flaky_verify(*, acct=None):
+            if acct is not None and acct.id == "work":
+                raise RuntimeError("transient probe error")
+            return False
+
+        with mock.patch.object(pool.chrome, "verification_active", side_effect=flaky_verify):
+            healths = pool.inspect_pool()
+        by_id = {h.ctx.id: h for h in healths}
+        self.assertEqual(set(by_id.keys()), {"primary", "work", "extra"})
+        self.assertFalse(by_id["work"].verification_active)
+        self.assertTrue(by_id["primary"].eligible)
+
+    def test_reap_idle_browsers_skips_cdp_probes_within_ttl(self) -> None:
+        now = 2_000_000.0
+        pool.touch_account_used("work", now=now - 60.0)
+        pool.touch_account_used("extra", now=now - 30.0)
+        with (
+            mock.patch.object(pool.chrome, "verification_active") as m_ver,
+            mock.patch.object(pool.chrome, "cdp_up") as m_up,
+            mock.patch.object(pool.chrome, "stop_browser") as m_stop,
+        ):
+            reaped = pool.reap_idle_browsers(ttl=600, now=now)
+        self.assertEqual(reaped, [])
+        m_ver.assert_not_called()
+        m_up.assert_not_called()
+        m_stop.assert_not_called()
+
+    def test_stop_server_uses_kill_pid_not_kill_tree(self) -> None:
+        from agy_gemini.mcp import lifecycle
+
+        pid_file = self.root / "server.pid"
+        pid_file.write_text("42424", encoding="utf-8")
+        with (
+            mock.patch.object(lifecycle._paths, "SERVER_PID", pid_file),
+            mock.patch.object(lifecycle, "server_info", return_value={"port": 8791}),
+            mock.patch.object(lifecycle, "server_health", return_value=None),
+            mock.patch.object(lifecycle.winplat, "pid_alive", return_value=True),
+            mock.patch.object(lifecycle.winplat, "kill_pid", return_value=True) as m_kill_pid,
+            mock.patch.object(lifecycle.winplat, "kill_tree") as m_kill_tree,
+            mock.patch.object(lifecycle.winplat, "wait_pid_gone", return_value=True),
+        ):
+            rc = lifecycle.stop_server(quiet=True)
+        self.assertEqual(rc, 0)
+        m_kill_pid.assert_called_once_with(42424)
+        m_kill_tree.assert_not_called()
+
+    def test_can_auto_drain_returns_false_for_disabled_account(self) -> None:
+        from agy_gemini.runtime import chats
+
+        accounts.update_account("work", enabled=False)
+        disabled_ctx = accounts.resolve_account("work")
+        with mock.patch.object(chats.chrome, "cdp_up", return_value=True) as m_up:
+            self.assertFalse(chats.can_auto_drain(acct=disabled_ctx))
+        m_up.assert_not_called()
 
 
 if __name__ == "__main__":

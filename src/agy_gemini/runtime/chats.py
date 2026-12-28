@@ -305,6 +305,8 @@ def can_auto_drain(*, acct: accounts.AccountContext | str | None = None) -> bool
         if chrome.cdp_up() and chrome.open_gemini_tab_count(exclude_warm=True) > config.auto_delete_max_tabs():
             return False
         return True
+    if not ctx.enabled:
+        return False
     if not accounts.is_multi_account() and config.active_session_ids():
         return False
     if config.active_tab_targets(account_id=ctx.id):

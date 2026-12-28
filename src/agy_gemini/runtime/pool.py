@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import dataclasses
 import datetime
 import json
@@ -247,15 +248,26 @@ def inspect_pool(
         else _run_counts_by_account(exclude_run_key=exclude_run_key)
     )
 
+    enabled = accounts.enabled_accounts()
+
+    def _check_verifying(c: accounts.AccountContext) -> bool:
+        try:
+            return bool(chrome.verification_active(acct=c))
+        except Exception:
+            return False
+
+    if len(enabled) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(enabled))) as ex:
+            verifying_map = dict(zip((c.id for c in enabled), ex.map(_check_verifying, enabled), strict=True))
+    else:
+        verifying_map = {c.id: _check_verifying(c) for c in enabled}
+
     out: list[AccountHealth] = []
-    for ctx in accounts.enabled_accounts():
+    for ctx in enabled:
         aid = ctx.id
         tab_count = len(config.active_tab_targets(account_id=aid, exclude_run_key=exclude_run_key))
         active_tabs = max(tab_count, int(run_counts.get(aid, 0) or 0))
-        try:
-            verifying = bool(chrome.verification_active(acct=ctx))
-        except Exception:
-            verifying = False
+        verifying = verifying_map.get(aid, False)
 
         cd = cooldowns.get(aid) if isinstance(cooldowns.get(aid), dict) else None
         cd_until = float(cd.get("until") or 0.0) if cd else 0.0
@@ -452,6 +464,9 @@ def reap_idle_browsers(*, ttl: int | None = None, now: float | None = None) -> l
             continue
         if config.active_tab_targets(account_id=ctx.id):
             continue
+        last_ts = float(last_used.get(ctx.id) or 0.0)
+        if last_ts > 0.0 and (cur_now - last_ts) < effective_ttl:
+            continue
         try:
             if chrome.verification_active(acct=ctx):
                 continue
@@ -459,7 +474,6 @@ def reap_idle_browsers(*, ttl: int | None = None, now: float | None = None) -> l
                 continue
         except Exception:
             continue
-        last_ts = float(last_used.get(ctx.id) or 0.0)
         if last_ts <= 0.0:
             # First time seeing this running browser without a recorded timestamp: record now instead of killing immediately.
             touch_account_used(ctx.id, now=cur_now)
