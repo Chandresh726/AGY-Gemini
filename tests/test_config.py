@@ -417,6 +417,38 @@ class TestConfigAndWinplat(unittest.TestCase):
             )
             self.assertNotIn("AGY_GEMINI_PATH", os.environ)
 
+    def test_open_log_file_appends_for_inherited_child_process(self) -> None:
+        import subprocess
+        import sys
+
+        log_path = self.tmp / "logs" / "child.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text("existing-line-1\nexisting-line-2\n", encoding="utf-8")
+
+        fd = config.open_log_file(log_path, 1024 * 1024)
+        try:
+            subprocess.run(
+                [sys.executable, "-c", "print('child-appended-line')"],
+                stdout=fd,
+                stderr=fd,
+                check=True,
+            )
+        finally:
+            os.close(fd)
+
+        content = log_path.read_text(encoding="utf-8")
+        lines = [line.strip() for line in content.splitlines()]
+        self.assertEqual(lines, ["existing-line-1", "existing-line-2", "child-appended-line"])
+
+    def test_activity_ts_path_rejects_malformed_session_ids(self) -> None:
+        act = self.tmp / "activity.jsonl"
+        self.assertEqual(config.activity_ts_path("agyg-f9dab6ed920e", act), self.tmp / "activity-ts" / "agyg-f9dab6ed920e.ts")
+        self.assertEqual(config.activity_ts_path("agyg-sub2", act), self.tmp / "activity-ts" / "agyg-sub2.ts")
+        self.assertIsNone(config.activity_ts_path("agyg-0bdefeb11eb7c600066300dac22530052e0f141111506c:read_file", act))
+        self.assertIsNone(config.activity_ts_path("../escape", act))
+        self.assertIsNone(config.activity_ts_path("agyg-" + "a" * 40, act))
+        self.assertIsNone(config.activity_ts_path("", act))
+
 
 if __name__ == "__main__":
     unittest.main()

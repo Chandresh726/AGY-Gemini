@@ -182,12 +182,15 @@ def activity_ts_dir() -> Path:
     return activity_path().parent / "activity-ts"
 
 
+_VALID_ACTIVITY_SID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
+
+
 def activity_ts_path(sid: str, activity_file: Path | None = None) -> Path | None:
-    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", (sid or "").strip()).strip("._-")[:120]
-    if not safe_name:
+    cleaned = (sid or "").strip()
+    if not cleaned or ".." in cleaned or not _VALID_ACTIVITY_SID_RE.fullmatch(cleaned):
         return None
     base = activity_file.parent / "activity-ts" if activity_file is not None else activity_ts_dir()
-    return base / f"{safe_name}.ts"
+    return base / f"{cleaned}.ts"
 
 
 def to_model_path(host: str) -> str | None:

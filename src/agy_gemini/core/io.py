@@ -193,7 +193,14 @@ def open_log_file(path: Path | str, limit: int) -> int:
     p = Path(path)
     private_dir(p.parent)
     rotate_log(p, limit)
-    return os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600)
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        # On Windows, CRT O_APPEND does not set FILE_APPEND_DATA on the underlying
+        # Win32 handle, so child processes inheriting fd would overwrite from offset 0.
+        os.lseek(fd, 0, os.SEEK_END)
+    except OSError:
+        pass
+    return fd
 
 
 def read_pid(path: Path | str) -> int:
