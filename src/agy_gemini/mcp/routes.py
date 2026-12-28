@@ -98,12 +98,62 @@ async def usage_endpoint(request: Request) -> Response:
     if not _is_direct_loopback(request):
         return JSONResponse({"error": "direct loopback only"}, status_code=403)
     from agy_gemini.browser import usage
+    from agy_gemini.core import accounts
 
     params = request.query_params
     refresh = str(params.get("refresh") or "").strip().lower() in ("1", "true", "yes")
     ensure_browser = str(params.get("launch") or "").strip().lower() in ("1", "true", "yes")
     provider_id = params.get("providerInstanceId")
     fmt = str(params.get("format") or "t3").strip().lower()
+    raw_acct = str(params.get("account") or "").strip()
+
+    if raw_acct:
+        ctx = accounts.find_account(raw_acct)
+        if ctx is None:
+            return JSONResponse({"error": f"Unknown account: {raw_acct}"}, status_code=404)
+        try:
+            snap = await asyncio.to_thread(
+                usage.fetch_usage,
+                force_refresh=refresh,
+                ensure_running=ensure_browser,
+                allow_stale=not refresh,
+                acct=ctx,
+            )
+        except usage.UsageError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=503)
+        except Exception as exc:
+            return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
+        if fmt == "raw":
+            return JSONResponse(snap.to_dict())
+        return JSONResponse(usage.to_t3_quota_payload(snap, provider_instance_id=provider_id))
+
+    if accounts.is_multi_account():
+        try:
+            results = await asyncio.to_thread(
+                usage.fetch_all_usage,
+                force_refresh=refresh,
+                ensure_running=ensure_browser,
+                allow_stale=not refresh,
+            )
+        except Exception as exc:
+            return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
+        if not any(snap is not None for _ctx, snap, _err in results):
+            errs = "; ".join(f"{ctx.id}: {err}" for ctx, _snap, err in results if err) or "No usage data available."
+            return JSONResponse({"error": errs}, status_code=503)
+        if fmt == "raw":
+            return JSONResponse({
+                "accounts": [
+                    {
+                        "account_id": ctx.id,
+                        "email": ctx.email,
+                        "usage": snap.to_dict() if snap is not None else None,
+                        "error": err,
+                    }
+                    for ctx, snap, err in results
+                ]
+            })
+        return JSONResponse(usage.to_t3_quota_payload_multi(results, provider_instance_id=provider_id))
+
     try:
         snap = await asyncio.to_thread(
             usage.fetch_usage,

@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from agy_gemini.browser import usage
-from agy_gemini.core import config
+from agy_gemini.core import accounts, config
 from agy_gemini.runtime import chats, skills
 
 LocalHandler = Callable[[Any, str], Awaitable[str]]
@@ -89,8 +89,41 @@ def match_local_command(text: str) -> tuple[SlashCommand, str] | None:
 
 
 async def _handle_usage(session: Any, args: str) -> str:
-    tokens = {tok.lower() for tok in args.split() if tok}
-    force_refresh = bool(tokens & {"refresh", "--refresh", "-r", "live", "--live"})
+    raw_tokens = [tok for tok in args.split() if tok]
+    refresh_flags = {"refresh", "--refresh", "-r", "live", "--live"}
+    force_refresh = any(tok.lower() in refresh_flags for tok in raw_tokens)
+    acct_tokens = [tok for tok in raw_tokens if tok.lower() not in refresh_flags]
+    if acct_tokens:
+        target = acct_tokens[0]
+        ctx = accounts.find_account(target)
+        if ctx is None:
+            return f"**Unknown account:** `{target}`"
+        try:
+            snap = await asyncio.to_thread(
+                usage.fetch_usage,
+                force_refresh=force_refresh,
+                ensure_running=force_refresh,
+                allow_stale=not force_refresh,
+                acct=ctx,
+            )
+        except usage.UsageError as exc:
+            return f"**Could not read Gemini usage limits for `{ctx.id}`:** {exc}"
+        except Exception as exc:
+            return f"**Could not read Gemini usage limits for `{ctx.id}`:** {type(exc).__name__}: {exc}"
+        return usage.format_markdown(snap)
+
+    if accounts.is_multi_account():
+        try:
+            results = await asyncio.to_thread(
+                usage.fetch_all_usage,
+                force_refresh=force_refresh,
+                ensure_running=force_refresh,
+                allow_stale=not force_refresh,
+            )
+        except Exception as exc:
+            return f"**Could not read Gemini usage limits:** {type(exc).__name__}: {exc}"
+        return usage.format_markdown_multi(results)
+
     try:
         snap = await asyncio.to_thread(usage.fetch_usage, force_refresh=force_refresh, ensure_running=True)
     except usage.UsageError as exc:
@@ -164,7 +197,7 @@ register(SlashCommand(
     name="usage",
     description="Show current Gemini session and weekly usage limits (local, no AI turn)",
     handler=_handle_usage,
-    input_hint="[refresh]",
+    input_hint="[account] [refresh]",
 ))
 register(SlashCommand(
     name="status",

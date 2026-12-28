@@ -11,7 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from agy_gemini.browser import chrome
-from agy_gemini.core import config, winplat
+from agy_gemini.core import accounts, config, winplat
 
 _MAX_ATTEMPTS = 5
 _DELETE_SESSION = "agyg-chat-delete"
@@ -86,28 +86,39 @@ def requeue_failed() -> int:
             if not url or not chrome.conversation_id(url):
                 continue
             if cid not in q:
-                q[cid] = {
+                item: dict = {
                     "url": chrome.normalize_url(url),
                     "account": str(entry.get("account") or "").strip(),
                     "reason": str(entry.get("reason") or "retry").strip(),
                     "queued_at": now,
                     "attempts": 0,
                 }
+                if (aid := str(entry.get("account_id") or "").strip()):
+                    item["account_id"] = aid
+                q[cid] = item
                 moved += 1
         write_queue(q)
         write_failed({})
     return moved
 
 
-def enqueue_chat(url: str | None, *, account: str = "", reason: str = "") -> bool:
+def enqueue_chat(url: str | None, *, account: str = "", account_id: str = "", reason: str = "") -> bool:
     if not url or not (cid := chrome.conversation_id(url)):
         return False
     with config.file_lock(config.DELETE_QUEUE_FILE.with_suffix(".lock")):
         q = read_queue()
         if cid in q:
             return False
-        q[cid] = {"url": chrome.normalize_url(url), "account": (account or "").strip(),
-                  "reason": (reason or "").strip(), "queued_at": round(time.time(), 1), "attempts": 0}
+        item: dict = {
+            "url": chrome.normalize_url(url),
+            "account": (account or "").strip(),
+            "reason": (reason or "").strip(),
+            "queued_at": round(time.time(), 1),
+            "attempts": 0,
+        }
+        if (aid := (account_id or "").strip()):
+            item["account_id"] = aid
+        q[cid] = item
         write_queue(q)
     return True
 
@@ -116,9 +127,10 @@ def enqueue_session_chats(data: dict | None, *, reason: str = "") -> int:
     if not isinstance(data, dict):
         return 0
     account = str(data.get("chat_account") or "").strip()
+    account_id = str(data.get("chat_account_id") or "").strip()
     urls = [*([] if not (isinstance(data.get("chat"), str) and data["chat"]) else [data["chat"]]),
             *(u for u in (data.get("prior_chats") or ()) if isinstance(u, str) and u)]
-    return sum(1 for u in urls if enqueue_chat(u, account=account, reason=reason))
+    return sum(1 for u in urls if enqueue_chat(u, account=account, account_id=account_id, reason=reason))
 
 
 def _iter_session_files() -> list[Path]:
@@ -138,6 +150,7 @@ def tracked_session_chats() -> list[dict]:
         if not isinstance(data, dict):
             continue
         account = str(data.get("chat_account") or "").strip()
+        account_id = str(data.get("chat_account_id") or "").strip()
         for field, is_prior in (("chat", False), ("prior_chats", True)):
             raw = data.get(field)
             urls = raw if isinstance(raw, list) else ([raw] if isinstance(raw, str) else [])
@@ -146,7 +159,7 @@ def tracked_session_chats() -> list[dict]:
                 if cid and cid not in seen:
                     seen.add(cid)
                     items.append({"cid": cid, "url": chrome.normalize_url(str(u)), "account": account,
-                                  "session_id": fp.stem, "mtime": st.st_mtime, "is_prior": is_prior})
+                                  "account_id": account_id, "session_id": fp.stem, "mtime": st.st_mtime, "is_prior": is_prior})
     return items
 
 
@@ -178,6 +191,7 @@ def enqueue_stale_sessions(
                     continue
                 is_expired = include_all or (st.st_mtime <= cutoff)
                 account = str(data.get("chat_account") or "").strip()
+                account_id = str(data.get("chat_account_id") or "").strip()
                 prior = [str(u) for u in (data.get("prior_chats") or ()) if isinstance(u, str) and u]
                 to_queue, kept_prior = [], []
                 for u in prior:
@@ -192,11 +206,13 @@ def enqueue_stale_sessions(
                 if dry_run:
                     queued += len({chrome.conversation_id(u) for u in to_queue if chrome.conversation_id(u)})
                     continue
-                queued += sum(1 for u in to_queue if enqueue_chat(u, account=account, reason=reason))
+                queued += sum(1 for u in to_queue if enqueue_chat(u, account=account, account_id=account_id, reason=reason))
                 changed = False
                 if clear_chat:
                     data["chat"] = None
                     data["chat_mode"] = ""
+                    if not kept_prior:
+                        data["chat_account_id"] = ""
                     data["chat_turns"] = 0
                     data["chat_est_tokens"] = 0
                     data["chat_tool_calls"] = 0
@@ -234,13 +250,46 @@ def _retry_click(br: chrome.Browser, js: str, tries: int, delay: float, *, sleep
     return False
 
 
-def can_auto_drain() -> bool:
-    """Return True when the browser is quiet enough for background chat deletion."""
-    if config.active_session_ids():
+def _resolve_item_account(item: dict) -> tuple[accounts.AccountContext | None, bool]:
+    """Resolve the target AccountContext for a queued delete item.
+
+    Returns ``(ctx, missing_explicit)``. In single-account mode with no explicit
+    ``account_id``, returns ``(None, False)`` so legacy callers/tests run untouched.
+    """
+    aid = str(item.get("account_id") or "").strip()
+    email = str(item.get("account") or "").strip()
+    if aid:
+        ctx = accounts.find_account(aid)
+        if ctx is None:
+            return None, True
+        return ctx, False
+    if accounts.is_multi_account():
+        if email:
+            ctx = accounts.find_account(email)
+            if ctx is not None:
+                return ctx, False
+        return accounts.resolve_account(None), False
+    return None, False
+
+
+def can_auto_drain(*, acct: accounts.AccountContext | str | None = None) -> bool:
+    """Return True when the target browser is quiet enough for background chat deletion."""
+    ctx = accounts.resolve_account(acct) if acct is not None else None
+    if ctx is None:
+        if config.active_session_ids():
+            return False
+        if chrome.verification_active():
+            return False
+        if chrome.cdp_up() and chrome.open_gemini_tab_count(exclude_warm=True) > config.auto_delete_max_tabs():
+            return False
+        return True
+    if not accounts.is_multi_account() and config.active_session_ids():
         return False
-    if chrome.verification_active():
+    if config.active_tab_targets(account_id=ctx.id):
         return False
-    if chrome.cdp_up() and chrome.open_gemini_tab_count(exclude_warm=True) > config.auto_delete_max_tabs():
+    if chrome.verification_active(acct=ctx):
+        return False
+    if chrome.cdp_up(acct=ctx) and chrome.open_gemini_tab_count(exclude_warm=True, acct=ctx) > config.auto_delete_max_tabs():
         return False
     return True
 
@@ -259,20 +308,33 @@ def _sleep_interruptible(seconds: float, *, abort_fn: Callable[[], bool] | None 
         time.sleep(min(0.5, left))
 
 
-def delete_chat_in_browser(url: str, *, account: str = "") -> tuple[bool, str]:
+def delete_chat_in_browser(
+    url: str,
+    *,
+    account: str = "",
+    acct: accounts.AccountContext | str | None = None,
+) -> tuple[bool, str]:
     target_cid = chrome.conversation_id(url or "")
     if not target_cid:
         return True, "invalid_url"
-    if chrome.verification_active():
+    ctx = accounts.resolve_account(acct) if acct is not None else None
+    is_verifying = (lambda: chrome.verification_active(acct=ctx)) if ctx is not None else chrome.verification_active
+    if is_verifying():
         return False, "verification_required"
-    chrome.ensure_browser()
-    if not chrome.pace_new_tab(abort_fn=chrome.verification_active):
+    if ctx is not None:
+        chrome.ensure_browser(acct=ctx)
+        if not chrome.pace_new_tab(abort_fn=is_verifying, acct=ctx):
+            return False, "verification_required"
+    else:
+        chrome.ensure_browser()
+        if not chrome.pace_new_tab(abort_fn=is_verifying):
+            return False, "verification_required"
+    if is_verifying():
         return False, "verification_required"
-    if chrome.verification_active():
-        return False, "verification_required"
-    br = chrome.Browser(session=_DELETE_SESSION)
+    eff_account = (account or (ctx.email if ctx is not None else "")).strip()
+    br = chrome.Browser(session=_DELETE_SESSION, acct=ctx) if ctx is not None else chrome.Browser(session=_DELETE_SESSION)
     try:
-        br.run("tab", "new", _url_with_account(url, account), timeout=30)
+        br.run("tab", "new", _url_with_account(url, eff_account), timeout=30)
         try:
             br.wait_fn(chrome.EDITOR_READY_JS, 20000)
         except Exception:
@@ -310,7 +372,8 @@ def delete_chat_in_browser(url: str, *, account: str = "") -> tuple[bool, str]:
     except Exception as exc:
         return False, f"error:{exc}"
     finally:
-        for fn in (lambda: br.close(close_target=True), lambda: chrome.close_chat_tabs(url)):
+        close_tabs = (lambda: chrome.close_chat_tabs(url, acct=ctx)) if ctx is not None else (lambda: chrome.close_chat_tabs(url))
+        for fn in (lambda: br.close(close_target=True), close_tabs):
             try:
                 fn()
             except Exception:
@@ -323,12 +386,19 @@ def drain_delete_queue(
     force: bool = False,
     delay: float | None = None,
     on_item: Callable[[str, bool, str], None] | None = None,
+    account_id: str = "",
 ) -> dict[str, int]:
     summary = {"deleted": 0, "already_gone": 0, "failed": 0, "dropped": 0, "remaining": 0, "yielded": 0}
     if not read_queue():
         return summary
     limit = max(1, int(config.auto_delete_max_items() if max_items is None else max_items))
     item_delay = max(0.0, float(config.auto_delete_delay() if delay is None else delay))
+    raw_filter = (account_id or "").strip()
+    if raw_filter:
+        matched_filter = accounts.find_account(raw_filter)
+        filter_aid = matched_filter.id if matched_filter is not None else raw_filter.lower()
+    else:
+        filter_aid = ""
     try:
         lock_ctx = config.file_lock(config.CACHE_DIR / "delete-drain.lock", blocking=False)
         lock_ctx.__enter__()
@@ -337,36 +407,77 @@ def drain_delete_queue(
         return summary
     try:
         processed, attempted = 0, set()
+        blocked_accounts: set[str] = set()
         while processed < limit:
-            if not force and not can_auto_drain():
-                summary["yielded"] = 1
-                break
             with config.file_lock(config.DELETE_QUEUE_FILE.with_suffix(".lock")):
-                candidates = [(k, v) for k, v in read_queue().items() if k not in attempted]
-                if not candidates:
-                    break
-                cid, item = min(candidates, key=lambda kv: float((kv[1] or {}).get("queued_at") or 0))
-            if processed > 0 and item_delay > 0:
-                abort = None if force else (lambda: not can_auto_drain())
-                if not _sleep_interruptible(item_delay, abort_fn=abort):
+                raw_q = read_queue()
+            candidates: list[tuple[str, dict, accounts.AccountContext | None, bool, str]] = []
+            for k, v in raw_q.items():
+                if k in attempted:
+                    continue
+                ctx, missing_explicit = _resolve_item_account(v)
+                acct_key = ctx.id if ctx is not None else (str(v.get("account_id") or "").strip().lower() or "__default__")
+                if filter_aid:
+                    effective_key = accounts.PRIMARY_ACCOUNT_ID if acct_key == "__default__" else acct_key
+                    if effective_key != filter_aid:
+                        continue
+                if acct_key in blocked_accounts:
+                    continue
+                candidates.append((k, v, ctx, missing_explicit, acct_key))
+            if not candidates:
+                break
+            cid, item, ctx, missing_explicit, acct_key = min(
+                candidates, key=lambda tup: float((tup[1] or {}).get("queued_at") or 0)
+            )
+            if missing_explicit:
+                attempted.add(cid)
+                ok, status = False, "account_not_found"
+                if on_item:
+                    on_item(cid, ok, status)
+            else:
+                can_drain_fn = (lambda c=ctx: can_auto_drain(acct=c)) if ctx is not None else can_auto_drain
+                if not force and not can_drain_fn():
                     summary["yielded"] = 1
-                    break
-            attempted.add(cid)
-            try:
-                with config.file_lock(config.CACHE_DIR / "browser-probe.lock", timeout=15):
-                    if not force and not can_auto_drain():
+                    blocked_accounts.add(acct_key)
+                    continue
+                if processed > 0 and item_delay > 0:
+                    abort = None if force else (lambda fn=can_drain_fn: not fn())
+                    if not _sleep_interruptible(item_delay, abort_fn=abort):
                         summary["yielded"] = 1
-                        break
-                    ok, status = delete_chat_in_browser(str(item.get("url") or ""), account=str(item.get("account") or ""))
-            except TimeoutError:
-                summary["yielded"] = 1
-                break
-            processed += 1
-            if on_item:
-                on_item(cid, ok, status)
-            if status == "verification_required":
-                summary["yielded"] = 1
-                break
+                        blocked_accounts.add(acct_key)
+                        continue
+                attempted.add(cid)
+                probe_lock = ctx.lock_path("browser-probe.lock") if ctx is not None else (config.CACHE_DIR / "browser-probe.lock")
+                if ctx is not None:
+                    ctx.cache_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    with config.file_lock(probe_lock, timeout=15):
+                        if not force and not can_drain_fn():
+                            summary["yielded"] = 1
+                            blocked_accounts.add(acct_key)
+                            continue
+                        if ctx is not None:
+                            ok, status = delete_chat_in_browser(
+                                str(item.get("url") or ""),
+                                account=str(item.get("account") or ""),
+                                acct=ctx,
+                            )
+                        else:
+                            ok, status = delete_chat_in_browser(
+                                str(item.get("url") or ""),
+                                account=str(item.get("account") or ""),
+                            )
+                except TimeoutError:
+                    summary["yielded"] = 1
+                    blocked_accounts.add(acct_key)
+                    continue
+                processed += 1
+                if on_item:
+                    on_item(cid, ok, status)
+                if status == "verification_required":
+                    summary["yielded"] = 1
+                    blocked_accounts.add(acct_key)
+                    continue
             with config.file_lock(config.DELETE_QUEUE_FILE.with_suffix(".lock")):
                 q = read_queue()
                 if ok:
@@ -391,7 +502,7 @@ def drain_delete_queue(
                         summary["failed"] += 1
                 write_queue(q)
                 if status == "signed_out":
-                    break
+                    blocked_accounts.add(acct_key)
         summary["remaining"] = pending_count()
         return summary
     finally:
