@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from agy_gemini.core import config, winplat
@@ -47,21 +49,50 @@ def evidence_paths(rec: dict) -> list[str]:
     return out
 
 
-def active_runs() -> dict[str, str]:
-    runs: dict[str, str] = {}
+def write_active_run_marker(marker: Path, cwd: str, account_id: str = "") -> None:
+    """Write an active-run marker recording cwd (line 1) and optional account_id (line 2)."""
+    aid = str(account_id or "").strip().lower()
+    body = f"{cwd}\n{aid}\n" if aid else cwd
+    config.write_private(marker, body, fsync=False)
+
+
+def _scan_active_markers() -> dict[str, tuple[str, str]]:
+    runs: dict[str, tuple[str, str]] = {}
     try:
         entries = list(config.ACTIVE_DIR.glob("*"))
     except OSError:
         return runs
     for f in entries:
+        # Ignore in-flight atomic temp files created by io.write_private().
+        if f.name.startswith(".") or f.name.endswith(".tmp"):
+            continue
         try:
             pid = int(f.name.split("-", 1)[0])
+        except ValueError:
+            continue
+        try:
             if not winplat.pid_alive(pid):
                 raise ProcessLookupError(pid)
-            runs[f.name] = os.path.normpath(f.read_text(encoding="utf-8").strip())
-        except (ValueError, OSError, ProcessLookupError):
-            f.unlink(missing_ok=True)
+            lines = f.read_text(encoding="utf-8").splitlines()
+            cwd = os.path.normpath(lines[0].strip()) if lines and lines[0].strip() else ""
+            acct = lines[1].strip().lower() if len(lines) >= 2 and lines[1].strip() else ""
+            runs[f.name] = (cwd, acct)
+        except ProcessLookupError:
+            with contextlib.suppress(OSError):
+                f.unlink(missing_ok=True)
+        except OSError:
+            # Skip transient Windows sharing/permission errors without deleting a live marker.
+            continue
     return runs
+
+
+def active_runs() -> dict[str, str]:
+    return {k: cwd for k, (cwd, _acct) in _scan_active_markers().items()}
+
+
+def active_run_accounts() -> dict[str, str]:
+    """Return ``{run_key: account_id}`` for all live active runs (empty string if unassigned)."""
+    return {k: acct for k, (_cwd, acct) in _scan_active_markers().items()}
 
 
 def belongs_to(

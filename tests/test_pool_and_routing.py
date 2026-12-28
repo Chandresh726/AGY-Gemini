@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import tempfile
 import unittest
@@ -11,7 +12,7 @@ from unittest import mock
 
 from agy_gemini.browser import usage
 from agy_gemini.core import accounts, config
-from agy_gemini.runtime import commands, pool, runner
+from agy_gemini.runtime import activity, commands, pool, runner
 from agy_gemini.runtime.acp import config_sync
 
 
@@ -72,14 +73,26 @@ class PoolAndRoutingTests(unittest.TestCase):
             p.stop()
         self._tmp.cleanup()
 
-    def _write_usage(self, ctx: accounts.AccountContext, session_pct: int, weekly_pct: int = 10) -> None:
+    def _write_usage(
+        self,
+        ctx: accounts.AccountContext,
+        session_pct: int,
+        weekly_pct: int = 10,
+        resets_at: str = "",
+    ) -> None:
         snap = usage.UsageSnapshot(
             account=ctx.email,
             account_id=ctx.id,
             plan="Pro",
             fetched_at="2026-12-28T00:00:00Z",
             windows=(
-                usage.UsageWindow(id="session", kind="session", label="Current session", used_percent=float(session_pct)),
+                usage.UsageWindow(
+                    id="session",
+                    kind="session",
+                    label="Current session",
+                    used_percent=float(session_pct),
+                    resets_at=resets_at,
+                ),
                 usage.UsageWindow(id="weekly", kind="weekly", label="Weekly limit", used_percent=float(weekly_pct)),
             ),
             source="live",
@@ -288,6 +301,396 @@ class PoolAndRoutingTests(unittest.TestCase):
 
         # 6. prune_idle_browser returns False for unknown account ID instead of raising KeyError
         self.assertFalse(runner.prune_idle_browser("does-not-exist"))
+
+    def test_per_account_concurrency_and_busy_healthy_does_not_spill_to_exhausted(self) -> None:
+        import os
+
+        from agy_gemini.runtime import activity
+
+        accounts.update_account("extra", enabled=False)
+        self._write_usage(self.primary, 10, 10)
+        self._write_usage(self.work, 50, 10)
+        pid = os.getpid()
+
+        # Fill primary to 2/2 active turns; work has 0/2 -> pool slot picks work immediately.
+        activity.write_active_run_marker(config.ACTIVE_DIR / f"{pid}-r1", str(self.root), "primary")
+        activity.write_active_run_marker(config.ACTIVE_DIR / f"{pid}-r2", str(self.root), "primary")
+        self.assertEqual(activity.active_runs()[f"{pid}-r1"], os.path.normpath(str(self.root)))
+        self.assertEqual(activity.active_run_accounts()[f"{pid}-r1"], "primary")
+
+        sess = runner.Session(id="s-conc-1", cwd=str(self.root), mode="chat", model="helium")
+        sess.run_key = f"{pid}-s-conc-1"
+        marker = config.ACTIVE_DIR / sess.run_key
+        sink = _CaptureSink()
+        with mock.patch.object(pool.chrome, "verification_active", return_value=False), \
+             mock.patch.object(config, "max_concurrent_turns", return_value=2):
+            ok, chosen = asyncio.run(
+                runner._acquire_pool_slot(sess, marker, sink, mode="chat", model="helium")
+            )
+        self.assertTrue(ok)
+        self.assertIsNotNone(chosen)
+        self.assertEqual(chosen.id, "work")
+        self.assertEqual(activity.active_run_accounts()[sess.run_key], "work")
+
+        # Now mark primary exhausted (100%) and fill work to 2/2 -> must NOT spill to exhausted primary.
+        self._write_usage(self.primary, 100, 10)
+        activity.write_active_run_marker(config.ACTIVE_DIR / f"{pid}-r3", str(self.root), "work")
+        sess2 = runner.Session(id="s-conc-2", cwd=str(self.root), mode="chat", model="helium")
+        sess2.run_key = f"{pid}-s-conc-2"
+        marker2 = config.ACTIVE_DIR / sess2.run_key
+
+        async def _cancel_on_sleep(_delay: float) -> None:
+            sess2.cancelled = True
+
+        with mock.patch.object(pool.chrome, "verification_active", return_value=False), \
+             mock.patch.object(config, "max_concurrent_turns", return_value=2), \
+             mock.patch.object(runner.asyncio, "sleep", side_effect=_cancel_on_sleep):
+            ok2, chosen2 = asyncio.run(
+                runner._acquire_pool_slot(sess2, marker2, sink, mode="chat", model="helium")
+            )
+        self.assertFalse(ok2)
+        self.assertIsNone(chosen2)
+        self.assertFalse(marker2.exists())
+
+    def test_proactive_rollover_on_disabled_or_cooldown_resumed_account(self) -> None:
+        self._write_usage(self.primary, 100, 10)
+        self._write_usage(self.work, 10, 10)
+        accounts.update_account("extra", enabled=False)
+        pool.mark_account_cooldown("primary", reason="usage_limit", seconds=3600, model="helium")
+
+        sess = runner.Session(
+            id="s-proactive-1",
+            cwd=str(self.root),
+            mode="chat",
+            model="helium",
+            started=True,
+            chat="https://gemini.google.com/app/deadbeef12345678",
+            chat_mode="chat",
+            chat_account="primary@example.com",
+            chat_account_id="primary",
+        )
+        sink = _CaptureSink()
+        calls: list[tuple[str, str | None]] = []
+
+        async def fake_run(session, argv, start, text, window, sink_arg, **kw):
+            calls.append((kw.get("account_id", ""), kw.get("resume")))
+            await sink_arg.answer("ok from work", None)
+            return "end_turn", 0, [], "ok from work"
+
+        with mock.patch.object(pool.chrome, "verification_active", return_value=False), \
+             mock.patch.object(runner, "_run", side_effect=fake_run), \
+             mock.patch.object(runner, "_post_turn_housekeeping", new=mock.AsyncMock()), \
+             mock.patch.object(config, "auto_compact_enabled", return_value=False):
+            status = asyncio.run(runner.run_turn(sess, "continue", sink, persistent_chat=True))
+
+        self.assertEqual(status, "end_turn")
+        self.assertEqual(calls, [("work", None)])
+        self.assertEqual(sink.failures, [])
+        self.assertTrue(any("rolling over to 'work'" in p for p in sink.progress_lines))
+
+    def test_reset_aware_cooldown_and_earliest_pool_reset(self) -> None:
+        import datetime
+
+        from agy_gemini.runtime.acp import sink as acp_sink
+
+        accounts.update_account("extra", enabled=False)
+        now = datetime.datetime.now(datetime.UTC).replace(microsecond=0)
+        t_early_dt = now + datetime.timedelta(minutes=30)
+        t_late_dt = now + datetime.timedelta(hours=2)
+        t_early = t_early_dt.timestamp()
+        t_late = t_late_dt.timestamp()
+
+        pool.mark_account_cooldown("primary", reason="usage_limit", until=t_late)
+        pool.mark_account_cooldown("work", reason="usage_limit", until=t_early)
+
+        earliest = pool.earliest_pool_reset_iso(now=now)
+        self.assertEqual(earliest, t_early_dt.isoformat().replace("+00:00", "Z"))
+
+        # _parse_reset_until extracts future reset time from bridge error line
+        ref_now = datetime.datetime(2026, 12, 28, 12, 0, 0, tzinfo=datetime.UTC)
+        parsed_until = runner._parse_reset_until(
+            ["[agy-gemini 17:30:00] error: Limit resets 28 Dec, 7:38 pm"],
+            now=ref_now.timestamp(),
+        )
+        self.assertIsNotNone(parsed_until)
+        assert parsed_until is not None
+        self.assertGreater(parsed_until, ref_now.timestamp() + 60.0)
+
+        # _parse_reset_until must NEVER match the [agy-gemini HH:MM:SS] log prefix
+        self.assertIsNone(
+            runner._parse_reset_until(
+                ["[agy-gemini 17:30:00] error: You've reached your usage limit"],
+                now=ref_now.timestamp(),
+            )
+        )
+        self.assertIsNone(
+            runner._parse_reset_until(
+                ["[agy-gemini 17:30:00] closing tab cleanly"],
+                now=ref_now.timestamp(),
+            )
+        )
+
+        # earliest_pool_reset_iso must not let a short 600s cooldown mask a longer spent usage.json window
+        future_6h = (now + datetime.timedelta(hours=6)).replace(microsecond=0)
+        usage._write_cache(
+            usage.UsageSnapshot(
+                account=self.primary.email,
+                account_id=self.primary.id,
+                plan="Pro",
+                fetched_at=now.isoformat().replace("+00:00", "Z"),
+                windows=(
+                    usage.UsageWindow(
+                        id="session",
+                        kind="session",
+                        label="Current usage",
+                        used_percent=100.0,
+                        resets_at=future_6h.isoformat().replace("+00:00", "Z"),
+                    ),
+                ),
+                source="live",
+            ),
+            acct=self.primary,
+        )
+        pool.mark_account_cooldown("primary", reason="usage_limit", seconds=600)
+        pool.mark_account_cooldown("work", reason="usage_limit", until=(now + datetime.timedelta(hours=8)).timestamp())
+        self.assertEqual(pool.earliest_pool_reset_iso(now=now), future_6h.isoformat().replace("+00:00", "Z"))
+
+        # ACPSink.failed prefers earliest pool reset for unpinned sessions, keeps own reset for pinned sessions
+        s = acp_sink.ACPSink("sid-1")
+        with mock.patch.object(acp_sink, "_parse_quota_reset_from_message", return_value="2026-12-28T14:00:00Z"), \
+             mock.patch.object(pool, "earliest_pool_reset_iso", return_value="2026-12-28T12:30:00Z"):
+            asyncio.run(s.failed(runner.USAGE_LIMIT_EXIT, "usage limit", ["error: Limit resets 28 Dec, 7:30 pm"], ""))
+        self.assertEqual(s.error_code, acp_sink.ACP_QUOTA_EXCEEDED)
+        self.assertEqual(s.error_data, {"resetsAt": "2026-12-28T12:30:00Z"})
+
+        pinned_sess = runner.Session(id="sid-pinned", cwd=str(self.root), account="primary@example.com")
+        fake_srv = mock.Mock(sessions={"sid-pinned": pinned_sess})
+        s_pinned = acp_sink.ACPSink("sid-pinned", server=fake_srv)
+        with mock.patch.object(acp_sink, "_parse_quota_reset_from_message", return_value="2026-12-28T14:00:00Z"), \
+             mock.patch.object(pool, "earliest_pool_reset_iso", return_value="2026-12-28T12:30:00Z"):
+            asyncio.run(s_pinned.failed(runner.USAGE_LIMIT_EXIT, "usage limit", ["error: Limit resets 28 Dec, 7:30 pm"], ""))
+        self.assertEqual(s_pinned.error_data, {"resetsAt": "2026-12-28T14:00:00Z"})
+
+    def test_proactive_rollover_guards_same_account_and_compaction_fails_clean_when_no_fallback(self) -> None:
+        from agy_gemini.runtime import compaction
+
+        accounts.update_account("extra", enabled=False)
+        self._write_usage(self.primary, 100, 10)
+        self._write_usage(self.work, 10, 10)
+
+        # 1. If the other healthy account disappears before _acquire_pool_slot, do NOT wipe/roll over onto resumed_id.
+        sess = runner.Session(
+            id="s-guard-1",
+            cwd=str(self.root),
+            mode="chat",
+            model="helium",
+            started=True,
+            chat="https://gemini.google.com/app/1234567890abcdef",
+            chat_mode="chat",
+            chat_account="primary@example.com",
+            chat_account_id="primary",
+        )
+        sink = _CaptureSink()
+        seen_resumes: list[str | None] = []
+
+        async def fake_run_keep(session, argv, start, text, window, sink_arg, **kw):
+            seen_resumes.append(kw.get("resume"))
+            await sink_arg.answer("kept", session.chat)
+            return "end_turn", 0, [], "kept"
+
+        with mock.patch.object(pool.chrome, "verification_active", return_value=False), \
+             mock.patch.object(runner, "_acquire_pool_slot", new=mock.AsyncMock(return_value=(True, self.primary))), \
+             mock.patch.object(runner, "_run", side_effect=fake_run_keep), \
+             mock.patch.object(runner, "_post_turn_housekeeping", new=mock.AsyncMock()):
+            status = asyncio.run(runner.run_turn(sess, "keep chat", sink, persistent_chat=True))
+        self.assertEqual(status, "end_turn")
+        self.assertEqual(seen_resumes, ["https://gemini.google.com/app/1234567890abcdef"])
+        self.assertFalse(any("rolling over" in p for p in sink.progress_lines))
+
+        # 2. Tier 1 compaction failure with NO fallback account fails cleanly without spawning Tier 2 on primary.
+        pool.mark_account_cooldown("work", reason="verification", seconds=600)
+        cmp_calls: list[str] = []
+
+        async def fake_cmp_run(session, argv, start, text, window, sink_arg, **kw):
+            cmp_calls.append(kw.get("account_id", ""))
+            return "end_turn", runner.USAGE_LIMIT_EXIT, ["error: Limit resets 28 Dec, 7:38 pm"], ""
+
+        with mock.patch.object(pool.chrome, "verification_active", return_value=False):
+            outcome, _ = asyncio.run(
+                compaction.run_compaction(
+                    sess,
+                    sink,
+                    reason="manual",
+                    force=True,
+                    allow_in_place=True,
+                    allow_fallback=True,
+                    active_qids_fn=lambda _s: ["q1", "q2", "q3"],
+                    uncompacted_qids_fn=lambda _s, **_kw: ["q1", "q2", "q3"],
+                    activity_offset_fn=lambda: 0,
+                    build_argv_fn=lambda _s, _w, _t, **kw: ["bridge", kw.get("account_id", "")],
+                    run_turn_fn=fake_cmp_run,
+                )
+            )
+        self.assertEqual(outcome, "failed")
+        self.assertEqual(cmp_calls, ["primary"])
+
+    def test_compaction_tier1_uses_bound_account_and_falls_back_on_usage_limit(self) -> None:
+        from agy_gemini.runtime import compaction
+
+        accounts.update_account("extra", enabled=False)
+        self._write_usage(self.primary, 100, 10)
+        self._write_usage(self.work, 10, 10)
+
+        sess = runner.Session(
+            id="s-cmp-1",
+            cwd=str(self.root),
+            mode="chat",
+            model="helium",
+            started=True,
+            chat="https://gemini.google.com/app/aaaa111122223333",
+            chat_mode="chat",
+            chat_account="primary@example.com",
+            chat_account_id="primary",
+        )
+        sink = _CaptureSink()
+        run_accts: list[str] = []
+
+        def fake_build_argv(session, window, timeout_s, **kw):
+            return ["bridge", kw.get("account_id", "")]
+
+        async def fake_run(session, argv, start, text, window, sink_arg, **kw):
+            aid = kw.get("account_id", "")
+            run_accts.append(aid)
+            if len(run_accts) == 1:
+                return "end_turn", runner.USAGE_LIMIT_EXIT, ["error: usage limit"], ""
+            return (
+                "end_turn",
+                0,
+                [],
+                "<summary>\n## Goal\nSummary text covering completed multi-account failover verification and next steps.\n</summary>",
+            )
+
+        with mock.patch.object(pool.chrome, "verification_active", return_value=False):
+            outcome, summary = asyncio.run(
+                compaction.run_compaction(
+                    sess,
+                    sink,
+                    reason="manual",
+                    force=True,
+                    allow_in_place=True,
+                    allow_fallback=True,
+                    active_qids_fn=lambda _s: ["q1", "q2", "q3"],
+                    uncompacted_qids_fn=lambda _s, **_kw: ["q1", "q2", "q3"],
+                    activity_offset_fn=lambda: 0,
+                    build_argv_fn=fake_build_argv,
+                    run_turn_fn=fake_run,
+                )
+            )
+        self.assertEqual(outcome, "compacted")
+        self.assertIn("Summary text", summary)
+        self.assertEqual(run_accts, ["primary", "work"])
+        self.assertIsNotNone(pool.get_account_cooldown("primary"))
+
+    def test_compaction_tier2_excludes_own_run_key_and_fails_cleanly_when_no_eligible_account(self) -> None:
+        import os
+
+        from agy_gemini.runtime import compaction
+
+        accounts.update_account("extra", enabled=False)
+        self._write_usage(self.primary, 10, 10)
+        self._write_usage(self.work, 10, 10)
+
+        pid = os.getpid()
+        sess = runner.Session(
+            id="s-cmp-2",
+            cwd=str(self.root),
+            mode="chat",
+            model="helium",
+            started=True,
+            account="work",
+        )
+        sess.run_key = f"{pid}-rk-cmp-own"
+        # Hold this session's own concurrency slot on work with max_concurrent_turns=1.
+        activity.write_active_run_marker(config.ACTIVE_DIR / sess.run_key, str(self.root), "work")
+        sink = _CaptureSink()
+        run_accts: list[str] = []
+
+        def fake_build_argv(session, window, timeout_s, **kw):
+            return ["bridge", kw.get("account_id", "")]
+
+        async def fake_run(session, argv, start, text, window, sink_arg, **kw):
+            run_accts.append(kw.get("account_id", ""))
+            return (
+                "end_turn",
+                0,
+                [],
+                "<summary>\n## Goal\nSummary text from pinned account while holding own slot.\n</summary>",
+            )
+
+        with (
+            mock.patch.object(pool.chrome, "verification_active", return_value=False),
+            mock.patch.object(config, "max_concurrent_turns", return_value=1),
+        ):
+            outcome, _summary = asyncio.run(
+                compaction.run_compaction(
+                    sess,
+                    sink,
+                    reason="account_failover",
+                    force=True,
+                    allow_in_place=False,
+                    allow_fallback=True,
+                    active_qids_fn=lambda _s: ["q1", "q2", "q3"],
+                    uncompacted_qids_fn=lambda _s, **_kw: ["q1", "q2", "q3"],
+                    activity_offset_fn=lambda: 0,
+                    build_argv_fn=fake_build_argv,
+                    run_turn_fn=fake_run,
+                )
+            )
+        self.assertEqual(outcome, "compacted")
+        self.assertEqual(run_accts, ["work"])
+
+        # Now fill work's slot with another run: pinned Tier 2 must fail cleanly instead of falling back to c_acct_id="".
+        activity.write_active_run_marker(config.ACTIVE_DIR / f"{pid}-rk-other", str(self.root), "work")
+        run_accts.clear()
+        with (
+            mock.patch.object(pool.chrome, "verification_active", return_value=False),
+            mock.patch.object(config, "max_concurrent_turns", return_value=1),
+        ):
+            outcome2, _summary2 = asyncio.run(
+                compaction.run_compaction(
+                    sess,
+                    sink,
+                    reason="account_failover",
+                    force=True,
+                    allow_in_place=False,
+                    allow_fallback=True,
+                    active_qids_fn=lambda _s: ["q1", "q2", "q3"],
+                    uncompacted_qids_fn=lambda _s, **_kw: ["q1", "q2", "q3"],
+                    activity_offset_fn=lambda: 0,
+                    build_argv_fn=fake_build_argv,
+                    run_turn_fn=fake_run,
+                )
+            )
+        self.assertEqual(outcome2, "failed")
+        self.assertEqual(run_accts, [])
+
+    def test_earliest_pool_reset_respects_longer_cooldown_over_shorter_usage_window(self) -> None:
+        accounts.update_account("extra", enabled=False)
+        now = datetime.datetime.now(datetime.UTC).replace(microsecond=0)
+        t_1h = (now + datetime.timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+        t_2h = (now + datetime.timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+        t_3h_ts = (now + datetime.timedelta(hours=3)).timestamp()
+        # primary has a 1h spent window in usage.json, but a 3h usage_limit cooldown.
+        # work has a 2h spent window in usage.json.
+        # Earliest reset across enabled accounts should be work's 2h window, not primary's 1h window.
+        self._write_usage(self.primary, 100, 10, resets_at=t_1h)
+        self._write_usage(self.work, 100, 10, resets_at=t_2h)
+        pool.mark_account_cooldown(
+            "primary",
+            reason="usage_limit",
+            until=t_3h_ts,
+        )
+        self.assertEqual(pool.earliest_pool_reset_iso(now=now), t_2h)
 
 
 if __name__ == "__main__":

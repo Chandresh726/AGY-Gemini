@@ -272,11 +272,20 @@ class ACPSink(Sink):
         srv = self._get_server()
         self.error_data = None
         if code == runner.USAGE_LIMIT_EXIT:
+            from agy_gemini.core import accounts
+            from agy_gemini.runtime import pool
+
             messages = (_BRIDGE_LOG_RE.sub("", line, count=1) for line in reversed(stderr_tail))
             self.error_message = next((line.removeprefix("error: ") for line in messages if line.startswith("error: ")), hint)
             self.error_code = ACP_QUOTA_EXCEEDED
             # Fast-path message parsing only here so we never hold turn.lock during CDP fetches.
             resets_at = _parse_quota_reset_from_message(self.error_message)
+            sess = srv.sessions.get(self.sid) if hasattr(srv, "sessions") else None
+            pinned = bool(sess is not None and (sess.account or "").strip())
+            if not pinned and accounts.is_multi_account():
+                pool_reset = pool.earliest_pool_reset_iso()
+                if pool_reset and (not resets_at or pool_reset < resets_at):
+                    resets_at = pool_reset
             if resets_at:
                 self.error_data = {"resetsAt": resets_at}
         elif code == runner.GOOGLE_VERIFICATION_EXIT:

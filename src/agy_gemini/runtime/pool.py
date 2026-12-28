@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import json
 import time
 from pathlib import Path
 
 from agy_gemini.browser import chrome, usage
 from agy_gemini.core import accounts, config
+from agy_gemini.runtime import activity
 
 DEFAULT_USAGE_COOLDOWN_S = 600.0
 DEFAULT_VERIFY_COOLDOWN_S = 900.0
@@ -44,23 +46,28 @@ def mark_account_cooldown(
     *,
     reason: str = "usage_limit",
     seconds: float | None = None,
+    until: float | None = None,
     model: str = "",
 ) -> None:
     """Record a temporary cooldown for ``account_id`` (e.g. after quota limit or verification)."""
     aid = str(account_id or "").strip().lower()
     if not aid:
         return
-    dur = (
-        float(seconds)
-        if seconds is not None
-        else (DEFAULT_VERIFY_COOLDOWN_S if reason == "verification" else DEFAULT_USAGE_COOLDOWN_S)
-    )
-    until = round(time.time() + max(0.0, dur), 1)
+    now = time.time()
+    if until is not None and float(until) > now:
+        deadline = round(float(until), 1)
+    else:
+        dur = (
+            float(seconds)
+            if seconds is not None
+            else (DEFAULT_VERIFY_COOLDOWN_S if reason == "verification" else DEFAULT_USAGE_COOLDOWN_S)
+        )
+        deadline = round(now + max(0.0, dur), 1)
     try:
         with config.file_lock(_pool_lock_path()):
             st = _read_state()
             st["cooldowns"][aid] = {
-                "until": until,
+                "until": deadline,
                 "reason": str(reason or "cooldown"),
                 "model": str(model or "").strip().lower(),
             }
@@ -111,6 +118,56 @@ def get_account_cooldown(account_id: str, *, now: float | None = None) -> dict |
     return entry
 
 
+def earliest_pool_reset_iso(*, now: datetime.datetime | None = None) -> str | None:
+    """Return the earliest future UTC ISO-8601 reset timestamp across enabled accounts.
+
+    When all enabled accounts are exhausted, the pool unblocks as soon as the *first*
+    enabled account resets, so reporting the minimum future reset avoids over-blocking
+    upstream schedulers (e.g. T3 Code DelegateLaunches).
+    """
+    ref_utc = now if now is not None else datetime.datetime.now(datetime.UTC)
+    if ref_utc.tzinfo is None:
+        ref_utc = ref_utc.replace(tzinfo=datetime.UTC)
+    ref_ts = ref_utc.timestamp()
+    st = _read_state()
+    cooldowns = st["cooldowns"]
+    candidates: list[float] = []
+
+    for ctx in accounts.enabled_accounts():
+        acct_reset: float | None = None
+        try:
+            snap = usage._read_cache(acct=ctx)
+        except Exception:
+            snap = None
+        if snap is not None:
+            spent_resets: list[float] = []
+            for win in snap.windows:
+                if win.used_percent is None or win.used_percent < 100.0 or not win.resets_at:
+                    continue
+                try:
+                    raw = win.resets_at.strip()
+                    dt = datetime.datetime.fromisoformat(raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw)
+                    if dt.tzinfo is not None and dt.timestamp() > ref_ts:
+                        spent_resets.append(dt.timestamp())
+                except ValueError:
+                    continue
+            if spent_resets:
+                # For a single account, it unblocks when its latest spent window resets.
+                acct_reset = max(spent_resets)
+        cd = cooldowns.get(ctx.id) if isinstance(cooldowns.get(ctx.id), dict) else None
+        if cd is not None and str(cd.get("reason") or "") == "usage_limit":
+            cd_until = float(cd.get("until") or 0.0)
+            if cd_until > ref_ts:
+                acct_reset = max(acct_reset, cd_until) if acct_reset is not None else cd_until
+        if acct_reset is not None:
+            candidates.append(acct_reset)
+
+    if not candidates:
+        return None
+    earliest_dt = datetime.datetime.fromtimestamp(min(candidates), tz=datetime.UTC).replace(microsecond=0)
+    return earliest_dt.isoformat().replace("+00:00", "Z")
+
+
 @dataclasses.dataclass(frozen=True)
 class AccountHealth:
     ctx: accounts.AccountContext
@@ -157,12 +214,26 @@ def effective_strategy() -> str:
     return accounts.registry_strategy()
 
 
+def _run_counts_by_account(*, exclude_run_key: str = "") -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for rk, aid in activity.active_run_accounts().items():
+        if exclude_run_key and rk == exclude_run_key:
+            continue
+        key = str(aid or "").strip().lower()
+        if not key:
+            continue
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
 def inspect_pool(
     *,
     mode: str = "chat",
     model: str = "auto",
     exclude_ids: set[str] | None = None,
     now: float | None = None,
+    active_counts: dict[str, int] | None = None,
+    exclude_run_key: str = "",
 ) -> list[AccountHealth]:
     """Inspect all enabled accounts and compute health/eligibility for ``(mode, model)``."""
     cur_now = time.time() if now is None else float(now)
@@ -170,11 +241,17 @@ def inspect_pool(
     st = _read_state()
     cooldowns = st["cooldowns"]
     norm_model = config.normalize_model_id(model, mode=mode) if model else "auto"
+    run_counts = (
+        dict(active_counts)
+        if active_counts is not None
+        else _run_counts_by_account(exclude_run_key=exclude_run_key)
+    )
 
     out: list[AccountHealth] = []
     for ctx in accounts.enabled_accounts():
         aid = ctx.id
-        active_tabs = len(config.active_tab_targets(account_id=aid))
+        tab_count = len(config.active_tab_targets(account_id=aid, exclude_run_key=exclude_run_key))
+        active_tabs = max(tab_count, int(run_counts.get(aid, 0) or 0))
         try:
             verifying = bool(chrome.verification_active(acct=ctx))
         except Exception:
@@ -243,6 +320,34 @@ def _pick_round_robin(candidates: list[AccountHealth]) -> AccountHealth:
         return ordered[0]
 
 
+def has_candidate(
+    *,
+    mode: str = "chat",
+    model: str = "auto",
+    exclude_ids: set[str] | None = None,
+    explicit_account: str = "",
+) -> bool:
+    """Return True if at least one enabled account can serve ``(mode, model)`` ignoring concurrency."""
+    excluded = {str(x or "").strip().lower() for x in (exclude_ids or set()) if x}
+    explicit = str(explicit_account or "").strip()
+    if explicit:
+        ctx = accounts.find_account(explicit)
+        return ctx is not None and ctx.enabled and ctx.id not in excluded
+    if not accounts.is_multi_account():
+        ctx = accounts.resolve_account(None)
+        return ctx.id not in excluded
+    health = inspect_pool(mode=mode, model=model, exclude_ids=excluded)
+    if any(h.eligible for h in health):
+        return True
+    return any(
+        h.ctx.id not in excluded
+        and not h.verification_active
+        and h.cooldown_reason != "verification"
+        and h.supports_request
+        for h in health
+    )
+
+
 def select_account(
     *,
     mode: str = "chat",
@@ -250,14 +355,32 @@ def select_account(
     exclude_ids: set[str] | None = None,
     strategy: str | None = None,
     explicit_account: str = "",
+    max_active: int = 0,
+    use_account_limits: bool = False,
+    active_counts: dict[str, int] | None = None,
+    exclude_run_key: str = "",
 ) -> accounts.AccountContext | None:
     """Select the best enabled account for a new Gemini chat turn."""
     excluded = {str(x or "").strip().lower() for x in (exclude_ids or set()) if x}
     explicit = str(explicit_account or "").strip()
+
+    def _slot_limit(ctx: accounts.AccountContext) -> int:
+        return ctx.effective_max_concurrent() if use_account_limits else max_active
+
     if explicit:
         ctx = accounts.find_account(explicit)
         if ctx is None or not ctx.enabled or ctx.id in excluded:
             return None
+        lim = _slot_limit(ctx)
+        if lim > 0:
+            run_counts = (
+                dict(active_counts)
+                if active_counts is not None
+                else _run_counts_by_account(exclude_run_key=exclude_run_key)
+            )
+            tab_count = len(config.active_tab_targets(account_id=ctx.id, exclude_run_key=exclude_run_key))
+            if max(tab_count, int(run_counts.get(ctx.id, 0) or 0)) >= lim:
+                return None
         touch_account_used(ctx.id)
         return ctx
 
@@ -267,21 +390,35 @@ def select_account(
             return None
         return ctx
 
-    pool = inspect_pool(mode=mode, model=model, exclude_ids=excluded)
+    pool = inspect_pool(
+        mode=mode,
+        model=model,
+        exclude_ids=excluded,
+        active_counts=active_counts,
+        exclude_run_key=exclude_run_key,
+    )
     if not pool:
         return None
 
-    candidates = [h for h in pool if h.eligible]
-    if not candidates:
+    def _has_slot(h: AccountHealth) -> bool:
+        lim = _slot_limit(h.ctx)
+        return lim <= 0 or h.active_tabs < lim
+
+    eligible = [h for h in pool if h.eligible]
+    if eligible:
+        # When healthy accounts exist, respect per-account concurrency rather than spilling onto exhausted accounts.
+        candidates = [h for h in eligible if _has_slot(h)]
+    else:
         # Soft fallback: allow accounts with stale 100% cached usage or expiring usage-limit cooldowns,
         # while still excluding explicitly excluded accounts, active/cooldown verification, and unsupported models.
-        candidates = [
+        soft = [
             h for h in pool
             if h.ctx.id not in excluded
             and not h.verification_active
             and h.cooldown_reason != "verification"
             and h.supports_request
         ]
+        candidates = [h for h in soft if _has_slot(h)]
     if not candidates:
         return None
 

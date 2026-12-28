@@ -610,20 +610,41 @@ async def run_compaction(
         return None
 
     try:
+        from agy_gemini.core import accounts as _accounts
+
+        t1_failed_acct_id = ""
         # Tier 1: Healthy in-place compaction on the live Gemini conversation.
         if allow_in_place and session.chat and session.chat_account and session.started:
             attempted = True
             await _emit_start()
+            t1_acct_id = str(session.chat_account_id or "").strip().lower()
+            t1_acct_email = str(session.chat_account or "").strip()
+            if _accounts.is_multi_account() and not t1_acct_id and t1_acct_email:
+                matched = _accounts.find_account(t1_acct_email)
+                if matched is not None:
+                    t1_acct_id = matched.id
             in_place_prompt = build_in_place_prompt(focus=focus)
-            in_place_argv = build_argv_fn(
-                session,
-                window,
-                timeout_s,
-                persistent_chat=True,
-                resume=session.chat,
-                mode_override=(session.chat_mode or session.mode),
-                skip_model=True,
-            )
+            t1_argv_kw: dict = {
+                "persistent_chat": True,
+                "resume": session.chat,
+                "mode_override": (session.chat_mode or session.mode),
+                "skip_model": True,
+            }
+            if t1_acct_id:
+                t1_argv_kw["account_id"] = t1_acct_id
+                t1_argv_kw["account_email"] = t1_acct_email
+            in_place_argv = build_argv_fn(session, window, timeout_s, **t1_argv_kw)
+            t1_run_kw: dict = {
+                "persistent_chat": True,
+                "resume": session.chat,
+                "skip_history": True,
+                "defer_failure": True,
+                "defer_housekeeping": defer_housekeeping,
+                "skip_local_health": skip_local_health,
+                "internal": True,
+            }
+            if t1_acct_id:
+                t1_run_kw["account_id"] = t1_acct_id
             status, code, _err, raw = await run_turn_fn(
                 session,
                 in_place_argv,
@@ -631,20 +652,33 @@ async def run_compaction(
                 in_place_prompt,
                 window,
                 quiet,
-                persistent_chat=True,
-                resume=session.chat,
-                skip_history=True,
-                defer_failure=True,
-                defer_housekeeping=defer_housekeeping,
-                skip_local_health=skip_local_health,
-                internal=True,
+                **t1_run_kw,
             )
-            if (result := await _finalize_attempt(1, status, code, raw)) is not None:
-                return result
-            if not allow_fallback:
-                record_compact_failure(session)
-                await _emit_end("failed", error="Compaction did not return a valid summary.")
-                return "failed", ""
+            if (
+                status != "cancelled"
+                and code in (usage_limit_exit, google_verification_exit)
+                and allow_fallback
+                and _accounts.is_multi_account()
+                and t1_acct_id
+            ):
+                from agy_gemini.runtime import pool as _pool
+                from agy_gemini.runtime import runner as _runner
+
+                reset_until = _runner._parse_reset_until(_err) if code == usage_limit_exit else None
+                _pool.mark_account_cooldown(
+                    t1_acct_id,
+                    reason="usage_limit" if code == usage_limit_exit else "verification",
+                    until=reset_until,
+                    model=session.model if code == usage_limit_exit else "",
+                )
+                t1_failed_acct_id = t1_acct_id
+            else:
+                if (result := await _finalize_attempt(1, status, code, raw)) is not None:
+                    return result
+                if not allow_fallback:
+                    record_compact_failure(session)
+                    await _emit_end("failed", error="Compaction did not return a valid summary.")
+                    return "failed", ""
 
         # Tier 2: Dead-chat / fallback compactor in a fresh auto-chat thread.
         if allow_fallback:
@@ -677,18 +711,23 @@ async def run_compaction(
                 focus=focus,
             )
             c_acct_id, c_acct_email = "", ""
-            from agy_gemini.core import accounts as _accounts
-
             if _accounts.is_multi_account():
                 from agy_gemini.runtime import pool as _pool
 
                 chosen = _pool.select_account(
                     mode=c_mode,
                     model=c_model,
+                    exclude_ids={t1_failed_acct_id} if t1_failed_acct_id else None,
                     explicit_account=session.account or "",
+                    use_account_limits=True,
+                    exclude_run_key=session.run_key or "",
                 )
                 if chosen is not None:
                     c_acct_id, c_acct_email = chosen.id, chosen.email
+                else:
+                    # Do not fall back to the default/primary account when no enabled account is eligible.
+                    await _emit_end("failed", error="No healthy fallback account available for compaction.")
+                    return "failed", ""
             argv_kwargs: dict = {
                 "persistent_chat": False,
                 "resume": None,

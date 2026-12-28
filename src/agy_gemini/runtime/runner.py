@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import os
 import re
@@ -10,7 +11,7 @@ import threading
 import time
 from pathlib import Path
 
-from agy_gemini.browser import chrome
+from agy_gemini.browser import chrome, usage
 from agy_gemini.core import accounts, config, winplat
 from agy_gemini.runtime import activity, chats, compaction, pool, skills
 from agy_gemini.runtime.activity import (  # noqa: F401
@@ -378,19 +379,73 @@ async def _post_turn_housekeeping(
         config.debug(f"post-turn housekeeping: {exc}")
 
 
-async def _acquire_concurrency_slot(session: Session, marker: Path, sink: Sink) -> bool:
-    limit = config.max_concurrent_turns()
+_BRIDGE_LOG_PREFIX_RE = re.compile(r"^\[agy-gemini \d{2}:\d{2}:\d{2}\]\s*")
+
+
+def _parse_reset_until(err_tail: list[str], *, now: float | None = None) -> float | None:
+    """Extract a future reset epoch timestamp from bridge stderr lines, if present."""
+    ref_ts = time.time() if now is None else float(now)
+    ref_dt = datetime.datetime.fromtimestamp(ref_ts, tz=datetime.UTC).astimezone()
+    for raw_line in reversed(err_tail):
+        # Strip the `[agy-gemini HH:MM:SS] ` log prefix so parse_reset_time() never mistakes it for a reset clock.
+        body = _BRIDGE_LOG_PREFIX_RE.sub("", raw_line, count=1).strip()
+        if not body:
+            continue
+        low = body.lower()
+        if not (low.startswith("error:") or "reset" in low):
+            continue
+        msg = body.removeprefix("error:").strip() if low.startswith("error:") else body
+        if "reset" not in msg.lower():
+            continue
+        iso = usage.parse_reset_time(msg, now=ref_dt)
+        if not iso:
+            continue
+        try:
+            dt = datetime.datetime.fromisoformat(iso[:-1] + "+00:00" if iso.endswith(("Z", "z")) else iso)
+        except ValueError:
+            continue
+        if dt.tzinfo is None:
+            continue
+        target = dt.timestamp()
+        if target > ref_ts:
+            # Clamp to [60s, 7d] to guard against clock/parse anomalies.
+            return max(ref_ts + 60.0, min(target, ref_ts + 7 * 86400.0))
+    return None
+
+
+def _effective_slot_limit(account_id: str = "") -> int:
+    aid = str(account_id or "").strip().lower()
+    if aid:
+        acct = accounts.find_account(aid)
+        if acct is not None:
+            return acct.effective_max_concurrent()
+    return config.max_concurrent_turns()
+
+
+async def _acquire_concurrency_slot(
+    session: Session,
+    marker: Path,
+    sink: Sink,
+    *,
+    account_id: str = "",
+) -> bool:
+    aid = str(account_id or "").strip().lower()
+    limit = _effective_slot_limit(aid)
     notified = False
 
     def _try_acquire() -> tuple[bool, int]:
         with config.file_lock(config.CACHE_DIR / "browser-tabs.lock"):
             if limit <= 0:
-                config.write_private(marker, session.cwd, fsync=False)
+                activity.write_active_run_marker(marker, session.cwd, aid)
                 return True, 0
-            others = {k: v for k, v in active_runs().items() if k != session.run_key}
-            count = len(others)
+            if aid:
+                run_accts = activity.active_run_accounts()
+                count = sum(1 for k, v in run_accts.items() if k != session.run_key and v == aid)
+            else:
+                others = {k: v for k, v in active_runs().items() if k != session.run_key}
+                count = len(others)
             if count < limit:
-                config.write_private(marker, session.cwd, fsync=False)
+                activity.write_active_run_marker(marker, session.cwd, aid)
                 return True, count
             return False, count
 
@@ -401,9 +456,96 @@ async def _acquire_concurrency_slot(session: Session, marker: Path, sink: Sink) 
         if acquired:
             return True
         if not notified:
-            await sink.progress(f"[agy-gemini] waiting for a free slot ({active_count}/{limit} active turns)...")
+            scope = f" on '{aid}'" if aid else ""
+            await sink.progress(f"[agy-gemini] waiting for a free slot{scope} ({active_count}/{limit} active turns)...")
             notified = True
         await asyncio.sleep(1.0)
+
+
+async def _acquire_pool_slot(
+    session: Session,
+    marker: Path,
+    sink: Sink,
+    *,
+    mode: str,
+    model: str,
+    exclude_ids: set[str] | None = None,
+    explicit_account: str = "",
+) -> tuple[bool, accounts.AccountContext | None]:
+    """Atomically select an eligible pool account with a free per-account concurrency slot.
+
+    Returns ``(False, None)`` if cancelled while waiting, ``(True, ctx)`` when a slot
+    was acquired on ``ctx``, or ``(True, None)`` if no candidate account exists at all.
+    """
+    default_limit = config.max_concurrent_turns()
+    notified = False
+
+    def _try_acquire() -> tuple[str, accounts.AccountContext | None, int]:
+        with config.file_lock(config.CACHE_DIR / "browser-tabs.lock"):
+            run_accts = activity.active_run_accounts()
+            active_counts: dict[str, int] = {}
+            for rk, acct in run_accts.items():
+                if rk == session.run_key:
+                    continue
+                key = str(acct or "").strip().lower()
+                if not key:
+                    continue
+                active_counts[key] = active_counts.get(key, 0) + 1
+            chosen = pool.select_account(
+                mode=mode,
+                model=model,
+                exclude_ids=exclude_ids,
+                explicit_account=explicit_account,
+                use_account_limits=True,
+                active_counts=active_counts,
+                exclude_run_key=session.run_key or "",
+            )
+            if chosen is not None:
+                activity.write_active_run_marker(marker, session.cwd, chosen.id)
+                return "acquired", chosen, 0
+            if not pool.has_candidate(
+                mode=mode,
+                model=model,
+                exclude_ids=exclude_ids,
+                explicit_account=explicit_account,
+            ):
+                return "none", None, 0
+            return "busy", None, sum(active_counts.values())
+
+    while True:
+        if session.cancelled:
+            return False, None
+        state, chosen, total_active = await asyncio.to_thread(_try_acquire)
+        if state == "acquired":
+            return True, chosen
+        if state == "none":
+            return True, None
+        if not notified:
+            await sink.progress(
+                f"[agy-gemini] waiting for a free account slot ({total_active} active turns, default max {default_limit}/account)..."
+            )
+            notified = True
+        await asyncio.sleep(1.0)
+
+
+def _resolve_resumed_account_id(session: Session, *, multi: bool) -> tuple[str, str]:
+    """Return ``(account_id, account_email)`` for a resumed persistent chat."""
+    aid = str(session.chat_account_id or "").strip().lower()
+    email = str(session.chat_account or "").strip()
+    if multi and not aid and email:
+        matched = accounts.find_account(email)
+        if matched is not None:
+            aid = matched.id
+            email = matched.email or email
+    if multi and not aid:
+        default_ctx = accounts.resolve_account(None)
+        aid = default_ctx.id
+        email = email or default_ctx.email
+    elif multi and aid and not email:
+        matched = accounts.find_account(aid)
+        if matched is not None:
+            email = matched.email
+    return aid, email
 
 
 async def run_turn(
@@ -432,8 +574,64 @@ async def run_turn(
     if session.id:
         config.clear_session_cancelled(session.id)
     marker = config.ACTIVE_DIR / session.run_key
-    if not await _acquire_concurrency_slot(session, marker, sink):
-        return "cancelled"
+
+    multi = accounts.is_multi_account()
+    explicit_acct = str(session.account or "").strip()
+    selected_acct_id = ""
+    selected_acct_email = ""
+    proactive_rollover_reason = ""
+
+    if not multi:
+        if not await _acquire_concurrency_slot(session, marker, sink):
+            return "cancelled"
+    elif resume and not mode_mismatch:
+        resumed_id, resumed_email = _resolve_resumed_account_id(session, multi=True)
+        if forced_compact:
+            if not await _acquire_concurrency_slot(session, marker, sink, account_id=resumed_id):
+                return "cancelled"
+            selected_acct_id, selected_acct_email = resumed_id, resumed_email
+        else:
+            # Proactively check whether the resumed account is disabled or unhealthy while another eligible account exists.
+            if not explicit_acct and resumed_id:
+                health_list = await asyncio.to_thread(pool.inspect_pool, mode=session.mode, model=session.model)
+                by_id = {h.ctx.id: h for h in health_list}
+                cur_h = by_id.get(resumed_id)
+                has_other_healthy = any(h.eligible and h.ctx.id != resumed_id for h in health_list)
+                if (cur_h is None or not cur_h.eligible) and has_other_healthy:
+                    proactive_rollover_reason = cur_h.skip_reason if cur_h is not None else "disabled"
+            if proactive_rollover_reason:
+                ok, chosen = await _acquire_pool_slot(
+                    session, marker, sink,
+                    mode=session.mode, model=session.model,
+                    exclude_ids={resumed_id},
+                )
+                if not ok:
+                    return "cancelled"
+                if chosen is not None and chosen.id != resumed_id:
+                    selected_acct_id, selected_acct_email = chosen.id, chosen.email
+                else:
+                    if not await _acquire_concurrency_slot(session, marker, sink, account_id=resumed_id):
+                        return "cancelled"
+                    selected_acct_id, selected_acct_email = resumed_id, resumed_email
+                    proactive_rollover_reason = ""
+            else:
+                if not await _acquire_concurrency_slot(session, marker, sink, account_id=resumed_id):
+                    return "cancelled"
+                selected_acct_id, selected_acct_email = resumed_id, resumed_email
+                if selected_acct_id:
+                    pool.touch_account_used(selected_acct_id)
+    else:
+        ok, chosen = await _acquire_pool_slot(
+            session, marker, sink,
+            mode=session.mode, model=session.model, explicit_account=explicit_acct,
+        )
+        if not ok:
+            return "cancelled"
+        if chosen is not None:
+            selected_acct_id, selected_acct_email = chosen.id, chosen.email
+        else:
+            if not await _acquire_concurrency_slot(session, marker, sink):
+                return "cancelled"
 
     async def _compact(
         reason: str,
@@ -451,9 +649,24 @@ async def run_turn(
             skip_local_health=skip_local_health,
         )
 
-    last_acct_id = ""
-    last_acct_email = ""
+    last_acct_id = selected_acct_id
+    last_acct_email = selected_acct_email
     try:
+        if proactive_rollover_reason and resume and selected_acct_id:
+            old_id = session.chat_account_id or session.chat_account or "previous account"
+            pre_pressure = compaction.compute_pressure(session)
+            _rollover_chat(session, resume)
+            await sink.usage_update(compaction.compute_pressure(session))
+            await sink.progress(
+                f"[agy-gemini] account '{old_id}' unavailable ({proactive_rollover_reason}); "
+                f"rolling over to '{selected_acct_id}'"
+            )
+            if config.auto_compact_enabled():
+                outcome, _ = await _compact("account_failover", allow_in_place=False, pre_pressure=pre_pressure)
+                if outcome == "cancelled":
+                    return "cancelled"
+            resume = None
+
         if forced_compact:
             if not session.chat and not active_qids(session) and not read_compaction_summary(session) and not session.plan:
                 await sink.answer("Nothing to compact yet — this session has no conversation history.", None)
@@ -525,69 +738,64 @@ async def run_turn(
         if session.cancelled:
             return "cancelled"
 
-        multi = accounts.is_multi_account()
-        selected_acct_id = ""
-        selected_acct_email = ""
-        if resume:
-            selected_acct_id = session.chat_account_id
-            if multi and not selected_acct_id and session.chat_account:
-                matched = accounts.find_account(session.chat_account)
-                if matched is not None:
-                    selected_acct_id = matched.id
-            if selected_acct_id:
-                pool.touch_account_used(selected_acct_id)
-        elif multi:
-            chosen = pool.select_account(
-                mode=session.mode,
-                model=session.model,
-                explicit_account=session.account or "",
-            )
-            if chosen is not None:
-                selected_acct_id = chosen.id
-                selected_acct_email = chosen.email
-
         tried_accounts: set[str] = set()
-        max_failovers = (len(accounts.enabled_accounts()) + 1) if multi else 1
-        last_acct_id = selected_acct_id
+        max_attempts = (len(accounts.enabled_accounts()) + 2) if multi else 2
+        resume_retried = False
         status = "end_turn"
         code = 0
         err_tail: list[str] = []
         answer = ""
-        for _attempt in range(max_failovers):
+        last_deferred = False
+
+        for _attempt in range(max_attempts):
             if selected_acct_id:
                 last_acct_id = selected_acct_id
                 last_acct_email = selected_acct_email
-            can_failover = bool(multi and selected_acct_id)
+            can_failover = bool(multi and selected_acct_id and not explicit_acct)
+            can_resume_retry = bool(persistent_chat and resume and not resume_retried)
             argv = _build_bridge_argv(
                 session, window, timeout, persistent_chat=persistent_chat, resume=resume,
                 account_id=selected_acct_id, account_email=selected_acct_email,
             )
             start = _activity_offset()
-            defer_fail = bool((persistent_chat and resume) or can_failover)
+            defer_fail = bool(can_resume_retry or can_failover)
+            last_deferred = defer_fail
             status, code, err_tail, answer = await _run(
                 session, argv, start, text, window, sink, persistent_chat=persistent_chat, resume=resume,
                 skip_history=forced_new, defer_failure=defer_fail,
                 defer_housekeeping=defer_housekeeping, skip_local_health=skip_local_health,
                 account_id=selected_acct_id,
             )
-            if status != "cancelled" and code in (USAGE_LIMIT_EXIT, GOOGLE_VERIFICATION_EXIT) and can_failover:
+            if status == "cancelled" or code == 0:
+                break
+            if code in (USAGE_LIMIT_EXIT, GOOGLE_VERIFICATION_EXIT) and can_failover:
                 fail_reason = "usage_limit" if code == USAGE_LIMIT_EXIT else "verification"
+                reset_until = _parse_reset_until(err_tail) if code == USAGE_LIMIT_EXIT else None
                 pool.mark_account_cooldown(
                     selected_acct_id,
                     reason=fail_reason,
+                    until=reset_until,
                     model=session.model if code == USAGE_LIMIT_EXIT else "",
                 )
                 tried_accounts.add(selected_acct_id)
-                fallback = pool.select_account(
-                    mode=session.mode,
-                    model=session.model,
-                    exclude_ids=tried_accounts,
+                ok, fallback = await _acquire_pool_slot(
+                    session, marker, sink,
+                    mode=session.mode, model=session.model, exclude_ids=tried_accounts,
                 )
+                if not ok:
+                    return "cancelled"
                 if fallback is not None:
                     if persistent_chat and resume:
+                        pre_pressure = compaction.compute_pressure(session)
                         _rollover_chat(session, resume)
                         await sink.usage_update(compaction.compute_pressure(session))
                         resume = None
+                        if config.auto_compact_enabled():
+                            outcome, _ = await _compact(
+                                "account_failover", allow_in_place=False, pre_pressure=pre_pressure,
+                            )
+                            if outcome == "cancelled":
+                                return "cancelled"
                     reason_lbl = "usage limit" if code == USAGE_LIMIT_EXIT else "Google verification"
                     await sink.progress(
                         f"[agy-gemini] account '{selected_acct_id}' hit {reason_lbl}; failing over to '{fallback.id}'"
@@ -595,40 +803,32 @@ async def run_turn(
                     selected_acct_id = fallback.id
                     selected_acct_email = fallback.email
                     continue
+                break
+            if code in (1, 3) and can_resume_retry:
+                resume_retried = True
+                pre_pressure = compaction.compute_pressure(session)
+                _rollover_chat(session, resume)
+                await sink.usage_update(compaction.compute_pressure(session))
+                await sink.progress("[agy-gemini] saved Gemini chat could not be resumed; rolling over to a fresh thread")
+                outcome, _ = await _compact("resume_failed", allow_in_place=False, pre_pressure=pre_pressure)
+                if outcome == "cancelled":
+                    return "cancelled"
+                resume = None
+                if multi:
+                    ok, chosen = await _acquire_pool_slot(
+                        session, marker, sink,
+                        mode=session.mode, model=session.model,
+                        exclude_ids=tried_accounts, explicit_account=explicit_acct,
+                    )
+                    if not ok:
+                        return "cancelled"
+                    if chosen is None:
+                        break
+                    selected_acct_id, selected_acct_email = chosen.id, chosen.email
+                continue
             break
 
-        if status != "cancelled" and code in (1, 3) and persistent_chat and resume:
-            pre_pressure = compaction.compute_pressure(session)
-            _rollover_chat(session, resume)
-            await sink.usage_update(compaction.compute_pressure(session))
-            await sink.progress("[agy-gemini] saved Gemini chat could not be resumed; rolling over to a fresh thread")
-            outcome, _ = await _compact("resume_failed", allow_in_place=False, pre_pressure=pre_pressure)
-            if outcome == "cancelled":
-                return "cancelled"
-            retry_acct_id, retry_acct_email = "", ""
-            if multi:
-                chosen = pool.select_account(
-                    mode=session.mode,
-                    model=session.model,
-                    exclude_ids=tried_accounts,
-                    explicit_account=session.account or "",
-                )
-                if chosen is not None:
-                    retry_acct_id, retry_acct_email = chosen.id, chosen.email
-                    last_acct_id = retry_acct_id
-                    last_acct_email = retry_acct_email
-            retry_start = _activity_offset()
-            retry_argv = _build_bridge_argv(
-                session, window, timeout, persistent_chat=True, resume=None,
-                account_id=retry_acct_id, account_email=retry_acct_email,
-            )
-            status, *_ = await _run(
-                session, retry_argv, retry_start, text, window, sink, persistent_chat=True, resume=None,
-                skip_history=False, defer_failure=False, defer_housekeeping=defer_housekeeping, skip_local_health=skip_local_health,
-                account_id=retry_acct_id,
-            )
-            return status
-        if status != "cancelled" and code != 0 and ((persistent_chat and resume) or (multi and selected_acct_id)):
+        if status != "cancelled" and code != 0 and last_deferred:
             await sink.failed(code, EXIT_HINTS.get(code, "error"), err_tail, answer)
         return status
     finally:
