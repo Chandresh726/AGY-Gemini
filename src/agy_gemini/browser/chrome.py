@@ -97,6 +97,7 @@ from agy_gemini.browser.tab_pool import (  # noqa: F401
     write_warm_state,
 )
 from agy_gemini.core import (
+    accounts,
     config,
     winplat,  # noqa: F401
 )
@@ -105,9 +106,23 @@ from agy_gemini.core import (
 class Browser:
     """Browser tab automation via direct Python CDP WebSocket."""
 
-    def __init__(self, project: Path | None = None, *, session: str | None = None, run_key: str | None = None):
+    def __init__(
+        self,
+        project: Path | None = None,
+        *,
+        session: str | None = None,
+        run_key: str | None = None,
+        port: int | None = None,
+        acct: accounts.AccountContext | str | None = None,
+    ):
         self.session = session or _tab_pool.browser_session(project if project is not None else Path.cwd(), run_key=run_key)
-        self.port = config.cdp_port()
+        self.acct: accounts.AccountContext | None = accounts.resolve_account(acct) if acct is not None else None
+        if port is not None:
+            self.port = port
+        elif self.acct is not None:
+            self.port = self.acct.cdp_port
+        else:
+            self.port = config.cdp_port()
         self._cdp: cdp.CDPSession | None = None
         self.target_id: str = ""
         self.last_cdp_error: str = ""
@@ -125,7 +140,10 @@ class Browser:
         try:
             self._cdp = cdp.CDPSession(self.port, tid, ws, timeout=eff_timeout)
         except Exception:
-            _tab_pool.close_cdp_target(tid, self.port)
+            if self.acct is not None:
+                _tab_pool.close_cdp_target(tid, self.port, acct=self.acct)
+            else:
+                _tab_pool.close_cdp_target(tid, self.port)
             raise
         self.target_id = tid
         return tid
@@ -147,7 +165,10 @@ class Browser:
             self._cdp = None
         if close_target:
             if tid:
-                _tab_pool.close_cdp_target(tid, self.port)
+                if self.acct is not None:
+                    _tab_pool.close_cdp_target(tid, self.port, acct=self.acct)
+                else:
+                    _tab_pool.close_cdp_target(tid, self.port)
             self.target_id = ""
 
     def activate_composer(self) -> None:

@@ -42,6 +42,7 @@ def default_home() -> Path:
 HOME = default_home()
 CONFIG = Path(os.environ.get("AGY_GEMINI_CONFIG") or (HOME / "config.env")).expanduser()
 SERVER_ENV = Path(os.environ.get("AGY_GEMINI_SERVER_ENV") or (HOME / "server.env")).expanduser()
+ACCOUNTS_REGISTRY = Path(os.environ.get("AGY_GEMINI_ACCOUNTS_REGISTRY") or (HOME / "accounts.json")).expanduser()
 
 
 def _initial_setting(name: str, default: str = "") -> str:

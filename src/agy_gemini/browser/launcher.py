@@ -8,11 +8,12 @@ import shutil
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 from agy_gemini.browser import cdp
-from agy_gemini.core import config, winplat
+from agy_gemini.core import accounts, config, winplat
 
 _BROWSER_LOCATIONS = (
     ("Google/Chrome/Application/chrome.exe", ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")),
@@ -27,7 +28,21 @@ _DEFAULT_WINDOW_WIDTH = 800
 _DEFAULT_WINDOW_HEIGHT = 600
 
 
-def profile_dir() -> Path:
+def _ctx(acct: accounts.AccountContext | str | None = None) -> accounts.AccountContext | None:
+    return accounts.resolve_account(acct) if acct is not None else None
+
+
+def _effective_port(port: int | None = None, acct: accounts.AccountContext | str | None = None) -> int:
+    if port is not None:
+        return port
+    ctx = _ctx(acct)
+    return ctx.cdp_port if ctx is not None else config.cdp_port()
+
+
+def profile_dir(acct: accounts.AccountContext | str | None = None) -> Path:
+    ctx = _ctx(acct)
+    if ctx is not None:
+        return ctx.profile_dir
     raw = config.setting("AGY_GEMINI_BROWSER_PROFILE").strip()
     return Path(raw).expanduser() if raw else config.BROWSER_PROFILE
 
@@ -66,8 +81,8 @@ def browser_binary() -> str | None:
 
 
 # ---------------------------------------------------------------- CDP HTTP inspection
-def _cdp_json(path: str, port: int | None = None, timeout: float = 2.0):
-    p = port if port is not None else config.cdp_port()
+def _cdp_json(path: str, port: int | None = None, timeout: float = 2.0, *, acct: accounts.AccountContext | str | None = None):
+    p = _effective_port(port, acct)
     code, body = config.http_get(f"http://127.0.0.1:{p}{path}", timeout=timeout, bypass_proxy=True)
     if code != 200:
         return None
@@ -77,26 +92,28 @@ def _cdp_json(path: str, port: int | None = None, timeout: float = 2.0):
         return None
 
 
-def cdp_version(port: int | None = None, timeout: float = 2.0) -> tuple[bool, str]:
-    info = _cdp_json("/json/version", port, timeout)
+def cdp_version(port: int | None = None, timeout: float = 2.0, *, acct: accounts.AccountContext | str | None = None) -> tuple[bool, str]:
+    info = _cdp_json("/json/version", port, timeout, acct=acct) if acct is not None else _cdp_json("/json/version", port, timeout)
     if not isinstance(info, dict) or not info:
         return False, ""
     return True, str(info.get("Browser") or "Chromium")
 
 
-def running_headless() -> bool | None:
-    info = _cdp_json("/json/version")
+def running_headless(*, port: int | None = None, acct: accounts.AccountContext | str | None = None) -> bool | None:
+    info = _cdp_json("/json/version", port, acct=acct) if (port is not None or acct is not None) else _cdp_json("/json/version")
     if not isinstance(info, dict) or not info:
         return None
     return "HeadlessChrome" in str(info.get("User-Agent", "")) or "HeadlessChrome" in str(info.get("Browser", ""))
 
 
-def cdp_up() -> bool:
+def cdp_up(*, port: int | None = None, acct: accounts.AccountContext | str | None = None) -> bool:
+    if port is not None or acct is not None:
+        return cdp_version(port, acct=acct)[0]
     return cdp_version()[0]
 
 
-def cdp_pages(port: int | None = None) -> list[dict]:
-    data = _cdp_json("/json/list", port, 2.5)
+def cdp_pages(port: int | None = None, *, acct: accounts.AccountContext | str | None = None) -> list[dict]:
+    data = _cdp_json("/json/list", port, 2.5, acct=acct) if acct is not None else _cdp_json("/json/list", port, 2.5)
     return [t for t in data if isinstance(t, dict) and t.get("type") == "page"] if isinstance(data, list) else []
 
 
@@ -108,8 +125,15 @@ def _auto_window_work_area() -> tuple[int, int, int, int] | None:
     return winplat.work_area()
 
 
-def _with_target_session(target_id: str, action) -> bool:
-    pages = [p for p in cdp_pages() if p.get("webSocketDebuggerUrl")]
+def _with_target_session(
+    target_id: str,
+    action,
+    *,
+    port: int | None = None,
+    acct: accounts.AccountContext | str | None = None,
+) -> bool:
+    pages_raw = cdp_pages(port, acct=acct) if (port is not None or acct is not None) else cdp_pages()
+    pages = [p for p in pages_raw if p.get("webSocketDebuggerUrl")]
     if not pages:
         return False
     chosen = next((p for p in pages if target_id and str(p.get("id") or "") == target_id), pages[0])
@@ -119,7 +143,7 @@ def _with_target_session(target_id: str, action) -> bool:
         return False
     sess: cdp.CDPSession | None = None
     try:
-        sess = cdp.CDPSession(config.cdp_port(), tid, ws_url)
+        sess = cdp.CDPSession(_effective_port(port, acct), tid, ws_url)
         return bool(action(sess))
     except (cdp.CDPError, OSError):
         return False
@@ -128,20 +152,30 @@ def _with_target_session(target_id: str, action) -> bool:
             sess.close(close_target=False)
 
 
-def restore_window(target_id: str = "") -> bool:
+def restore_window(target_id: str = "", *, acct: accounts.AccountContext | str | None = None) -> bool:
     wa = _auto_window_work_area()
+    if acct is not None:
+        return _with_target_session(target_id, lambda sess: sess.restore_window(work_area=wa), acct=acct)
     return _with_target_session(target_id, lambda sess: sess.restore_window(work_area=wa))
 
 
-def position_window_bottom_left(target_id: str = "") -> bool:
+def position_window_bottom_left(target_id: str = "", *, acct: accounts.AccountContext | str | None = None) -> bool:
     wa = _auto_window_work_area()
+    if acct is not None:
+        return _with_target_session(target_id, lambda sess: sess.position_window_bottom_left(work_area=wa), acct=acct)
     return _with_target_session(target_id, lambda sess: sess.position_window_bottom_left(work_area=wa))
 
 
-def minimize_window(target_id: str = "") -> bool:
+def minimize_window(target_id: str = "", *, acct: accounts.AccountContext | str | None = None) -> bool:
     wa = _auto_window_work_area()
-    ok = _with_target_session(target_id, lambda sess: sess.minimize_window(work_area=wa))
-    pid = config.read_pid(config.BROWSER_PID) if config.BROWSER_PID.exists() else None
+    ok = (
+        _with_target_session(target_id, lambda sess: sess.minimize_window(work_area=wa), acct=acct)
+        if acct is not None
+        else _with_target_session(target_id, lambda sess: sess.minimize_window(work_area=wa))
+    )
+    ctx = _ctx(acct)
+    pid_file = ctx.browser_pid if ctx is not None else config.BROWSER_PID
+    pid = config.read_pid(pid_file) if pid_file.exists() else None
     if pid and winplat.pid_alive(pid):
         if winplat.minimize_pid_windows(pid) > 0:
             ok = True
@@ -149,7 +183,7 @@ def minimize_window(target_id: str = "") -> bool:
 
 
 # ---------------------------------------------------------------- Chromium lifecycle
-def _ensure_browser_via_server(*, visible: bool | None) -> bool:
+def _ensure_browser_via_server(*, visible: bool | None, acct: accounts.AccountContext | str | None = None) -> bool:
     """Delegate Chrome launch to the long-lived local MCP server so it lives outside ephemeral ACP job objects."""
     if config.setting("AGY_GEMINI_BROWSER_DIRECT").strip().lower() in ("1", "true", "yes"):
         return False
@@ -165,7 +199,13 @@ def _ensure_browser_via_server(*, visible: bool | None) -> bool:
     if not token:
         return False
     port = settings["PORT"]
-    query = "" if visible is None else f"?visible={'1' if visible else '0'}"
+    ctx = _ctx(acct)
+    q_parts: list[tuple[str, str]] = []
+    if visible is not None:
+        q_parts.append(("visible", "1" if visible else "0"))
+    if ctx is not None:
+        q_parts.append(("account", ctx.id))
+    query = f"?{urllib.parse.urlencode(q_parts)}" if q_parts else ""
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}/browser/ensure{query}",
         data=b"",
@@ -175,41 +215,73 @@ def _ensure_browser_via_server(*, visible: bool | None) -> bool:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(req, timeout=35.0) as resp:
-            if resp.status == 200 and cdp_up():
-                return True
+            if resp.status == 200:
+                if ctx is not None:
+                    try:
+                        payload = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+                        if isinstance(payload, dict) and payload.get("account") and payload.get("account") != ctx.id:
+                            return False
+                    except ValueError:
+                        pass
+                up = cdp_up(acct=ctx) if ctx is not None else cdp_up()
+                if up:
+                    return True
     except (OSError, urllib.error.URLError, ValueError):
         pass
     return False
 
 
-def ensure_browser(*, visible: bool | None = None, via_server: bool = True) -> None:
-    verifying = (config.CACHE_DIR / "verify-visible.flag").exists()
-    if cdp_up():
+def ensure_browser(
+    *,
+    visible: bool | None = None,
+    via_server: bool = True,
+    acct: accounts.AccountContext | str | None = None,
+) -> None:
+    ctx = _ctx(acct)
+    verify_flag = ctx.verify_flag if ctx is not None else (config.CACHE_DIR / "verify-visible.flag")
+    start_lock = ctx.lock_path("browser-start.lock") if ctx is not None else (config.CACHE_DIR / "browser-start.lock")
+    verifying = verify_flag.exists()
+    is_up = (lambda: cdp_up(acct=ctx)) if ctx is not None else cdp_up
+    do_restore = (lambda: restore_window(acct=ctx)) if ctx is not None else restore_window
+    do_position = (lambda: position_window_bottom_left(acct=ctx)) if ctx is not None else position_window_bottom_left
+    if is_up():
         if visible is True:
-            restore_window()
+            do_restore()
         elif visible is None and not config.headless_browser_enabled() and not verifying:
-            position_window_bottom_left()
+            do_position()
         return
-    if via_server and _ensure_browser_via_server(visible=visible):
+    if via_server and (
+        _ensure_browser_via_server(visible=visible, acct=ctx)
+        if ctx is not None
+        else _ensure_browser_via_server(visible=visible)
+    ):
         return
-    with config.file_lock(config.CACHE_DIR / "browser-start.lock"):
-        if not cdp_up():
-            _launch_browser(visible=visible)
+    if ctx is not None:
+        ctx.cache_dir.mkdir(parents=True, exist_ok=True)
+    with config.file_lock(start_lock):
+        if not is_up():
+            if ctx is not None:
+                _launch_browser(visible=visible, acct=ctx)
+            else:
+                _launch_browser(visible=visible)
         elif visible is True:
-            restore_window()
-        elif visible is None and not config.headless_browser_enabled() and not (config.CACHE_DIR / "verify-visible.flag").exists():
-            position_window_bottom_left()
+            do_restore()
+        elif visible is None and not config.headless_browser_enabled() and not verify_flag.exists():
+            do_position()
 
 
-def _launch_browser(*, visible: bool | None) -> None:
+def _launch_browser(*, visible: bool | None, acct: accounts.AccountContext | str | None = None) -> None:
     binary = browser_binary()
     if not binary:
         configured = config.setting("AGY_GEMINI_BROWSER").strip()
         if configured:
             raise RuntimeError(f"configured browser {configured!r} (AGY_GEMINI_BROWSER) was not found")
         raise RuntimeError("no Chrome/Edge/Brave/Vivaldi found (install one or set AGY_GEMINI_BROWSER)")
-    prof = profile_dir()
+    ctx = _ctx(acct)
+    prof = ctx.profile_dir if ctx is not None else profile_dir()
     prof.mkdir(parents=True, exist_ok=True)
+    if ctx is not None:
+        ctx.cache_dir.mkdir(parents=True, exist_ok=True)
     headless = config.headless_browser_enabled() if visible is None else not visible
     args = [a for a in browser_args() if a.split("=", 1)[0] != "--headless"]
     arg_flags = {a.split("=", 1)[0] for a in args}
@@ -232,12 +304,19 @@ def _launch_browser(*, visible: bool | None) -> None:
             )
             if flag not in arg_flags
         )
-    profile_name = (config.setting("AGY_GEMINI_BROWSER_PROFILE_DIR") or "Default").strip() or "Default"
-    log_fd = config.open_log_file(config.BROWSER_LOG, 2 * 1024 * 1024)
+    profile_name = (
+        (ctx.profile_name or "Default").strip() or "Default"
+        if ctx is not None
+        else ((config.setting("AGY_GEMINI_BROWSER_PROFILE_DIR") or "Default").strip() or "Default")
+    )
+    port = ctx.cdp_port if ctx is not None else config.cdp_port()
+    log_path = ctx.browser_log if ctx is not None else config.BROWSER_LOG
+    pid_path = ctx.browser_pid if ctx is not None else config.BROWSER_PID
+    log_fd = config.open_log_file(log_path, 2 * 1024 * 1024)
     try:
         proc = winplat.popen_detached(
             [binary, f"--user-data-dir={prof}", f"--profile-directory={profile_name}",
-             "--remote-debugging-address=127.0.0.1", f"--remote-debugging-port={config.cdp_port()}",
+             "--remote-debugging-address=127.0.0.1", f"--remote-debugging-port={port}",
              "--no-first-run", "--no-default-browser-check", *args, "about:blank"],
             stdout=subprocess.DEVNULL, stderr=log_fd, stdin=subprocess.DEVNULL, env=browser_env(),
             hide_window=headless,
@@ -246,36 +325,40 @@ def _launch_browser(*, visible: bool | None) -> None:
     finally:
         os.close(log_fd)
     try:
-        config.write_private(config.BROWSER_PID, str(proc.pid), fsync=False)
+        config.write_private(pid_path, str(proc.pid), fsync=False)
     except OSError:
         pass
     for _ in range(60):
-        if cdp_up():
+        if (cdp_up(acct=ctx) if ctx is not None else cdp_up()):
             return
         time.sleep(0.5)
-    raise RuntimeError(f"Browser didn't come up on debugging port {config.cdp_port()} (log: {config.BROWSER_LOG})")
+    raise RuntimeError(f"Browser didn't come up on debugging port {port} (log: {log_path})")
 
 
-def clear_stale_pid() -> bool:
+def clear_stale_pid(*, acct: accounts.AccountContext | str | None = None) -> bool:
     """Delete ``browser.pid`` when it points to a dead or invalid process."""
-    if not config.BROWSER_PID.exists():
+    ctx = _ctx(acct)
+    pid_path = ctx.browser_pid if ctx is not None else config.BROWSER_PID
+    if not pid_path.exists():
         return False
-    pid = config.read_pid(config.BROWSER_PID)
+    pid = config.read_pid(pid_path)
     if pid and winplat.pid_alive(pid):
         return False
-    config.BROWSER_PID.unlink(missing_ok=True)
+    pid_path.unlink(missing_ok=True)
     return True
 
 
-def stop_browser() -> str:
-    if not config.BROWSER_PID.exists():
+def stop_browser(*, acct: accounts.AccountContext | str | None = None) -> str:
+    ctx = _ctx(acct)
+    pid_path = ctx.browser_pid if ctx is not None else config.BROWSER_PID
+    if not pid_path.exists():
         return "No browser pid recorded (it may have been started outside AGY-Gemini)."
-    pid = config.read_pid(config.BROWSER_PID)
+    pid = config.read_pid(pid_path)
     if pid and winplat.pid_alive(pid):
         winplat.kill_tree(pid)
         winplat.wait_pid_gone(pid, 5)
         msg = f"Stopped browser process {pid}."
     else:
         msg = "The recorded browser process is no longer running."
-    config.BROWSER_PID.unlink(missing_ok=True)
+    pid_path.unlink(missing_ok=True)
     return msg

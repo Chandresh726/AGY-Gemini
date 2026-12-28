@@ -79,6 +79,7 @@ from agy_gemini.core.models import (  # noqa: F401
 )
 from agy_gemini.core.paths import (  # noqa: F401
     ACCOUNT_CACHE,
+    ACCOUNTS_REGISTRY,
     ACTIVE_DIR,
     ACTIVE_TABS_DIR,
     AGENT_LOG,

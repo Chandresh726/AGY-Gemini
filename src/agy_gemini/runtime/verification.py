@@ -16,7 +16,7 @@ from agy_gemini.browser.gemini_ui import (
     _GOOGLE_VERIFICATION_URL,
     _is_google_verification_url,
 )
-from agy_gemini.core import config
+from agy_gemini.core import accounts, config
 from agy_gemini.mcp import client_proxy
 from agy_gemini.runtime import activity
 from agy_gemini.runtime import session as session_mod
@@ -50,9 +50,38 @@ def check_google_verification(url: str, *, error_cls: type[Exception] | None = N
         raise cls(session_mod.GOOGLE_VERIFICATION_HINT)
 
 
-def touch_verify_flag() -> None:
+def _br_ctx(br: Browser | None, acct: accounts.AccountContext | str | None = None) -> accounts.AccountContext | None:
+    if acct is not None:
+        return accounts.resolve_account(acct)
+    raw = getattr(br, "acct", None) if br is not None else None
+    return raw if isinstance(raw, accounts.AccountContext) else None
+
+
+def _verify_flag(ctx: accounts.AccountContext | None) -> Path:
+    return ctx.verify_flag if ctx is not None else (config.CACHE_DIR / "verify-visible.flag")
+
+
+def _lock(ctx: accounts.AccountContext | None, name: str) -> Path:
+    return ctx.lock_path(name) if ctx is not None else (config.CACHE_DIR / name)
+
+
+def _register_tab(run_owner: str, target_id: str, ctx: accounts.AccountContext | None) -> None:
+    if ctx is not None:
+        config.register_active_tab(run_owner, target_id, account_id=ctx.id)
+    else:
+        config.register_active_tab(run_owner, target_id)
+
+
+def _active_targets(exclude_run_key: str, ctx: accounts.AccountContext | None) -> set[str]:
+    if ctx is not None:
+        return config.active_tab_targets(exclude_run_key=exclude_run_key, account_id=ctx.id)
+    return config.active_tab_targets(exclude_run_key=exclude_run_key)
+
+
+def touch_verify_flag(*, acct: accounts.AccountContext | str | None = None) -> None:
+    ctx = accounts.resolve_account(acct) if acct is not None else None
     try:
-        config.write_private(config.CACHE_DIR / "verify-visible.flag", f"{time.time():.3f}\n")
+        config.write_private(_verify_flag(ctx), f"{time.time():.3f}\n")
     except OSError:
         pass
 
@@ -86,8 +115,9 @@ def is_gemini_page_url(url: str) -> bool:
 
 def probe_open_gemini_tab(br: Browser, *, run_owner: str = "") -> bool:
     prev_target = getattr(br, "target_id", "") or ""
+    ctx = _br_ctx(br)
     try:
-        pages = chrome.cdp_pages()
+        pages = chrome.cdp_pages(acct=ctx) if ctx is not None else chrome.cdp_pages()
     except (OSError, ValueError, RuntimeError):
         return False
     if not isinstance(pages, list):
@@ -101,7 +131,7 @@ def probe_open_gemini_tab(br: Browser, *, run_owner: str = "") -> bool:
         try:
             if br.attach_target(tid) and is_gemini_ready(br):
                 if run_owner:
-                    config.register_active_tab(run_owner, tid)
+                    _register_tab(run_owner, tid, ctx)
                 return True
         except (RuntimeError, subprocess.SubprocessError):
             continue
@@ -122,6 +152,8 @@ def check_verification_state(
     run_owner: str = "",
 ) -> str:
     """Return ``'ready'``, ``'browser_closed'``, or ``'still_verifying'``."""
+    ctx = _br_ctx(br)
+    is_headless_fn = (lambda: chrome.running_headless(acct=ctx)) if ctx is not None else chrome.running_headless
     deadline = time.monotonic() + max(0.0, wait_s)
     saw_loading = False
     while True:
@@ -139,7 +171,7 @@ def check_verification_state(
             continue
         break
 
-    if not cur and chrome.running_headless() is None:
+    if not cur and is_headless_fn() is None:
         return "browser_closed"
 
     if probe_open_gemini_tab(br, run_owner=run_owner):
@@ -152,9 +184,12 @@ def check_verification_state(
             if settle_visible_tab(br, timeout_ms=min(int(max(wait_s, 1.0) * 1000), 8000)):
                 new_target = getattr(br, "target_id", "") or ""
                 if new_target and run_owner:
-                    config.register_active_tab(run_owner, new_target)
+                    _register_tab(run_owner, new_target, ctx)
                 if prev_target and prev_target != new_target:
-                    chrome.close_cdp_target(prev_target)
+                    if ctx is not None:
+                        chrome.close_cdp_target(prev_target, acct=ctx)
+                    else:
+                        chrome.close_cdp_target(prev_target)
                 return "ready"
             if prev_target:
                 br.run("tab", "close", check=False)
@@ -166,7 +201,7 @@ def check_verification_state(
                 except (RuntimeError, subprocess.SubprocessError):
                     pass
 
-    return "browser_closed" if chrome.running_headless() is None else "still_verifying"
+    return "browser_closed" if is_headless_fn() is None else "still_verifying"
 
 
 def restore_headless_if_safe(
@@ -178,38 +213,50 @@ def restore_headless_if_safe(
     active_runs_fn: Callable[[], dict[str, str]] | None = None,
     wait_for_editor_fn: Callable[..., None] | None = None,
 ) -> bool:
+    ctx = _br_ctx(br)
     runs_getter = active_runs_fn or activity.active_runs
     wait_editor = wait_for_editor_fn or wait_for_gemini_editor
-    verify_flag = config.CACHE_DIR / "verify-visible.flag"
+    verify_flag = _verify_flag(ctx)
     if not verify_flag.exists():
         return False
-    is_headless = chrome.running_headless()
+    is_headless = chrome.running_headless(acct=ctx) if ctx is not None else chrome.running_headless()
     if not config.headless_browser_enabled() or is_headless is not False:
         if is_headless is None:
-            chrome.clear_stale_pid()
+            if ctx is not None:
+                chrome.clear_stale_pid(acct=ctx)
+            else:
+                chrome.clear_stale_pid()
         verify_flag.unlink(missing_ok=True)
         return False
     restarted = False
     stopped = False
     reattach_target = ""
     try:
-        with config.file_lock(config.CACHE_DIR / "browser-tabs.lock", timeout=30):
+        with config.file_lock(_lock(ctx, "browser-tabs.lock"), timeout=30):
             others = {k: v for k, v in runs_getter().items() if k != run_owner}
-            if others or config.active_tab_targets(exclude_run_key=run_owner):
+            if ((ctx is None or ctx.is_primary) and others) or _active_targets(run_owner, ctx):
                 return False
-            with config.file_lock(config.CACHE_DIR / "browser-probe.lock", blocking=False):
-                if config.active_tab_targets(exclude_run_key=run_owner):
+            with config.file_lock(_lock(ctx, "browser-probe.lock"), blocking=False):
+                if _active_targets(run_owner, ctx):
                     return False
                 prev_target = br.target_id
                 br.close(close_target=False)
-                chrome.stop_browser()
-                if chrome.running_headless() is not None:
+                if ctx is not None:
+                    chrome.stop_browser(acct=ctx)
+                    still_up = chrome.running_headless(acct=ctx) is not None
+                else:
+                    chrome.stop_browser()
+                    still_up = chrome.running_headless() is not None
+                if still_up:
                     reattach_target = prev_target
                 else:
                     stopped = True
                     verify_flag.unlink(missing_ok=True)
                     if open_target:
-                        chrome.ensure_browser()
+                        if ctx is not None:
+                            chrome.ensure_browser(acct=ctx)
+                        else:
+                            chrome.ensure_browser()
                     restarted = True
     except (OSError, TimeoutError, RuntimeError, subprocess.SubprocessError):
         if stopped and open_target:
@@ -222,7 +269,7 @@ def restore_headless_if_safe(
     if restarted and open_target:
         br.run("tab", "new", target_url)
         if br.target_id and run_owner:
-            config.register_active_tab(run_owner, br.target_id)
+            _register_tab(run_owner, br.target_id, ctx)
         wait_editor(br, target_url=target_url, allow_recovery=False)
     return restarted
 
@@ -258,32 +305,45 @@ def recover_google_verification(
     )
     interactive = bool(active_bridge and active_bridge.get("rpc_url"))
 
+    ctx = _br_ctx(br)
+    verify_flag = _verify_flag(ctx)
+
     def _finish_headed_or_flag(restored_headed_window: bool) -> None:
         if restored_headed_window:
-            (config.CACHE_DIR / "verify-visible.flag").unlink(missing_ok=True)
-            chrome.position_window_bottom_left(br.target_id)
-        elif (config.CACHE_DIR / "verify-visible.flag").exists():
-            touch_verify_flag()
+            verify_flag.unlink(missing_ok=True)
+            if ctx is not None:
+                chrome.position_window_bottom_left(br.target_id, acct=ctx)
+            else:
+                chrome.position_window_bottom_left(br.target_id)
+        elif verify_flag.exists():
+            if ctx is not None:
+                touch_verify_flag(acct=ctx)
+            else:
+                touch_verify_flag()
 
     try:
-        with config.file_lock(config.CACHE_DIR / "verification.lock", timeout=lock_timeout):
+        with config.file_lock(_lock(ctx, "verification.lock"), timeout=lock_timeout):
             live_url = br.run("get", "url", check=False)
             if live_url and not _is_google_verification_url(live_url) and br.eval(_EDITOR_READY_JS) is True:
                 return True
-            is_headless = chrome.running_headless()
+            is_headless = chrome.running_headless(acct=ctx) if ctx is not None else chrome.running_headless()
             restored_headed_window = False
             if is_headless is False and (not live_url or _is_google_verification_url(live_url)):
                 try:
                     br.run("tab", "new", target_url)
                     if br.target_id and run_owner:
-                        config.register_active_tab(run_owner, br.target_id)
+                        _register_tab(run_owner, br.target_id, ctx)
                     if settle_visible_tab(br, timeout_ms=10000):
                         return True
                 except (RuntimeError, subprocess.SubprocessError):
                     pass
                 restored_headed_window = True
-                touch_verify_flag()
-                chrome.restore_window(br.target_id)
+                if ctx is not None:
+                    touch_verify_flag(acct=ctx)
+                    chrome.restore_window(br.target_id, acct=ctx)
+                else:
+                    touch_verify_flag()
+                    chrome.restore_window(br.target_id)
                 if not interactive:
                     emit_progress("Google verification appeared — opening Chrome on your PC. Complete the check and AGY-Gemini will resume automatically.")
             elif is_headless is True:
@@ -292,30 +352,35 @@ def recover_google_verification(
                     "Retry once they finish or run with AGY_GEMINI_HEADLESS=0."
                 )
                 try:
-                    with config.file_lock(config.CACHE_DIR / "browser-tabs.lock", timeout=30):
+                    with config.file_lock(_lock(ctx, "browser-tabs.lock"), timeout=30):
                         others = {k: v for k, v in runs_getter().items() if k != run_owner}
-                        if others or config.active_tab_targets(exclude_run_key=run_owner):
+                        if ((ctx is None or ctx.is_primary) and others) or _active_targets(run_owner, ctx):
                             raise err_cls(busy_msg)
-                        with config.file_lock(config.CACHE_DIR / "browser-probe.lock", blocking=False):
-                            if config.active_tab_targets(exclude_run_key=run_owner):
+                        with config.file_lock(_lock(ctx, "browser-probe.lock"), blocking=False):
+                            if _active_targets(run_owner, ctx):
                                 raise err_cls(busy_msg)
                             if not interactive:
                                 emit_progress("Google verification appeared — opening Chrome on your PC. Complete the check and AGY-Gemini will resume automatically.")
                             br.close(close_target=False)
-                            chrome.stop_browser()
-                            chrome.ensure_browser(visible=True)
-                            touch_verify_flag()
+                            if ctx is not None:
+                                chrome.stop_browser(acct=ctx)
+                                chrome.ensure_browser(visible=True, acct=ctx)
+                                touch_verify_flag(acct=ctx)
+                            else:
+                                chrome.stop_browser()
+                                chrome.ensure_browser(visible=True)
+                                touch_verify_flag()
                 except (BlockingIOError, TimeoutError) as exc:
                     raise err_cls(busy_msg) from exc
                 br.run("tab", "new", target_url)
                 if br.target_id and run_owner:
-                    config.register_active_tab(run_owner, br.target_id)
+                    _register_tab(run_owner, br.target_id, ctx)
                 if settle_visible_tab(br):
                     return True
             elif not live_url:
                 br.run("tab", "new", target_url)
                 if br.target_id and run_owner:
-                    config.register_active_tab(run_owner, br.target_id)
+                    _register_tab(run_owner, br.target_id, ctx)
             elif not interactive:
                 emit_progress("Google verification appeared — opening Chrome on your PC. Complete the check and AGY-Gemini will resume automatically.")
 

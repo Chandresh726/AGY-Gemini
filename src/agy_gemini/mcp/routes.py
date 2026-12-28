@@ -129,14 +129,28 @@ async def browser_ensure_endpoint(request: Request) -> Response:
     if not provided or not hmac.compare_digest(provided, expected_token):
         return JSONResponse({"error": "invalid browser ensure token"}, status_code=403)
     from agy_gemini.browser import chrome
+    from agy_gemini.core import accounts
 
     raw_vis = (request.query_params.get("visible") or "").strip().lower()
     vis: bool | None = True if raw_vis in ("1", "true", "yes") else (False if raw_vis in ("0", "false", "no") else None)
+    raw_acct = (request.query_params.get("account") or "").strip()
+    ctx: accounts.AccountContext | None = None
+    if raw_acct:
+        ctx = accounts.find_account(raw_acct)
+        if ctx is None:
+            return JSONResponse({"ok": False, "error": f"Unknown account: {raw_acct}"}, status_code=404)
     try:
-        await asyncio.to_thread(chrome.ensure_browser, visible=vis, via_server=False)
+        if ctx is not None:
+            await asyncio.to_thread(chrome.ensure_browser, visible=vis, via_server=False, acct=ctx)
+        else:
+            await asyncio.to_thread(chrome.ensure_browser, visible=vis, via_server=False)
     except Exception as exc:
         return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status_code=500)
-    return JSONResponse({"ok": True, "pid": config.read_pid(config.BROWSER_PID)})
+    pid_path = ctx.browser_pid if ctx is not None else config.BROWSER_PID
+    resp: dict[str, Any] = {"ok": True, "pid": config.read_pid(pid_path)}
+    if ctx is not None:
+        resp["account"] = ctx.id
+    return JSONResponse(resp)
 
 
 def register_routes(mcp_server) -> None:

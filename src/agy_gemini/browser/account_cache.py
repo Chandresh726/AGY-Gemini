@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable
 
 from agy_gemini.browser import chrome, gemini_dom, launcher, tab_pool
-from agy_gemini.core import config
+from agy_gemini.core import accounts, config
 
 _TASK_TOGGLE_WAIT = 6
 _ACCOUNT_LABEL_JS = '[...document.querySelectorAll("a[aria-label^=\\"Google Account\\"]")].map(a=>a.getAttribute("aria-label")).join(" ")'
@@ -116,12 +116,14 @@ def remember_plan(account: str, paid: bool) -> None:
     update_account_info(account, plan="paid" if paid else "free", plan_checked=int(time.time()))
 
 
-def detect_signed_in_account() -> str | None:
+def detect_signed_in_account(*, acct: accounts.AccountContext | str | None = None) -> str | None:
     """Return the signed-in Google email on an open Gemini tab, ``""`` if signed out, or ``None`` if unknown."""
-    gem_tab = next((p for p in launcher.cdp_pages() if "gemini.google.com" in str(p.get("url") or "")), None)
+    ctx = accounts.resolve_account(acct) if acct is not None else None
+    pages = launcher.cdp_pages(acct=ctx) if ctx is not None else launcher.cdp_pages()
+    gem_tab = next((p for p in pages if "gemini.google.com" in str(p.get("url") or "")), None)
     if not gem_tab or not gem_tab.get("id"):
         return None
-    br = chrome.Browser(session="agyg-account-check")
+    br = chrome.Browser(session="agyg-account-check", acct=ctx) if ctx is not None else chrome.Browser(session="agyg-account-check")
     if not br.attach_target(str(gem_tab["id"])):
         return None
     js = f'location.hostname === "accounts.google.com" ? "__SIGNIN__" : {_ACCOUNT_LABEL_JS}'
@@ -167,23 +169,41 @@ def _check_account_on_tab(br: chrome.Browser, account: str) -> str:
     return shown_email or account
 
 
-def _probe_account(account: str | None, connector: str | None) -> dict:
-    acct = config.setting("AGY_GEMINI_ACCOUNT").strip() if account is None else account
-    conn = connector or config.setting("AGY_GEMINI_CONNECTOR", config.DEFAULT_CONNECTOR).strip() or config.DEFAULT_CONNECTOR
-    launcher.ensure_browser()
-    br = chrome.Browser(session="agyg-probe")
-    br.open_url(tab_pool.gemini_chat_url(acct))
+def _probe_account(
+    account: str | None,
+    connector: str | None,
+    *,
+    acct: accounts.AccountContext | str | None = None,
+) -> dict:
+    ctx = accounts.resolve_account(acct) if acct is not None else None
+    acct_email = (
+        (ctx.email if ctx is not None else config.setting("AGY_GEMINI_ACCOUNT").strip())
+        if account is None
+        else account
+    )
+    conn = connector or (
+        ctx.effective_connector()
+        if ctx is not None
+        else (config.setting("AGY_GEMINI_CONNECTOR", config.DEFAULT_CONNECTOR).strip() or config.DEFAULT_CONNECTOR)
+    )
+    if ctx is not None:
+        launcher.ensure_browser(acct=ctx)
+        br = chrome.Browser(session="agyg-probe", acct=ctx)
+    else:
+        launcher.ensure_browser()
+        br = chrome.Browser(session="agyg-probe")
+    br.open_url(tab_pool.gemini_chat_url(acct_email))
     try:
         br.wait_fn(gemini_dom.EDITOR_READY_JS, 30_000, label="editor_ready")
         try:
             br.wait_fn('document.readyState === "complete"', 10_000)
         except RuntimeError:
             pass
-        shown_account = _check_account_on_tab(br, acct)
+        shown_account = _check_account_on_tab(br, acct_email)
         url = br.get_url()
         m_prefix = re.match(r"(https://[^/]+/u/\d+)", url) or re.match(r"(https://[^/]+)", url)
         catalog = gemini_dom.read_picker_modes(br)
-        acct_key = shown_account or acct
+        acct_key = shown_account or acct_email or (ctx.account_key if ctx is not None else "")
         if catalog:
             remember_picker_catalog(acct_key, catalog)
         modes = {e["id"]: not e["locked"] or bool(config.mode_quota_message(e)) for e in catalog} or {"auto": True}
@@ -250,13 +270,20 @@ def probe_account(
     connector: str | None = None,
     *,
     on_finish: Callable[[], None] | None = None,
+    acct: accounts.AccountContext | str | None = None,
 ) -> dict:
     """Probe the live Gemini account catalog, thinking levels, task mode, and connector availability."""
+    ctx = accounts.resolve_account(acct) if acct is not None else None
+    probe_lock = ctx.lock_path("browser-probe.lock") if ctx is not None else (config.CACHE_DIR / "browser-probe.lock")
     try:
-        with config.file_lock(config.CACHE_DIR / "browser-probe.lock"):
+        with config.file_lock(probe_lock):
+            if ctx is not None:
+                return _probe_account(account, connector, acct=ctx)
             return _probe_account(account, connector)
     finally:
         if on_finish is not None:
             on_finish()
+        elif ctx is not None:
+            tab_pool.prune_idle_tabs(acct=ctx)
         else:
             tab_pool.prune_idle_tabs()

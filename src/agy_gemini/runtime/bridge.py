@@ -1500,6 +1500,7 @@ def _main(argv: list[str] | None = None) -> int:
     ap.add_argument("--window", type=float, default=10)
     ap.add_argument("--timeout", type=int, default=_env_int("AGY_GEMINI_TIMEOUT", 900))
     ap.add_argument("--account", default=account_default())
+    ap.add_argument("--account-id", dest="account_id", default="", help=argparse.SUPPRESS)
     ap.add_argument("--print-prompt", action="store_true")
     ap.add_argument("--probe", action="store_true")
     ap.add_argument("--prewarm", action="store_true")
@@ -1523,11 +1524,20 @@ def _main(argv: list[str] | None = None) -> int:
         runner.prune_idle_browser()
         return 0
     if a.prewarm:
-        prewarm_tab(account=a.account, sync=True)
-        runner.prune_idle_browser()
+        if a.account_id:
+            prewarm_tab(account=a.account, sync=True, acct=a.account_id)
+            chrome.prune_idle_tabs(acct=a.account_id)
+        else:
+            prewarm_tab(account=a.account, sync=True)
+            runner.prune_idle_browser()
         return 0
     if a.probe:
-        print(json.dumps(probe_account(account=a.account, connector=connector_name())))
+        info = (
+            probe_account(account=a.account, connector=connector_name(), acct=a.account_id)
+            if a.account_id
+            else probe_account(account=a.account, connector=connector_name())
+        )
+        print(json.dumps(info))
         return 0
 
     question = " ".join(a.question).strip() or sys.stdin.read().strip()

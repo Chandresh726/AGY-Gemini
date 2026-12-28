@@ -85,13 +85,15 @@ def active_session_ids() -> set[str]:
     return active
 
 
-def register_active_tab(run_key: str, target_id: str) -> None:
-    """Record the CDP target_id currently owned by an active run."""
+def register_active_tab(run_key: str, target_id: str, *, account_id: str = "") -> None:
+    """Record the CDP target_id (and optional account_id) currently owned by an active run."""
     key, tid = _safe_marker_name(run_key), (target_id or "").strip()
     if not key or not tid:
         return
+    acct = _safe_marker_name((account_id or "").strip().lower())
+    body = f"{os.getpid()}:{tid}:{acct}\n" if acct else f"{os.getpid()}:{tid}\n"
     try:
-        _io.write_private(_paths.ACTIVE_TABS_DIR / key, f"{os.getpid()}:{tid}\n", fsync=False)
+        _io.write_private(_paths.ACTIVE_TABS_DIR / key, body, fsync=False)
     except OSError:
         pass
 
@@ -112,14 +114,16 @@ def active_tab_for_run(run_key: str) -> str:
         return ""
     try:
         raw = (_paths.ACTIVE_TABS_DIR / key).read_text(encoding="utf-8").strip()
-        return raw.split(":", 1)[1].strip() if ":" in raw else raw
+        parts = raw.split(":", 2)
+        return parts[1].strip() if len(parts) >= 2 else raw
     except OSError:
         return ""
 
 
-def active_tab_targets(*, exclude_run_key: str = "") -> set[str]:
+def active_tab_targets(*, exclude_run_key: str = "", account_id: str = "") -> set[str]:
     """Return CDP target IDs currently owned by live runs (auto-prunes dead PIDs)."""
     exclude = _safe_marker_name(exclude_run_key)
+    want_acct = _safe_marker_name((account_id or "").strip().lower())
     targets: set[str] = set()
     try:
         entries = list(_paths.ACTIVE_TABS_DIR.glob("*"))
@@ -130,10 +134,19 @@ def active_tab_targets(*, exclude_run_key: str = "") -> set[str]:
             continue
         try:
             raw = f.read_text(encoding="utf-8").strip()
-            pid_s, tid = raw.split(":", 1) if ":" in raw else (f.name.split("-", 1)[0], raw)
+            parts = raw.split(":", 2)
+            if len(parts) >= 2:
+                pid_s, tid = parts[0], parts[1]
+                entry_acct = parts[2].strip() if len(parts) == 3 else ""
+            else:
+                pid_s, tid, entry_acct = f.name.split("-", 1)[0], raw, ""
             if not pid_alive(int(pid_s)):
                 f.unlink(missing_ok=True)
                 continue
+            if want_acct:
+                eff_acct = entry_acct or "primary"
+                if eff_acct != want_acct:
+                    continue
             if (tid := tid.strip()):
                 targets.add(tid)
         except (ValueError, OSError):
