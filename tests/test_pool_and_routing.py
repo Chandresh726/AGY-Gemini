@@ -779,6 +779,60 @@ class PoolAndRoutingTests(unittest.TestCase):
             self.assertFalse(chats.can_auto_drain(acct=disabled_ctx))
         m_up.assert_not_called()
 
+    def test_snapshot_usage_pcts_resets_expired_windows(self) -> None:
+        now = datetime.datetime(2026, 12, 28, 15, 0, 0, tzinfo=datetime.UTC)
+        past = (now - datetime.timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+        future = (now + datetime.timedelta(hours=4)).isoformat().replace("+00:00", "Z")
+        snap = usage.UsageSnapshot(
+            account=self.primary.email,
+            plan="PRO",
+            fetched_at=(now - datetime.timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+            windows=(
+                usage.UsageWindow(id="session", kind="session", label="Current usage", used_percent=100.0, resets_at=past),
+                usage.UsageWindow(id="weekly", kind="weekly", label="Weekly limit", used_percent=42.0, resets_at=future),
+            ),
+            account_id=self.primary.id,
+        )
+        usage._write_cache(snap, acct=self.primary)
+        s_pct, w_pct = pool.snapshot_usage_pcts(self.primary, now=now.timestamp())
+        self.assertEqual(s_pct, 0.0)
+        self.assertEqual(w_pct, 42.0)
+        with mock.patch.object(pool.chrome, "verification_active", return_value=False):
+            healths = pool.inspect_pool(now=now.timestamp())
+        by_id = {h.ctx.id: h for h in healths}
+        self.assertTrue(by_id["primary"].eligible)
+        self.assertEqual(by_id["primary"].session_pct, 0.0)
+
+    def test_needs_smart_launch_conditions(self) -> None:
+        now = datetime.datetime(2026, 12, 28, 15, 0, 0, tzinfo=datetime.UTC)
+        fetched_iso = (now - datetime.timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+        past_iso = (now - datetime.timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
+        future_iso = (now + datetime.timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+
+        # 1. No cache -> launch
+        self.assertTrue(usage._needs_smart_launch(None, ctx=self.primary, now=now.timestamp()))
+
+        # 2. Used window past resets_at -> launch
+        expired = usage.UsageSnapshot(
+            account=self.primary.email, plan="PRO", fetched_at=fetched_iso,
+            windows=(usage.UsageWindow(id="session", kind="session", label="Current", used_percent=100.0, resets_at=past_iso),),
+            account_id=self.primary.id,
+        )
+        self.assertTrue(usage._needs_smart_launch(expired, ctx=self.primary, now=now.timestamp()))
+
+        # 3. Future window, not used since fetched_at -> do NOT launch
+        fresh_unused = usage.UsageSnapshot(
+            account=self.primary.email, plan="PRO", fetched_at=fetched_iso,
+            windows=(usage.UsageWindow(id="session", kind="session", label="Current", used_percent=30.0, resets_at=future_iso),),
+            account_id=self.primary.id,
+        )
+        pool.touch_account_used(self.primary.id, now=(now - datetime.timedelta(minutes=20)).timestamp())
+        self.assertFalse(usage._needs_smart_launch(fresh_unused, ctx=self.primary, now=now.timestamp()))
+
+        # 4. Future window, account used AFTER fetched_at -> launch
+        pool.touch_account_used(self.primary.id, now=(now - datetime.timedelta(minutes=2)).timestamp())
+        self.assertTrue(usage._needs_smart_launch(fresh_unused, ctx=self.primary, now=now.timestamp()))
+
 
 if __name__ == "__main__":
     unittest.main()

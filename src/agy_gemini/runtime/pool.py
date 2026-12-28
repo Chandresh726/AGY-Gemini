@@ -119,6 +119,19 @@ def get_account_cooldown(account_id: str, *, now: float | None = None) -> dict |
     return entry
 
 
+def _parse_iso_ts(raw: str | None) -> float | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s)
+        return dt.timestamp() if dt.tzinfo is not None else None
+    except ValueError:
+        return None
+
+
 def earliest_pool_reset_iso(*, now: datetime.datetime | None = None) -> str | None:
     """Return the earliest future UTC ISO-8601 reset timestamp across enabled accounts.
 
@@ -145,13 +158,9 @@ def earliest_pool_reset_iso(*, now: datetime.datetime | None = None) -> str | No
             for win in snap.windows:
                 if win.used_percent is None or win.used_percent < 100.0 or not win.resets_at:
                     continue
-                try:
-                    raw = win.resets_at.strip()
-                    dt = datetime.datetime.fromisoformat(raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw)
-                    if dt.tzinfo is not None and dt.timestamp() > ref_ts:
-                        spent_resets.append(dt.timestamp())
-                except ValueError:
-                    continue
+                ts = _parse_iso_ts(win.resets_at)
+                if ts is not None and ts > ref_ts:
+                    spent_resets.append(ts)
             if spent_resets:
                 # For a single account, it unblocks when its latest spent window resets.
                 acct_reset = max(spent_resets)
@@ -188,22 +197,25 @@ class AccountHealth:
         return max(vals) if vals else 0.0
 
 
-def snapshot_usage_pcts(ctx: accounts.AccountContext) -> tuple[float | None, float | None]:
+def snapshot_usage_pcts(ctx: accounts.AccountContext, *, now: float | None = None) -> tuple[float | None, float | None]:
     try:
         snap = usage._read_cache(acct=ctx)
     except Exception:
         return None, None
     if snap is None:
         return None, None
+    cur_now = time.time() if now is None else float(now)
     s_pct: float | None = None
     w_pct: float | None = None
     for win in snap.windows:
         if win.used_percent is None:
             continue
+        reset_ts = _parse_iso_ts(win.resets_at)
+        pct = 0.0 if (reset_ts is not None and reset_ts <= cur_now) else float(win.used_percent)
         if win.kind == "session":
-            s_pct = float(win.used_percent) if s_pct is None else max(s_pct, float(win.used_percent))
+            s_pct = pct if s_pct is None else max(s_pct, pct)
         elif win.kind == "weekly":
-            w_pct = float(win.used_percent) if w_pct is None else max(w_pct, float(win.used_percent))
+            w_pct = pct if w_pct is None else max(w_pct, pct)
     return s_pct, w_pct
 
 
@@ -288,7 +300,7 @@ def inspect_pool(
         supports = config.account_supports_mode_model(
             acct_key, mode, norm_model, include_quota=False, strict=True,
         )
-        s_pct, w_pct = _snapshot_pcts(ctx)
+        s_pct, w_pct = _snapshot_pcts(ctx, now=cur_now)
 
         skip_reason = ""
         if aid in excluded:

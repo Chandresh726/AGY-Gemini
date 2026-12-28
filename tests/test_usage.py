@@ -124,7 +124,7 @@ class TestUsageHTTPAndCLI(unittest.TestCase):
         with mock.patch.object(usage, "fetch_usage", return_value=snap) as fetch_mock:
             resp_200 = asyncio.run(server.usage_endpoint(local_req))
         self.assertEqual(resp_200.status_code, 200)
-        fetch_mock.assert_called_once_with(force_refresh=False, ensure_running=False, allow_stale=True)
+        fetch_mock.assert_called_once_with(force_refresh=False, ensure_running=False, allow_stale=True, smart_launch=True)
         body = json.loads(resp_200.body.decode("utf-8"))
         self.assertEqual(body["version"], 1)
         self.assertEqual(body["accounts"][0]["providerInstanceId"], "agy-gemini")
@@ -138,7 +138,7 @@ class TestUsageHTTPAndCLI(unittest.TestCase):
         with mock.patch.object(usage, "fetch_usage", return_value=snap) as refresh_mock:
             resp_refresh = asyncio.run(server.usage_endpoint(refresh_req))
         self.assertEqual(resp_refresh.status_code, 200)
-        refresh_mock.assert_called_once_with(force_refresh=True, ensure_running=False, allow_stale=False)
+        refresh_mock.assert_called_once_with(force_refresh=True, ensure_running=False, allow_stale=False, smart_launch=True)
 
         # UsageError returns 503
         with mock.patch.object(usage, "fetch_usage", side_effect=usage.UsageError("browser stopped")):

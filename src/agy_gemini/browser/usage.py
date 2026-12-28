@@ -415,12 +415,61 @@ def _write_cache(snap: UsageSnapshot, *, acct: accounts.AccountContext | str | N
         pass
 
 
+def _parse_iso_ts(raw: str | None) -> float | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s)
+        return dt.timestamp() if dt.tzinfo is not None else None
+    except ValueError:
+        return None
+
+
+def _account_last_used_ts(ctx: accounts.AccountContext | None) -> float:
+    aid = ctx.id if ctx is not None else accounts.PRIMARY_ACCOUNT_ID
+    data = config.read_json(config.CACHE_DIR / "account-pool.json", None)
+    if not isinstance(data, dict):
+        return 0.0
+    last_used = data.get("last_used")
+    if not isinstance(last_used, dict):
+        return 0.0
+    try:
+        return float(last_used.get(aid) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _needs_smart_launch(
+    stale: UsageSnapshot | None,
+    *,
+    ctx: accounts.AccountContext | None,
+    now: float | None = None,
+) -> bool:
+    """Return True when a stopped browser should be launched to scrape fresh usage."""
+    if stale is None:
+        return True
+    cur_now = time.time() if now is None else float(now)
+    for win in stale.windows:
+        if (win.used_percent or 0.0) > 0.0:
+            reset_ts = _parse_iso_ts(win.resets_at)
+            if reset_ts is not None and reset_ts <= cur_now:
+                return True
+    fetched_ts = _parse_iso_ts(stale.fetched_at)
+    if fetched_ts is not None and _account_last_used_ts(ctx) > fetched_ts:
+        return True
+    return False
+
+
 def fetch_usage(
     *,
     force_refresh: bool = False,
     timeout: float = 20.0,
     ensure_running: bool = False,
     allow_stale: bool = False,
+    smart_launch: bool = False,
     acct: accounts.AccountContext | str | None = None,
 ) -> UsageSnapshot:
     """Read Gemini usage limits from https://gemini.google.com/usage using a temporary CDP tab."""
@@ -451,13 +500,19 @@ def fetch_usage(
 
             is_up = chrome.cdp_up(acct=ctx) if ctx is not None else chrome.cdp_up()
             if not is_up:
-                if ensure_running:
-                    if ctx is not None:
-                        chrome.ensure_browser(acct=ctx)
-                    else:
-                        chrome.ensure_browser()
+                stale = read_c(None)
+                should_launch = ensure_running or (smart_launch and _needs_smart_launch(stale, ctx=ctx))
+                if should_launch:
+                    try:
+                        if ctx is not None:
+                            chrome.ensure_browser(acct=ctx)
+                        else:
+                            chrome.ensure_browser()
+                    except Exception:
+                        if allow_stale and not force_refresh and stale is not None:
+                            return dataclasses.replace(stale, source="stale")
+                        raise
                 elif allow_stale and not force_refresh:
-                    stale = read_c(None)
                     if stale is not None:
                         return dataclasses.replace(stale, source="stale")
                     raise UsageError(
@@ -556,6 +611,7 @@ def fetch_all_usage(
     timeout: float = 20.0,
     ensure_running: bool = False,
     allow_stale: bool = True,
+    smart_launch: bool = False,
     enabled_only: bool = True,
 ) -> list[tuple[accounts.AccountContext, UsageSnapshot | None, str | None]]:
     """Fetch usage snapshots across all configured accounts (in parallel when > 1)."""
@@ -570,6 +626,7 @@ def fetch_all_usage(
                 timeout=timeout,
                 ensure_running=ensure_running,
                 allow_stale=allow_stale,
+                smart_launch=smart_launch,
                 acct=ctx,
             )
             return ctx, snap, None

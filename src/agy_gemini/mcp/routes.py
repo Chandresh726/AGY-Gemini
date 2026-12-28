@@ -117,6 +117,7 @@ async def usage_endpoint(request: Request) -> Response:
                 force_refresh=refresh,
                 ensure_running=ensure_browser,
                 allow_stale=not refresh,
+                smart_launch=True,
                 acct=ctx,
             )
         except usage.UsageError as exc:
@@ -134,6 +135,7 @@ async def usage_endpoint(request: Request) -> Response:
                 force_refresh=refresh,
                 ensure_running=ensure_browser,
                 allow_stale=not refresh,
+                smart_launch=True,
             )
         except Exception as exc:
             return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
@@ -160,6 +162,7 @@ async def usage_endpoint(request: Request) -> Response:
             force_refresh=refresh,
             ensure_running=ensure_browser,
             allow_stale=not refresh,
+            smart_launch=True,
         )
     except usage.UsageError as exc:
         return JSONResponse({"error": str(exc)}, status_code=503)
