@@ -8,30 +8,67 @@ import subprocess
 import sys
 
 from agy_gemini.browser import chrome
-from agy_gemini.core import config, winplat
+from agy_gemini.core import accounts, config, winplat
 from agy_gemini.runtime import runner
 
 
-def _stop_bridge_browser() -> int:
-    pid = config.read_pid(config.BROWSER_PID)
+def _extract_account_flag(argv: list[str]) -> tuple[str | None, list[str], str | None]:
+    """Extract optional ``--account VALUE`` or ``--account=VALUE`` from ``argv``."""
+    acct_ref: str | None = None
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--account":
+            if i + 1 >= len(argv) or not argv[i + 1].strip() or argv[i + 1].startswith("-"):
+                return None, out, "--account requires an account ID or email"
+            acct_ref = argv[i + 1].strip()
+            i += 2
+            continue
+        if tok.startswith("--account="):
+            val = tok.split("=", 1)[1].strip()
+            if not val:
+                return None, out, "--account requires an account ID or email"
+            acct_ref = val
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return acct_ref, out, None
+
+
+def _account_busy(acct: accounts.AccountContext | None) -> int:
+    if acct is not None and not acct.is_primary:
+        return len(config.active_tab_targets(account_id=acct.id))
+    return len(runner.active_runs())
+
+
+def _stop_bridge_browser(*, acct: accounts.AccountContext | None = None) -> int:
+    pid_file = acct.browser_pid if acct is not None else config.BROWSER_PID
+    port = acct.cdp_port if acct is not None else config.cdp_port()
+    pid = config.read_pid(pid_file)
     if pid and winplat.pid_alive(pid):
-        print(chrome.stop_browser())
+        print(chrome.stop_browser(acct=acct) if acct is not None else chrome.stop_browser())
         return 0
-    if chrome.cdp_up():
+    if chrome.cdp_up(acct=acct) if acct is not None else chrome.cdp_up():
         print(
-            f"Refusing to stop the browser on CDP port {config.cdp_port()}: AGY-Gemini did not start it "
-            f"(no live pid record in {config.BROWSER_PID}). Close it yourself.",
+            f"Refusing to stop the browser on CDP port {port}: AGY-Gemini did not start it "
+            f"(no live pid record in {pid_file}). Close it yourself.",
             file=sys.stderr,
         )
         return 1
-    config.BROWSER_PID.unlink(missing_ok=True)
-    print("Bridge browser is not running.")
+    pid_file.unlink(missing_ok=True)
+    label = f"Bridge browser ({acct.id})" if acct is not None else "Bridge browser"
+    print(f"{label} is not running.")
     return 0
 
 
-def _start_bridge_browser(*, visible: bool | None = None) -> int:
+def _start_bridge_browser(*, visible: bool | None = None, acct: accounts.AccountContext | None = None) -> int:
     try:
-        chrome.ensure_browser(visible=visible)
+        if acct is not None:
+            chrome.ensure_browser(visible=visible, acct=acct)
+        else:
+            chrome.ensure_browser(visible=visible)
         return 0
     except Exception as e:
         print(f"agy-gemini browser: {e}", file=sys.stderr)
@@ -50,8 +87,22 @@ def _restart_browser_if_running(no_restart: bool) -> int:
 
 
 def cmd_browser(argv: list[str]) -> int:
-    sub = argv[0] if argv else "show"
-    rest = argv[1:] if argv else []
+    acct_ref, clean_argv, err = _extract_account_flag(argv)
+    if err:
+        print(f"agy-gemini browser: {err}", file=sys.stderr)
+        return 2
+    acct_ctx: accounts.AccountContext | None = None
+    if acct_ref is not None:
+        acct_ctx = accounts.find_account(acct_ref)
+        if acct_ctx is None:
+            print(f"agy-gemini browser: unknown account {acct_ref!r}", file=sys.stderr)
+            return 2
+
+    sub = clean_argv[0] if clean_argv else "show"
+    rest = clean_argv[1:] if clean_argv else []
+    if acct_ctx is not None and sub in ("list", "use", "reset"):
+        print(f"agy-gemini browser {sub}: --account is not supported for global browser settings", file=sys.stderr)
+        return 2
     no_restart = sub in ("use", "reset") and "--no-restart" in rest
     if no_restart:
         rest = [a for a in rest if a != "--no-restart"]
@@ -60,24 +111,32 @@ def cmd_browser(argv: list[str]) -> int:
 
     if sub == "show":
         if rest:
-            print("usage: agy-gemini browser show", file=sys.stderr)
+            print("usage: agy-gemini browser show [--account ID]", file=sys.stderr)
             return 2
-        running, label = chrome.cdp_version()
+        running, label = chrome.cdp_version(acct=acct_ctx) if acct_ctx is not None else chrome.cdp_version()
         binary = chrome.browser_binary()
         configured = config.effective_setting("AGY_GEMINI_BROWSER", "")[0]
-        pid = config.read_pid(config.BROWSER_PID)
+        pid_file = acct_ctx.browser_pid if acct_ctx is not None else config.BROWSER_PID
+        pid = config.read_pid(pid_file)
         ours = bool(pid and winplat.pid_alive(pid))
+        if acct_ctx is not None:
+            acct_label = f"{acct_ctx.id} ({acct_ctx.email})" if acct_ctx.email else acct_ctx.id
+            print(f"Account:  {acct_label}")
         if configured and not binary:
             print(f"Browser:  {configured} (configured via AGY_GEMINI_BROWSER - NOT FOUND)")
         elif binary:
             print(f"Browser:  {binary}" + (" (configured)" if configured else " (auto-detected)"))
         else:
             print("Browser:  none found (install Chrome/Edge or run: agy-gemini browser use <name|path>)")
-        print(f"Profile:  {chrome.profile_dir()}\nCDP port: {config.cdp_port()}")
+        prof = chrome.profile_dir(acct=acct_ctx) if acct_ctx is not None else chrome.profile_dir()
+        port = acct_ctx.cdp_port if acct_ctx is not None else config.cdp_port()
+        print(f"Profile:  {prof}\nCDP port: {port}")
         if running:
             who = f"started by AGY-Gemini, pid {pid}" if ours else "not started by AGY-Gemini (attached)"
-            mode = "headless" if chrome.running_headless() else "visible"
-            print(f"Status:   running - {label or 'Chromium'} ({mode}, {who})\nTabs:     {len(chrome.cdp_pages())}")
+            is_hl = chrome.running_headless(acct=acct_ctx) if acct_ctx is not None else chrome.running_headless()
+            mode = "headless" if is_hl else "visible"
+            pages = chrome.cdp_pages(acct=acct_ctx) if acct_ctx is not None else chrome.cdp_pages()
+            print(f"Status:   running - {label or 'Chromium'} ({mode}, {who})\nTabs:     {len(pages)}")
         else:
             print("Status:   not running")
         return 0
@@ -134,23 +193,29 @@ def cmd_browser(argv: list[str]) -> int:
         force = "--force" in rest
         rest = [a for a in rest if a != "--force"]
         if len(rest) > 1:
-            print("usage: agy-gemini browser open [--force] [URL]", file=sys.stderr)
+            print("usage: agy-gemini browser open [--account ID] [--force] [URL]", file=sys.stderr)
             return 2
         url = rest[0] if rest else "https://gemini.google.com"
-        if chrome.running_headless():
-            if not force and runner.active_runs():
+        is_hl = chrome.running_headless(acct=acct_ctx) if acct_ctx is not None else chrome.running_headless()
+        if is_hl:
+            if not force and _account_busy(acct_ctx):
                 print(
                     "The bridge browser is in use. Wait for active turns before opening the sign-in window "
                     "(or pass --force to reopen visibly now).",
                     file=sys.stderr,
                 )
                 return 1
-            if rc := _stop_bridge_browser():
+            if rc := _stop_bridge_browser(acct=acct_ctx):
                 return rc
-        if rc := _start_bridge_browser(visible=True):
+        if rc := _start_bridge_browser(visible=True, acct=acct_ctx):
             return rc
         try:
-            r = chrome.open_tab(url, session="agyg-open")
+            sess_name = f"agyg-open-{acct_ctx.id}" if acct_ctx is not None else "agyg-open"
+            r = (
+                chrome.open_tab(url, session=sess_name, acct=acct_ctx)
+                if acct_ctx is not None
+                else chrome.open_tab(url, session=sess_name)
+            )
         except (OSError, subprocess.SubprocessError) as e:
             print(f"agy-gemini browser open: failed to open tab: {e}", file=sys.stderr)
             return 1
@@ -158,27 +223,32 @@ def cmd_browser(argv: list[str]) -> int:
             detail = (r.stderr or r.stdout or "").strip()
             print(f"agy-gemini browser open: failed to open tab ({detail or f'exit {r.returncode}'})", file=sys.stderr)
             return 1
-        print(f"Opened {url} in the bridge browser.")
+        target_lbl = f"bridge browser ({acct_ctx.id})" if acct_ctx is not None else "bridge browser"
+        print(f"Opened {url} in the {target_lbl}.")
         return 0
 
     if sub == "stop":
         if rest:
-            print("usage: agy-gemini browser stop", file=sys.stderr)
+            print("usage: agy-gemini browser stop [--account ID]", file=sys.stderr)
             return 2
-        return _stop_bridge_browser()
+        return _stop_bridge_browser(acct=acct_ctx)
 
     if sub == "restart":
         if rest:
-            print("usage: agy-gemini browser restart", file=sys.stderr)
+            print("usage: agy-gemini browser restart [--account ID]", file=sys.stderr)
             return 2
-        if runner.active_runs():
+        if _account_busy(acct_ctx):
             print("The bridge browser is in use. Wait for active turns before restarting it.", file=sys.stderr)
             return 1
-        if chrome.cdp_up() and (rc := _stop_bridge_browser()):
+        is_up = chrome.cdp_up(acct=acct_ctx) if acct_ctx is not None else chrome.cdp_up()
+        if is_up and (rc := _stop_bridge_browser(acct=acct_ctx)):
             return rc
-        rc = _start_bridge_browser()
+        rc = _start_bridge_browser(acct=acct_ctx)
         if rc == 0:
-            print(f"Bridge browser restarted (port {config.cdp_port()}, profile {chrome.profile_dir()}).")
+            port = acct_ctx.cdp_port if acct_ctx is not None else config.cdp_port()
+            prof = chrome.profile_dir(acct=acct_ctx) if acct_ctx is not None else chrome.profile_dir()
+            lbl = f"Bridge browser ({acct_ctx.id})" if acct_ctx is not None else "Bridge browser"
+            print(f"{lbl} restarted (port {port}, profile {prof}).")
         return rc
 
     print(f"unknown browser command {sub!r}; choose show|status, list, use, reset, open, restart or stop", file=sys.stderr)

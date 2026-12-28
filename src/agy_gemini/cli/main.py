@@ -99,7 +99,7 @@ COMMANDS: dict[str, CommandSpec] = {
     "status": CommandSpec(
         "Get started",
         "one-screen overview of server, browser, account, and settings",
-        "Usage: agy-gemini status [--json]\n\nShow version, MCP server, public URL, browser/CDP, account, model, and connector.",
+        "Usage: agy-gemini status [--account ID] [--json]\n\nShow version, MCP server, public URL, browser/CDP, account(s), model, and connector.",
         _lazy("cli.info_cmd", "cmd_status"),
     ),
     "doctor": CommandSpec(
@@ -135,7 +135,7 @@ COMMANDS: dict[str, CommandSpec] = {
     "usage": CommandSpec(
         "Use",
         "show Gemini session & weekly usage limits (or T3 Code HTTP quota URL/JSON)",
-        "Usage: agy-gemini usage [-r|--refresh] [--json | --t3] [--provider-id ID] [--url] [--no-launch]\n\n"
+        "Usage: agy-gemini usage [-r|--refresh] [--account ID] [--json | --t3] [--provider-id ID] [--url] [--no-launch]\n\n"
         "Reads https://gemini.google.com/usage over CDP without consuming an AI turn.\n"
         "Use --url to get the localhost HTTP quota source endpoint for T3 Code (Settings -> Providers -> Usage providers).",
         _lazy("cli.info_cmd", "cmd_usage"),
@@ -159,14 +159,17 @@ COMMANDS: dict[str, CommandSpec] = {
     "browser": CommandSpec(
         "Change settings",
         "inspect, choose, open, restart, or stop the bridge browser",
-        "Usage: agy-gemini browser [show|status | list | use NAME|PATH [--no-restart] | reset [--no-restart] | open [--force] [URL] | restart | stop]\n\n"
-        "Control the dedicated Chromium browser AGY-Gemini drives over CDP.",
+        "Usage: agy-gemini browser [--account ID] [show|status | list | use NAME|PATH [--no-restart] | reset [--no-restart] | open [--force] [URL] | restart | stop]\n\n"
+        "Control the dedicated Chromium browser AGY-Gemini drives over CDP (per-account with --account).",
         _lazy("cli.browser_cmd", "cmd_browser"),
     ),
     "account": CommandSpec(
         "Change settings",
-        "show, verify/set, or reset the Google account",
-        "Usage: agy-gemini account [show | use EMAIL | reset]\n\nInspect or pin AGY_GEMINI_ACCOUNT.",
+        "manage single or multi-account pool (list|add|probe|enable|disable|remove|strategy|show|use|reset)",
+        "Usage: agy-gemini account [show | list [--json] | add NAME [--email EMAIL] [--priority N] [--no-browser] |\n"
+        "                           probe [ID] | enable ID | disable ID | remove ID [--delete-profile] |\n"
+        "                           strategy [least_used|priority|round_robin|least_busy] | use EMAIL | reset]\n\n"
+        "Manage Google accounts, Chrome profiles, and multi-account load balancing.",
         _lazy("cli.settings_cmd", "cmd_account"),
     ),
     "model": CommandSpec(
@@ -213,7 +216,7 @@ COMMANDS: dict[str, CommandSpec] = {
     "chats": CommandSpec(
         "Maintenance",
         "inspect or clean up AGY-Gemini threads in the Gemini web UI",
-        "Usage: agy-gemini chats [status | clean [--all|--older-than H] [--dry-run] [--no-drain|--background] [--max-items N] | drain [--max-items N] [--background] [--force]]\n\n"
+        "Usage: agy-gemini chats [status [--account ID] | clean [--all|--older-than H] [--account ID] [--dry-run] [--no-drain|--background] [--max-items N] | drain [--account ID] [--max-items N] [--background] [--force] | retry [--account ID] ...]\n\n"
         "Only conversations recorded by AGY-Gemini in its local session cache are ever queued or deleted.",
         _lazy("cli.chats_cmd", "cmd_chats"),
     ),

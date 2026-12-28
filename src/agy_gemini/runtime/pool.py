@@ -130,7 +130,7 @@ class AccountHealth:
         return max(vals) if vals else 0.0
 
 
-def _snapshot_pcts(ctx: accounts.AccountContext) -> tuple[float | None, float | None]:
+def snapshot_usage_pcts(ctx: accounts.AccountContext) -> tuple[float | None, float | None]:
     try:
         snap = usage._read_cache(acct=ctx)
     except Exception:
@@ -147,6 +147,9 @@ def _snapshot_pcts(ctx: accounts.AccountContext) -> tuple[float | None, float | 
         elif win.kind == "weekly":
             w_pct = float(win.used_percent) if w_pct is None else max(w_pct, float(win.used_percent))
     return s_pct, w_pct
+
+
+_snapshot_pcts = snapshot_usage_pcts
 
 
 def effective_strategy() -> str:

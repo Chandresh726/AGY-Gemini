@@ -496,11 +496,13 @@ def check_account(br: Browser, account: str) -> str:
     return shown_email or account
 
 
-def detect_signed_in_account() -> str | None:
-    gem_tab = next((p for p in chrome.cdp_pages() if "gemini.google.com" in str(p.get("url") or "")), None)
+def detect_signed_in_account(*, acct: accounts.AccountContext | str | None = None) -> str | None:
+    acct_ctx = _resolve_bridge_acct(acct)
+    pages = chrome.cdp_pages(acct=acct_ctx) if acct_ctx is not None else chrome.cdp_pages()
+    gem_tab = next((p for p in pages if "gemini.google.com" in str(p.get("url") or "")), None)
     if not gem_tab or not gem_tab.get("id"):
         return None
-    br = Browser(session="agyg-account-check")
+    br = _new_browser(session="agyg-account-check", acct=acct_ctx)
     br.attach_target(str(gem_tab["id"]))
     js = ('location.hostname === "accounts.google.com" ? "__SIGNIN__" : '
           '[...document.querySelectorAll("a[aria-label^=\\"Google Account\\"]")].map(a=>a.getAttribute("aria-label")).join(" ")')

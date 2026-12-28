@@ -252,6 +252,18 @@ def registry_strategy() -> str:
     return raw if raw in VALID_LB_STRATEGIES else DEFAULT_LB_STRATEGY
 
 
+def set_registry_strategy(strategy: str) -> str:
+    """Persist the load-balancing strategy in ``accounts.json``."""
+    norm = str(strategy or "").strip().lower()
+    if norm not in VALID_LB_STRATEGIES:
+        raise ValueError(f"invalid strategy {strategy!r}; choose one of: {', '.join(VALID_LB_STRATEGIES)}")
+    with _state.file_lock(_registry_path().with_suffix(".lock")):
+        data = _ensure_registry_seeded_locked()
+        data["strategy"] = norm
+        save_registry_raw(data)
+    return norm
+
+
 def list_accounts(*, enabled_only: bool = False) -> list[AccountContext]:
     """Return configured accounts, synthesizing ``primary`` when no registry file exists."""
     data = load_registry_raw()

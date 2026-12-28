@@ -52,8 +52,23 @@ def write_queue(data: dict[str, dict]) -> None:
     config.write_json(config.DELETE_QUEUE_FILE, data, fsync=False)
 
 
-def pending_count() -> int:
-    return len(read_queue())
+def item_account_id(item: dict) -> str:
+    """Return the canonical account ID owning ``item`` (consistent with drain routing)."""
+    ctx, missing = _resolve_item_account(item)
+    if ctx is not None:
+        return ctx.id
+    if missing:
+        return str((item or {}).get("account_id") or "").strip().lower()
+    return accounts.PRIMARY_ACCOUNT_ID
+
+
+def pending_count(*, account_id: str = "") -> int:
+    q = read_queue()
+    if not account_id:
+        return len(q)
+    matched = accounts.find_account(account_id)
+    target_aid = matched.id if matched is not None else account_id.strip().lower()
+    return sum(1 for entry in q.values() if isinstance(entry, dict) and item_account_id(entry) == target_aid)
 
 
 def read_failed() -> dict[str, dict]:
@@ -72,18 +87,25 @@ def failed_count() -> int:
     return len(read_failed())
 
 
-def requeue_failed() -> int:
+def requeue_failed(*, account_id: str = "") -> int:
     """Move dead-lettered chats back into the delete queue with reset attempt counts."""
+    raw_filter = (account_id or "").strip()
+    matched_filter = accounts.find_account(raw_filter) if raw_filter else None
+    filter_aid = matched_filter.id if matched_filter is not None else raw_filter.lower()
     with config.file_lock(config.DELETE_QUEUE_FILE.with_suffix(".lock")):
         failed = read_failed()
         if not failed:
             return 0
         q = read_queue()
+        remaining_failed: dict = {}
         now = round(time.time(), 1)
         moved = 0
         for cid, entry in failed.items():
             url = str(entry.get("url") or "")
             if not url or not chrome.conversation_id(url):
+                continue
+            if filter_aid and item_account_id(entry) != filter_aid:
+                remaining_failed[cid] = entry
                 continue
             if cid not in q:
                 item: dict = {
@@ -98,7 +120,7 @@ def requeue_failed() -> int:
                 q[cid] = item
                 moved += 1
         write_queue(q)
-        write_failed({})
+        write_failed(remaining_failed)
     return moved
 
 
@@ -512,8 +534,8 @@ def drain_delete_queue(
             pass
 
 
-def spawn_drain_background(*, max_items: int | None = None) -> bool:
-    if not pending_count():
+def spawn_drain_background(*, max_items: int | None = None, account_id: str = "") -> bool:
+    if not (pending_count(account_id=account_id) if account_id else pending_count()):
         return False
     limit = max(1, int(config.auto_delete_max_items() if max_items is None else max_items))
     try:
@@ -529,6 +551,8 @@ def spawn_drain_background(*, max_items: int | None = None) -> bool:
             log_fd = None
         argv = [winplat.pythonw_executable(config.BRIDGE_CMD[0]), *config.BRIDGE_CMD[1:],
                 "--drain-delete-queue", "--max-items", str(limit)]
+        if (aid := (account_id or "").strip()):
+            argv.extend(["--account-id", aid])
         winplat.popen_detached(
             argv,
             stdout=log_fd if log_fd is not None else subprocess.DEVNULL,
