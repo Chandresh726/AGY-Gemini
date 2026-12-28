@@ -833,6 +833,24 @@ class PoolAndRoutingTests(unittest.TestCase):
         pool.touch_account_used(self.primary.id, now=(now - datetime.timedelta(minutes=2)).timestamp())
         self.assertTrue(usage._needs_smart_launch(fresh_unused, ctx=self.primary, now=now.timestamp()))
 
+    def test_window_corner_primary_bottom_left_secondary_bottom_right(self) -> None:
+        from agy_gemini.browser import cdp, launcher
+        from agy_gemini.core import winplat
+
+        wa = (0, 0, 1920, 1040)
+        self.assertEqual(winplat.bottom_left_window_position(800, 600, area=wa), (0, 440))
+        self.assertEqual(winplat.bottom_right_window_position(800, 600, area=wa), (1120, 440))
+        self.assertEqual(launcher._window_corner(self.primary), "bottom_left")
+        self.assertEqual(launcher._window_corner(self.work), "bottom_right")
+
+        sess = object.__new__(cdp.CDPSession)
+        sent: list[tuple[str, dict]] = []
+        sess.send = lambda method, params=None, **_kw: sent.append((method, params or {}))
+        sess._move_to_bottom_left_if_top_left(
+            7, {"left": 0, "top": 440, "width": 800, "height": 600, "windowState": "normal"}, wa, corner="bottom_right",
+        )
+        self.assertEqual(sent, [("Browser.setWindowBounds", {"windowId": 7, "bounds": {"left": 1120, "top": 440}})])
+
 
 if __name__ == "__main__":
     unittest.main()

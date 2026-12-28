@@ -225,6 +225,16 @@ def bottom_left_window_position(width: int = 800, height: int = 600,
     return int(left), max(int(top), int(bottom) - max(1, int(height)))
 
 
+def bottom_right_window_position(width: int = 800, height: int = 600,
+                                 area: tuple[int, int, int, int] | None = None) -> tuple[int, int] | None:
+    """Compute ``(left, top)`` placing a ``width x height`` window at the bottom-right of the work area."""
+    wa = area if area is not None else work_area()
+    if not wa:
+        return None
+    left, top, right, bottom = wa
+    return max(int(left), int(right) - max(1, int(width))), max(int(top), int(bottom) - max(1, int(height)))
+
+
 def minimize_pid_windows(pid: int) -> int:
     """Minimize visible, non-minimized top-level windows owned by ``pid`` without stealing focus."""
     if not IS_WINDOWS or not pid or pid <= 0 or _user32 is None or _WNDENUMPROC is None:

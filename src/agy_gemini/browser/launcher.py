@@ -152,27 +152,49 @@ def _with_target_session(
             sess.close(close_target=False)
 
 
+def _window_corner(acct: accounts.AccountContext | str | None = None) -> str:
+    ctx = _ctx(acct)
+    return "bottom_right" if (ctx is not None and not ctx.is_primary) else "bottom_left"
+
+
 def restore_window(target_id: str = "", *, acct: accounts.AccountContext | str | None = None) -> bool:
     wa = _auto_window_work_area()
+    corner = _window_corner(acct)
     if acct is not None:
-        return _with_target_session(target_id, lambda sess: sess.restore_window(work_area=wa), acct=acct)
+        fn = (
+            (lambda sess: sess.restore_window(work_area=wa, corner=corner))
+            if corner != "bottom_left"
+            else (lambda sess: sess.restore_window(work_area=wa))
+        )
+        return _with_target_session(target_id, fn, acct=acct)
     return _with_target_session(target_id, lambda sess: sess.restore_window(work_area=wa))
 
 
 def position_window_bottom_left(target_id: str = "", *, acct: accounts.AccountContext | str | None = None) -> bool:
     wa = _auto_window_work_area()
+    corner = _window_corner(acct)
     if acct is not None:
-        return _with_target_session(target_id, lambda sess: sess.position_window_bottom_left(work_area=wa), acct=acct)
+        fn = (
+            (lambda sess: sess.position_window_bottom_left(work_area=wa, corner=corner))
+            if corner != "bottom_left"
+            else (lambda sess: sess.position_window_bottom_left(work_area=wa))
+        )
+        return _with_target_session(target_id, fn, acct=acct)
     return _with_target_session(target_id, lambda sess: sess.position_window_bottom_left(work_area=wa))
 
 
 def minimize_window(target_id: str = "", *, acct: accounts.AccountContext | str | None = None) -> bool:
     wa = _auto_window_work_area()
-    ok = (
-        _with_target_session(target_id, lambda sess: sess.minimize_window(work_area=wa), acct=acct)
-        if acct is not None
-        else _with_target_session(target_id, lambda sess: sess.minimize_window(work_area=wa))
-    )
+    corner = _window_corner(acct)
+    if acct is not None:
+        fn = (
+            (lambda sess: sess.minimize_window(work_area=wa, corner=corner))
+            if corner != "bottom_left"
+            else (lambda sess: sess.minimize_window(work_area=wa))
+        )
+        ok = _with_target_session(target_id, fn, acct=acct)
+    else:
+        ok = _with_target_session(target_id, lambda sess: sess.minimize_window(work_area=wa))
     ctx = _ctx(acct)
     pid_file = ctx.browser_pid if ctx is not None else config.BROWSER_PID
     pid = config.read_pid(pid_file) if pid_file.exists() else None
@@ -291,7 +313,12 @@ def _launch_browser(*, visible: bool | None, acct: accounts.AccountContext | str
     else:
         no_activate = visible is None and not bool(arg_flags & _EXPLICIT_WINDOW_FLAGS)
         if "--window-position" not in arg_flags and not bool(arg_flags & _EXPLICIT_WINDOW_FLAGS):
-            if (pos := winplat.bottom_left_window_position(_DEFAULT_WINDOW_WIDTH, _DEFAULT_WINDOW_HEIGHT)):
+            pos_fn = (
+                winplat.bottom_right_window_position
+                if _window_corner(ctx) == "bottom_right"
+                else winplat.bottom_left_window_position
+            )
+            if (pos := pos_fn(_DEFAULT_WINDOW_WIDTH, _DEFAULT_WINDOW_HEIGHT)):
                 args.append(f"--window-position={pos[0]},{pos[1]}")
                 if "--window-size" not in arg_flags:
                     args.append(f"--window-size={_DEFAULT_WINDOW_WIDTH},{_DEFAULT_WINDOW_HEIGHT}")

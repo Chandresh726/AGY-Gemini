@@ -343,34 +343,51 @@ class CDPSession:
         except CDPError:
             return False
 
-    def _move_to_bottom_left_if_top_left(self, wid: int, bounds: dict, work_area: tuple[int, int, int, int] | None) -> None:
+    def _move_to_bottom_left_if_top_left(
+        self,
+        wid: int,
+        bounds: dict,
+        work_area: tuple[int, int, int, int] | None,
+        *,
+        corner: str = "bottom_left",
+    ) -> None:
         if not work_area or bounds.get("windowState") not in (None, "normal"):
             return
-        wa_left, wa_top, _wa_right, wa_bottom = work_area
+        wa_left, wa_top, wa_right, wa_bottom = work_area
         cur_left, cur_top = bounds.get("left"), bounds.get("top")
-        if cur_left is None or cur_top is None or cur_left > wa_left + 16 or cur_top > wa_top + 16:
+        if cur_left is None or cur_top is None:
             return
+        width = int(bounds.get("width") or 800)
         height = int(bounds.get("height") or 600)
         new_top = max(int(wa_top), int(wa_bottom) - max(1, height))
-        if int(cur_left) == int(wa_left) and int(cur_top) == new_top:
+        if corner == "bottom_right":
+            # Move secondary windows that are parked at top-left or default bottom-left.
+            if cur_left > wa_left + 16:
+                return
+            new_left = max(int(wa_left), int(wa_right) - max(1, width))
+        else:
+            if cur_left > wa_left + 16 or cur_top > wa_top + 16:
+                return
+            new_left = int(wa_left)
+        if int(cur_left) == new_left and int(cur_top) == new_top:
             return
-        self.send("Browser.setWindowBounds", {"windowId": wid, "bounds": {"left": int(wa_left), "top": new_top}}, timeout=5.0, retry=False)
+        self.send("Browser.setWindowBounds", {"windowId": wid, "bounds": {"left": new_left, "top": new_top}}, timeout=5.0, retry=False)
 
-    def minimize_window(self, *, work_area: tuple[int, int, int, int] | None = None) -> bool:
+    def minimize_window(self, *, work_area: tuple[int, int, int, int] | None = None, corner: str = "bottom_left") -> bool:
         try:
             info = self.send("Browser.getWindowForTarget", timeout=5.0, retry=False)
             wid = info.get("windowId") if isinstance(info, dict) else None
             bounds = info.get("bounds") if isinstance(info, dict) else None
             if wid is not None and isinstance(bounds, dict):
-                self._move_to_bottom_left_if_top_left(wid, bounds, work_area)
+                self._move_to_bottom_left_if_top_left(wid, bounds, work_area, corner=corner)
                 if bounds.get("windowState") != "minimized":
                     self.send("Browser.setWindowBounds", {"windowId": wid, "bounds": {"windowState": "minimized"}}, timeout=5.0, retry=False)
             return True
         except CDPError:
             return False
 
-    def position_window_bottom_left(self, *, work_area: tuple[int, int, int, int] | None = None) -> bool:
-        """Ensure the window is in ``normal`` state at bottom-left without bringing it to the foreground."""
+    def position_window_bottom_left(self, *, work_area: tuple[int, int, int, int] | None = None, corner: str = "bottom_left") -> bool:
+        """Ensure the window is in ``normal`` state at its default corner without bringing it to the foreground."""
         try:
             info = self.send("Browser.getWindowForTarget", timeout=5.0, retry=False)
             wid = info.get("windowId") if isinstance(info, dict) else None
@@ -379,12 +396,12 @@ class CDPSession:
                 if bounds.get("windowState") == "minimized":
                     self.send("Browser.setWindowBounds", {"windowId": wid, "bounds": {"windowState": "normal"}}, timeout=5.0, retry=False)
                     bounds = {**bounds, "windowState": "normal"}
-                self._move_to_bottom_left_if_top_left(wid, bounds, work_area)
+                self._move_to_bottom_left_if_top_left(wid, bounds, work_area, corner=corner)
             return True
         except CDPError:
             return False
 
-    def restore_window(self, *, work_area: tuple[int, int, int, int] | None = None) -> bool:
+    def restore_window(self, *, work_area: tuple[int, int, int, int] | None = None, corner: str = "bottom_left") -> bool:
         try:
             info = self.send("Browser.getWindowForTarget", timeout=5.0, retry=False)
             wid = info.get("windowId") if isinstance(info, dict) else None
@@ -393,7 +410,7 @@ class CDPSession:
                 if bounds.get("windowState") == "minimized":
                     self.send("Browser.setWindowBounds", {"windowId": wid, "bounds": {"windowState": "normal"}}, timeout=5.0, retry=False)
                     bounds = {**bounds, "windowState": "normal"}
-                self._move_to_bottom_left_if_top_left(wid, bounds, work_area)
+                self._move_to_bottom_left_if_top_left(wid, bounds, work_area, corner=corner)
             self.bring_to_front()
             return True
         except CDPError:
