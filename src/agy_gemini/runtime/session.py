@@ -35,7 +35,7 @@ EXIT_HINTS = {
     CHAT_BUSY_EXIT: "The saved Gemini conversation is still responding. Try again once it finishes.",
 }
 SAVED = (
-    "cwd", "mode", "model", "thought_level", "started", "chat", "chat_account", "chat_mode",
+    "cwd", "mode", "model", "thought_level", "started", "chat", "chat_account", "chat_account_id", "chat_mode",
     "qids", "pinned_qids", "plan", "chat_turns", "chat_est_tokens", "chat_tool_calls",
     "chat_dom_chars", "last_turn_ts", "prior_chats", "title",
     "reset_through_qid", "compacted_through_qid", "compacted_at", "compact_failures",
@@ -144,6 +144,7 @@ def record_turn_qid(session: Session, run_qids: list[str], text: str) -> None:
 def reset_session_context(session: Session, *, persist: bool = False) -> None:
     """Clear conversation, plan, and compaction state for a clean-slate /new reset."""
     session.chat = session.chat_account = None
+    session.chat_account_id = ""
     session.chat_mode = ""
     session.chat_turns = 0
     session.chat_est_tokens = 0
@@ -201,6 +202,7 @@ class Session:
     timeout: str | None = None
     account: str | None = None
     chat_account: str | None = None
+    chat_account_id: str = ""
     chat_mode: str = ""
     chat_turns: int = 0
     chat_est_tokens: int = 0
@@ -250,6 +252,7 @@ class Session:
         self.qids = list(self.qids or [])
         self.pinned_qids = [str(q) for q in (self.pinned_qids or []) if q]
         self.plan = normalize_plan_entries(self.plan)
+        self.chat_account_id = str(self.chat_account_id or "").strip().lower()
         self.chat_mode = str(self.chat_mode or "").strip().lower()
         if self.chat_mode not in ("chat", "task"):
             self.chat_mode = self.mode if self.chat else ""
@@ -298,6 +301,7 @@ class Session:
             started=bool(data.get("started", False)),
             chat=data.get("chat"),
             chat_account=data.get("chat_account"),
+            chat_account_id=str(data.get("chat_account_id") or ""),
             chat_mode=str(data.get("chat_mode") or ""),
             qids=data.get("qids") or [],
             pinned_qids=data.get("pinned_qids") or [],

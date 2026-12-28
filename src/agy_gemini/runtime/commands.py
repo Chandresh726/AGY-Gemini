@@ -139,6 +139,8 @@ async def _handle_status(session: Any, _args: str) -> str:
     if session.id and runner.Session.exists(session.id):
         fresh = runner.Session.load(session.id, session.cwd)
         session.chat = fresh.chat
+        session.chat_account = fresh.chat_account
+        session.chat_account_id = fresh.chat_account_id
         session.chat_turns = fresh.chat_turns
         session.chat_est_tokens = fresh.chat_est_tokens
         session.chat_tool_calls = fresh.chat_tool_calls
@@ -173,11 +175,21 @@ async def _handle_status(session: Any, _args: str) -> str:
         f"- **Turns:** {turns_str}",
         f"- **Context pressure:** {pressure_str}",
         f"- **Gemini chat:** {session.chat or '(none — fresh chat on next turn)'}",
+    ]
+    if accounts.is_multi_account() or getattr(session, "chat_account_id", ""):
+        from agy_gemini.runtime import pool
+
+        aid = getattr(session, "chat_account_id", "") or "auto"
+        email = getattr(session, "chat_account", "") or ""
+        acct_str = f"`{aid}` ({email})" if email else f"`{aid}`"
+        enabled_n = len(accounts.enabled_accounts())
+        lines.append(f"- **Account:** {acct_str} | pool `{enabled_n}` enabled | strategy `{pool.effective_strategy()}`")
+    lines.extend([
         f"- **Compaction:** auto `{'on' if config.auto_compact_enabled() else 'off'}` | fallback `{config.compact_mode()}/{config.compact_model()}` | checkpoint {compact_ckpt}",
         f"- **Chat cleanup:** auto-delete `{'on' if config.auto_delete_chats_enabled() else 'off'}` | TTL `{ttl_str}` | queued `{pending}` | failed `{failed}`",
         f"- **Permissions:** `{'approval-required' if config.require_permission_enabled() else 'auto'}` (`AGY_GEMINI_REQUIRE_PERMISSION`)",
         f"- **MCP server:** `{'healthy' if mcp_ok else 'unreachable'}` (`127.0.0.1:{port}`)",
-    ]
+    ])
     return "\n".join(lines)
 
 

@@ -271,6 +271,11 @@ def list_accounts(*, enabled_only: bool = False) -> list[AccountContext]:
     return parsed
 
 
+def enabled_accounts() -> list[AccountContext]:
+    """Return all enabled accounts ordered by (priority, id)."""
+    return list_accounts(enabled_only=True)
+
+
 def is_multi_account() -> bool:
     return len(list_accounts()) > 1
 

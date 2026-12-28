@@ -11,8 +11,8 @@ import time
 from pathlib import Path
 
 from agy_gemini.browser import chrome
-from agy_gemini.core import config, winplat
-from agy_gemini.runtime import activity, chats, compaction, skills
+from agy_gemini.core import accounts, config, winplat
+from agy_gemini.runtime import activity, chats, compaction, pool, skills
 from agy_gemini.runtime.activity import (  # noqa: F401
     ABS_PATH,
     INBOX_TOOLS,
@@ -102,6 +102,11 @@ async def tail_activity(
     )
 
 
+def _session_acct(session: Session, account_id: str | None = None) -> accounts.AccountContext | None:
+    aid = str(account_id or session.chat_account_id or "").strip()
+    return accounts.find_account(aid) if aid else None
+
+
 def close_tab(
     session: Session,
     *,
@@ -109,46 +114,77 @@ def close_tab(
     chat_url: str | None = None,
     cancelled: bool | None = None,
     close_target_only: bool = False,
+    acct: accounts.AccountContext | None = None,
 ) -> None:
+    acct_ctx = acct if acct is not None else _session_acct(session)
     tid = config.active_tab_for_run(session.run_key or "") if target_id is None else target_id
     url = session.chat if chat_url is None else chat_url
     is_cancelled = session.cancelled if cancelled is None else cancelled
     try:
         if is_cancelled and not session._stop_sent:
             session._stop_sent = True
-            if (stopped := chrome.stop_chat_tabs(url, target_id=tid)):
+            stopped = (
+                chrome.stop_chat_tabs(url, target_id=tid, acct=acct_ctx)
+                if acct_ctx is not None
+                else chrome.stop_chat_tabs(url, target_id=tid)
+            )
+            if stopped:
                 config.debug(f"clicked Stop on {stopped} tab(s) for {session.id}")
         if close_target_only:
-            if tid and chrome.close_cdp_target(tid):
+            if tid and (chrome.close_cdp_target(tid, acct=acct_ctx) if acct_ctx is not None else chrome.close_cdp_target(tid)):
                 config.debug(f"closed cancelled tab target {tid} for {session.id}")
-        elif (count := chrome.close_chat_tabs(url)):
+        elif (count := (chrome.close_chat_tabs(url, acct=acct_ctx) if acct_ctx is not None else chrome.close_chat_tabs(url))):
             config.debug(f"closed {count} tab(s) for {url}")
-        elif is_cancelled and tid and chrome.close_cdp_target(tid):
+        elif is_cancelled and tid and (chrome.close_cdp_target(tid, acct=acct_ctx) if acct_ctx is not None else chrome.close_cdp_target(tid)):
             config.debug(f"closed cancelled tab target {tid} for {session.id}")
     except (OSError, ValueError) as e:
         config.debug(f"close tab via CDP: {e}")
     try:
-        chrome.release_warm_tab(owner=session.run_key or "")
+        if acct_ctx is not None:
+            chrome.release_warm_tab(owner=session.run_key or "", acct=acct_ctx)
+        else:
+            chrome.release_warm_tab(owner=session.run_key or "")
     except Exception as e:
         config.debug(f"release warm tab: {e}")
 
 
-def prune_idle_browser() -> bool:
+def prune_idle_browser(acct: accounts.AccountContext | str | None = None) -> bool:
+    if isinstance(acct, str) and acct:
+        acct_ctx = accounts.find_account(acct)
+        if acct_ctx is None:
+            return False
+    elif isinstance(acct, accounts.AccountContext):
+        acct_ctx = acct
+    else:
+        acct_ctx = None
+    tabs_lock = acct_ctx.lock_path("browser-tabs.lock") if acct_ctx is not None else (config.CACHE_DIR / "browser-tabs.lock")
+    probe_lock = acct_ctx.lock_path("browser-probe.lock") if acct_ctx is not None else (config.CACHE_DIR / "browser-probe.lock")
+    verify_flag = (acct_ctx.cache_dir / "verify-visible.flag") if acct_ctx is not None else (config.CACHE_DIR / "verify-visible.flag")
+    if acct_ctx is not None:
+        acct_ctx.cache_dir.mkdir(parents=True, exist_ok=True)
     try:
-        with config.file_lock(config.CACHE_DIR / "browser-tabs.lock"):
-            if active_runs():
+        with config.file_lock(tabs_lock):
+            if acct_ctx is not None and not acct_ctx.is_primary:
+                if config.active_tab_targets(account_id=acct_ctx.id):
+                    return False
+            elif active_runs():
                 return False
-            with config.file_lock(config.CACHE_DIR / "browser-probe.lock", blocking=False):
+            with config.file_lock(probe_lock, blocking=False):
                 try:
                     from agy_gemini.browser import usage
 
-                    usage.refresh_usage_if_stale()
+                    if acct_ctx is not None:
+                        usage.refresh_usage_if_stale(acct=acct_ctx)
+                    else:
+                        usage.refresh_usage_if_stale()
                 except Exception as e:
                     config.debug(f"pre-prune usage refresh skipped: {e}")
-                chrome.prune_idle_tabs()
-                verify_flag = config.CACHE_DIR / "verify-visible.flag"
+                if acct_ctx is not None:
+                    chrome.prune_idle_tabs(acct=acct_ctx)
+                else:
+                    chrome.prune_idle_tabs()
                 if verify_flag.exists() and config.headless_browser_enabled():
-                    is_headless = chrome.running_headless()
+                    is_headless = chrome.running_headless(acct=acct_ctx) if acct_ctx is not None else chrome.running_headless()
                     if is_headless is False:
                         cooldown = config.verify_visible_cooldown_seconds()
                         try:
@@ -157,10 +193,18 @@ def prune_idle_browser() -> bool:
                             flag_ts = 0.0
                         if cooldown > 0 and flag_ts > 0 and (time.time() - flag_ts) < cooldown:
                             return True
-                        chrome.stop_browser()
+                        if acct_ctx is not None:
+                            chrome.stop_browser(acct=acct_ctx)
+                        else:
+                            chrome.stop_browser()
                     elif is_headless is None:
-                        chrome.clear_stale_pid()
+                        if acct_ctx is not None:
+                            chrome.clear_stale_pid(acct=acct_ctx)
+                        else:
+                            chrome.clear_stale_pid()
                     verify_flag.unlink(missing_ok=True)
+            if accounts.is_multi_account():
+                pool.reap_idle_browsers()
             return True
     except (OSError, TimeoutError):
         return False
@@ -173,13 +217,17 @@ def cancel(session: Session) -> None:
     if session.proc and session.proc.returncode is None:
         tid = config.active_tab_for_run(session.run_key or "")
         chat_url = session.chat
+        acct_ctx = _session_acct(session)
         if (tid or chat_url) and not session._stop_sent:
             session._stop_sent = True
             abort = threading.Event()
             session._stop_abort = abort
+            stop_kwargs: dict[str, object] = {"chat_url": chat_url, "target_id": tid, "abort": abort}
+            if acct_ctx is not None:
+                stop_kwargs["acct"] = acct_ctx
             t = threading.Thread(
                 target=chrome.stop_chat_tabs,
-                kwargs={"chat_url": chat_url, "target_id": tid, "abort": abort},
+                kwargs=stop_kwargs,
                 daemon=True,
             )
             session._stop_thread = t
@@ -195,7 +243,15 @@ def _archive_chat(session: Session, url: str | None) -> None:
         session.prior_chats = (session.prior_chats + [url])[-10:]
     if url and config.auto_delete_chats_enabled():
         try:
-            chats.enqueue_chat(url, account=session.chat_account or session.account or "", reason="rollover")
+            if session.chat_account_id:
+                chats.enqueue_chat(
+                    url,
+                    account=session.chat_account or session.account or "",
+                    account_id=session.chat_account_id,
+                    reason="rollover",
+                )
+            else:
+                chats.enqueue_chat(url, account=session.chat_account or session.account or "", reason="rollover")
         except OSError:
             pass
 
@@ -205,6 +261,7 @@ def _rollover_chat(session: Session, url: str | None, *, started: bool | None = 
     if url:
         _archive_chat(session, url)
     session.chat = session.chat_account = None
+    session.chat_account_id = ""
     session.chat_mode, session.chat_turns = "", 0
     session.chat_est_tokens = 0
     session.chat_tool_calls = 0
@@ -225,6 +282,8 @@ def _build_bridge_argv(
     mode_override: str | None = None,
     model_override: str | None = None,
     skip_model: bool = False,
+    account_id: str = "",
+    account_email: str = "",
 ) -> list[str]:
     mode = "task" if (mode_override or session.mode) == "task" else "chat"
     model = model_override or session.model
@@ -238,14 +297,18 @@ def _build_bridge_argv(
         argv.append("--persistent-chat")
     if mode == "task":
         argv.append("--task")
-    elif not skip_model and not model_override and session.thought_level and config.model_supports_thought_level(mode, model, session.account):
+    elif not skip_model and not model_override and session.thought_level and config.model_supports_thought_level(mode, model, account_email or session.account):
         argv.extend(["--thought-level", session.thought_level])
     argv.extend(["--window", window, "--timeout", timeout])
+    if account_id:
+        argv.extend(["--account-id", account_id])
     if resume:
         argv.extend(["--resume-chat", resume, "--account", session.chat_account])
         if session.last_turn_cancelled:
             argv.append("--stop-if-busy")
-    elif session.account:
+    elif account_email:
+        argv.extend(["--account", account_email])
+    elif not account_id and session.account:
         argv.extend(["--account", session.account])
     if not resume and (not session.started or window == "0" or (not session.chat and bool(session.compacted_at))):
         argv.append("--new")
@@ -284,17 +347,33 @@ async def compact_session(
     )
 
 
-async def _post_turn_housekeeping(session: Session, *, cancelled: bool, account: str | None) -> None:
+async def _post_turn_housekeeping(
+    session: Session,
+    *,
+    cancelled: bool,
+    account: str | None,
+    account_id: str = "",
+) -> None:
     try:
-        idle = await asyncio.to_thread(prune_idle_browser)
+        acct_ctx = _session_acct(session, account_id)
+        idle = await asyncio.to_thread(prune_idle_browser, acct_ctx) if acct_ctx is not None else await asyncio.to_thread(prune_idle_browser)
         if idle and not cancelled and config.warm_tab_enabled():
-            await asyncio.to_thread(chrome.prewarm_tab, account=account)
+            if acct_ctx is not None:
+                await asyncio.to_thread(chrome.prewarm_tab, account=account, acct=acct_ctx)
+            else:
+                await asyncio.to_thread(chrome.prewarm_tab, account=account)
         if idle:
             await asyncio.to_thread(chats.prune_empty_sessions)
         if config.auto_delete_chats_enabled():
             await asyncio.to_thread(chats.enqueue_stale_sessions)
-            if idle and chats.pending_count() > 0 and await asyncio.to_thread(chats.can_auto_drain):
-                await asyncio.to_thread(chats.spawn_drain_background)
+            if idle and chats.pending_count() > 0:
+                can_drain = (
+                    await asyncio.to_thread(chats.can_auto_drain, acct=acct_ctx)
+                    if acct_ctx is not None
+                    else await asyncio.to_thread(chats.can_auto_drain)
+                )
+                if can_drain:
+                    await asyncio.to_thread(chats.spawn_drain_background)
     except Exception as exc:
         config.debug(f"post-turn housekeeping: {exc}")
 
@@ -372,6 +451,8 @@ async def run_turn(
             skip_local_health=skip_local_health,
         )
 
+    last_acct_id = ""
+    last_acct_email = ""
     try:
         if forced_compact:
             if not session.chat and not active_qids(session) and not read_compaction_summary(session) and not session.plan:
@@ -443,12 +524,79 @@ async def run_turn(
 
         if session.cancelled:
             return "cancelled"
-        argv = _build_bridge_argv(session, window, timeout, persistent_chat=persistent_chat, resume=resume)
-        start = _activity_offset()
-        status, code, err_tail, answer = await _run(
-            session, argv, start, text, window, sink, persistent_chat=persistent_chat, resume=resume,
-            skip_history=forced_new, defer_failure=bool(persistent_chat and resume),
-            defer_housekeeping=defer_housekeeping, skip_local_health=skip_local_health)
+
+        multi = accounts.is_multi_account()
+        selected_acct_id = ""
+        selected_acct_email = ""
+        if resume:
+            selected_acct_id = session.chat_account_id
+            if multi and not selected_acct_id and session.chat_account:
+                matched = accounts.find_account(session.chat_account)
+                if matched is not None:
+                    selected_acct_id = matched.id
+            if selected_acct_id:
+                pool.touch_account_used(selected_acct_id)
+        elif multi:
+            chosen = pool.select_account(
+                mode=session.mode,
+                model=session.model,
+                explicit_account=session.account or "",
+            )
+            if chosen is not None:
+                selected_acct_id = chosen.id
+                selected_acct_email = chosen.email
+
+        tried_accounts: set[str] = set()
+        max_failovers = (len(accounts.enabled_accounts()) + 1) if multi else 1
+        last_acct_id = selected_acct_id
+        status = "end_turn"
+        code = 0
+        err_tail: list[str] = []
+        answer = ""
+        for _attempt in range(max_failovers):
+            if selected_acct_id:
+                last_acct_id = selected_acct_id
+                last_acct_email = selected_acct_email
+            can_failover = bool(multi and selected_acct_id)
+            argv = _build_bridge_argv(
+                session, window, timeout, persistent_chat=persistent_chat, resume=resume,
+                account_id=selected_acct_id, account_email=selected_acct_email,
+            )
+            start = _activity_offset()
+            defer_fail = bool((persistent_chat and resume) or can_failover)
+            status, code, err_tail, answer = await _run(
+                session, argv, start, text, window, sink, persistent_chat=persistent_chat, resume=resume,
+                skip_history=forced_new, defer_failure=defer_fail,
+                defer_housekeeping=defer_housekeeping, skip_local_health=skip_local_health,
+                account_id=selected_acct_id,
+            )
+            if status != "cancelled" and code in (USAGE_LIMIT_EXIT, GOOGLE_VERIFICATION_EXIT) and can_failover:
+                fail_reason = "usage_limit" if code == USAGE_LIMIT_EXIT else "verification"
+                pool.mark_account_cooldown(
+                    selected_acct_id,
+                    reason=fail_reason,
+                    model=session.model if code == USAGE_LIMIT_EXIT else "",
+                )
+                tried_accounts.add(selected_acct_id)
+                fallback = pool.select_account(
+                    mode=session.mode,
+                    model=session.model,
+                    exclude_ids=tried_accounts,
+                )
+                if fallback is not None:
+                    if persistent_chat and resume:
+                        _rollover_chat(session, resume)
+                        await sink.usage_update(compaction.compute_pressure(session))
+                        resume = None
+                    reason_lbl = "usage limit" if code == USAGE_LIMIT_EXIT else "Google verification"
+                    await sink.progress(
+                        f"[agy-gemini] account '{selected_acct_id}' hit {reason_lbl}; failing over to '{fallback.id}'"
+                    )
+                    selected_acct_id = fallback.id
+                    selected_acct_email = fallback.email
+                    continue
+            break
+
         if status != "cancelled" and code in (1, 3) and persistent_chat and resume:
             pre_pressure = compaction.compute_pressure(session)
             _rollover_chat(session, resume)
@@ -457,20 +605,44 @@ async def run_turn(
             outcome, _ = await _compact("resume_failed", allow_in_place=False, pre_pressure=pre_pressure)
             if outcome == "cancelled":
                 return "cancelled"
+            retry_acct_id, retry_acct_email = "", ""
+            if multi:
+                chosen = pool.select_account(
+                    mode=session.mode,
+                    model=session.model,
+                    exclude_ids=tried_accounts,
+                    explicit_account=session.account or "",
+                )
+                if chosen is not None:
+                    retry_acct_id, retry_acct_email = chosen.id, chosen.email
+                    last_acct_id = retry_acct_id
+                    last_acct_email = retry_acct_email
             retry_start = _activity_offset()
-            retry_argv = _build_bridge_argv(session, window, timeout, persistent_chat=True, resume=None)
+            retry_argv = _build_bridge_argv(
+                session, window, timeout, persistent_chat=True, resume=None,
+                account_id=retry_acct_id, account_email=retry_acct_email,
+            )
             status, *_ = await _run(
                 session, retry_argv, retry_start, text, window, sink, persistent_chat=True, resume=None,
-                skip_history=False, defer_failure=False, defer_housekeeping=defer_housekeeping, skip_local_health=skip_local_health)
+                skip_history=False, defer_failure=False, defer_housekeeping=defer_housekeeping, skip_local_health=skip_local_health,
+                account_id=retry_acct_id,
+            )
             return status
-        if status != "cancelled" and code != 0 and persistent_chat and resume:
+        if status != "cancelled" and code != 0 and ((persistent_chat and resume) or (multi and selected_acct_id)):
             await sink.failed(code, EXIT_HINTS.get(code, "error"), err_tail, answer)
         return status
     finally:
         marker.unlink(missing_ok=True)
         config.unregister_active_tab(session.run_key)
         if window == "0" or session.cancelled:
-            coro = _post_turn_housekeeping(session, cancelled=session.cancelled, account=session.chat_account or session.account)
+            hk_acct_id = session.chat_account_id or last_acct_id
+            hk_account = session.chat_account or (last_acct_email if hk_acct_id else session.account)
+            coro = _post_turn_housekeeping(
+                session,
+                cancelled=session.cancelled,
+                account=hk_account,
+                account_id=hk_acct_id,
+            )
             _spawn_bg(coro) if defer_housekeeping else await coro
 
 
@@ -519,7 +691,7 @@ def _parse_meta_line(line: str) -> dict | None:
 async def _run(session: Session, argv: list[str], start: int, text: str, window: str, sink: Sink, *,
                persistent_chat: bool, resume: str | None, skip_history: bool = False,
                defer_failure: bool = False, defer_housekeeping: bool = False, skip_local_health: bool = False,
-               internal: bool = False) -> tuple[str, int, list[str], str]:
+               internal: bool = False, account_id: str = "") -> tuple[str, int, list[str], str]:
     if session.cancelled:
         return "cancelled", 0, [], ""
     t0 = time.monotonic()
@@ -598,10 +770,11 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     err_tail: list[str] = []
     run_qids: list[str] = []
     verified_account: str | None = None
+    verified_account_id: str = ""
     run_dom_chars = 0
 
     async def pump_err() -> None:
-        nonlocal verified_account, run_dom_chars
+        nonlocal verified_account, verified_account_id, run_dom_chars
         assert proc.stderr is not None
         while True:
             try:
@@ -617,6 +790,9 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
                     acct = str(meta.get("account") or "").strip()
                     if acct and re.fullmatch(r"[^\s@]+@[^\s@]+", acct):
                         verified_account = acct
+                    aid_val = str(meta.get("account_id") or "").strip().lower()
+                    if aid_val:
+                        verified_account_id = aid_val
                     chat_url = str(meta.get("chat") or "").strip()
                     if chat_url and chrome.conversation_id(chat_url):
                         session.chat = chat_url
@@ -661,6 +837,9 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
         + (f" err={err_summary}" if code != 0 and err_summary else "")
     )
 
+    run_acct_id = verified_account_id or account_id or session.chat_account_id
+    run_acct_ctx = _session_acct(session, run_acct_id)
+
     active_tid = config.active_tab_for_run(session.run_key or "")
     if session.cancelled:
         stop_t, session._stop_thread = session._stop_thread, None
@@ -671,7 +850,12 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
                 stop_abort.set()
         elif not session._stop_sent and (active_tid or session.chat or resume):
             session._stop_sent = True
-            await asyncio.to_thread(chrome.stop_chat_tabs, chat_url=session.chat or resume, target_id=active_tid)
+            if run_acct_ctx is not None:
+                await asyncio.to_thread(
+                    chrome.stop_chat_tabs, chat_url=session.chat or resume, target_id=active_tid, acct=run_acct_ctx
+                )
+            else:
+                await asyncio.to_thread(chrome.stop_chat_tabs, chat_url=session.chat or resume, target_id=active_tid)
 
     effective_chat = session.chat or resume
     effective_cid = chrome.conversation_id(effective_chat or "")
@@ -712,19 +896,33 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     if internal:
         if leaked_chat and config.auto_delete_chats_enabled():
             try:
-                chats.enqueue_chat(
-                    leaked_chat,
-                    account=verified_account or session.chat_account or session.account or "",
-                    reason="compaction",
-                )
+                if run_acct_id:
+                    chats.enqueue_chat(
+                        leaked_chat,
+                        account=verified_account or session.chat_account or session.account or "",
+                        account_id=run_acct_id,
+                        reason="compaction",
+                    )
+                else:
+                    chats.enqueue_chat(
+                        leaked_chat,
+                        account=verified_account or session.chat_account or session.account or "",
+                        reason="compaction",
+                    )
             except OSError:
                 pass
         if resume and not session.chat:
             session.chat = resume
         if need_close:
             if not session.chat and (tid := config.active_tab_for_run(session.run_key or "")):
-                await asyncio.to_thread(chrome.close_cdp_target, tid)
-            await asyncio.to_thread(close_tab, session)
+                if run_acct_ctx is not None:
+                    await asyncio.to_thread(chrome.close_cdp_target, tid, acct=run_acct_ctx)
+                else:
+                    await asyncio.to_thread(chrome.close_cdp_target, tid)
+            if run_acct_ctx is not None:
+                await asyncio.to_thread(close_tab, session, acct=run_acct_ctx)
+            else:
+                await asyncio.to_thread(close_tab, session)
         session.chat = saved_chat
         if resume and saved_chat == resume and (text or answer):
             _record_usage(include_elapsed=False)
@@ -733,11 +931,19 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
 
     if leaked_chat and (session.cancelled or code != 0) and config.auto_delete_chats_enabled():
         try:
-            chats.enqueue_chat(
-                leaked_chat,
-                account=verified_account or session.chat_account or session.account or "",
-                reason="cancelled" if session.cancelled else "failed",
-            )
+            if run_acct_id:
+                chats.enqueue_chat(
+                    leaked_chat,
+                    account=verified_account or session.chat_account or session.account or "",
+                    account_id=run_acct_id,
+                    reason="cancelled" if session.cancelled else "failed",
+                )
+            else:
+                chats.enqueue_chat(
+                    leaked_chat,
+                    account=verified_account or session.chat_account or session.account or "",
+                    reason="cancelled" if session.cancelled else "failed",
+                )
         except OSError:
             pass
     if resume:
@@ -749,14 +955,15 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
 
     async def _close_if_needed() -> None:
         if need_close:
-            coro = asyncio.to_thread(
-                close_tab,
-                session,
-                target_id=active_tid,
-                chat_url=session.chat,
-                cancelled=session.cancelled,
-                close_target_only=preserve_cancelled_chat,
-            )
+            close_kw: dict[str, object] = {
+                "target_id": active_tid,
+                "chat_url": session.chat,
+                "cancelled": session.cancelled,
+                "close_target_only": preserve_cancelled_chat,
+            }
+            if run_acct_ctx is not None:
+                close_kw["acct"] = run_acct_ctx
+            coro = asyncio.to_thread(close_tab, session, **close_kw)
             if defer_housekeeping and not session.cancelled:
                 _spawn_bg(coro)
             else:
@@ -771,6 +978,8 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
                 session.chat_turns = max(session.chat_turns, 1)
                 session.chat_mode = session.mode
                 session.chat_account = effective_account
+                if run_acct_id:
+                    session.chat_account_id = run_acct_id
                 session.chat_est_tokens = max(
                     session.chat_est_tokens,
                     compaction.baseline_tokens(session.chat_mode or session.mode),
@@ -778,7 +987,10 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
             elif retained_work:
                 session.chat_turns += 1
             if keep_tab and active_tid and effective_chat:
-                await asyncio.to_thread(chrome.record_session_tab, effective_chat, active_tid)
+                if run_acct_ctx is not None:
+                    await asyncio.to_thread(chrome.record_session_tab, effective_chat, active_tid, acct=run_acct_ctx)
+                else:
+                    await asyncio.to_thread(chrome.record_session_tab, effective_chat, active_tid)
         elif resume:
             session.last_turn_cancelled = True
         if retained_work:
@@ -793,7 +1005,10 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
             await sink.usage_update(compaction.compute_pressure(session))
         await _close_if_needed()
         if not need_close and session.run_key:
-            await asyncio.to_thread(chrome.release_warm_tab, owner=session.run_key, discard=False)
+            if run_acct_ctx is not None:
+                await asyncio.to_thread(chrome.release_warm_tab, owner=session.run_key, discard=False, acct=run_acct_ctx)
+            else:
+                await asyncio.to_thread(chrome.release_warm_tab, owner=session.run_key, discard=False)
         return "cancelled", code, err_tail, answer
     if code == 0:
         session.started = True
@@ -803,8 +1018,13 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
             session.chat_mode = session.mode
             if verified_account and chrome.conversation_id(session.chat or ""):
                 session.chat_account = verified_account
-        elif persistent_chat and resume and not session.chat_mode:
-            session.chat_mode = session.mode
+            if run_acct_id and chrome.conversation_id(session.chat or ""):
+                session.chat_account_id = run_acct_id
+        elif persistent_chat and resume:
+            if not session.chat_mode:
+                session.chat_mode = session.mode
+            if run_acct_id and not session.chat_account_id:
+                session.chat_account_id = run_acct_id
         if not resume:
             session.chat_est_tokens = compaction.baseline_tokens(session.chat_mode or session.mode)
             session.chat_tool_calls = 0

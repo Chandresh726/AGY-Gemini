@@ -200,14 +200,30 @@ def _ensure_server_running() -> bool:
 def _close_session_tabs(sid: str | None, session: Session | None) -> None:
     """Close any idle Chrome tab(s) belonging to a closed, deleted, or settled ACP session."""
     chat_url = (session.chat if session else "") or ""
-    if not chat_url and sid and valid_sid(str(sid)):
+    acct_id = (session.chat_account_id if session else "") or ""
+    acct_email = (session.chat_account if session else "") or ""
+    if (not chat_url or (not acct_id and not acct_email)) and sid and valid_sid(str(sid)):
         saved = config.read_json(config.SESS_DIR / f"{sid}.json", None)
         if isinstance(saved, dict):
-            chat_url = str(saved.get("chat") or "")
+            if not chat_url:
+                chat_url = str(saved.get("chat") or "")
+            if not acct_id:
+                acct_id = str(saved.get("chat_account_id") or "")
+            if not acct_email:
+                acct_email = str(saved.get("chat_account") or "")
     if not chat_url:
         return
+    acct_ctx = None
+    acct_lookup = acct_id or acct_email
+    if acct_lookup:
+        from agy_gemini.core import accounts as _accounts
+
+        acct_ctx = _accounts.find_account(acct_lookup)
     try:
-        chrome.close_chat_tabs(chat_url, skip_targets=config.active_tab_targets())
+        if acct_ctx is not None:
+            chrome.close_chat_tabs(chat_url, skip_targets=config.active_tab_targets(account_id=acct_ctx.id), acct=acct_ctx)
+        else:
+            chrome.close_chat_tabs(chat_url, skip_targets=config.active_tab_targets())
     except (OSError, ValueError):
         pass
 
@@ -559,11 +575,30 @@ class ACPServer:
                 try:
                     saved = config.read_json(config.SESS_DIR / f"{sid}.json", None)
                     payload = saved if isinstance(saved, dict) else (
-                        {"chat": s.chat, "prior_chats": s.prior_chats, "chat_account": s.chat_account or s.account or ""} if s else None
+                        {
+                            "chat": s.chat,
+                            "prior_chats": s.prior_chats,
+                            "chat_account": s.chat_account or s.account or "",
+                            "chat_account_id": s.chat_account_id,
+                        }
+                        if s
+                        else None
                     )
                     if payload:
                         chats.enqueue_session_chats(payload, reason="session_delete")
-                    if await asyncio.to_thread(chats.can_auto_drain):
+                    acct_for_drain = None
+                    if isinstance(payload, dict):
+                        acct_lookup = str(payload.get("chat_account_id") or payload.get("chat_account") or "").strip()
+                        if acct_lookup:
+                            from agy_gemini.core import accounts as _accounts
+
+                            acct_for_drain = _accounts.find_account(acct_lookup)
+                    can_drain = (
+                        await asyncio.to_thread(chats.can_auto_drain, acct=acct_for_drain)
+                        if acct_for_drain is not None
+                        else await asyncio.to_thread(chats.can_auto_drain)
+                    )
+                    if can_drain:
                         await asyncio.to_thread(chats.spawn_drain_background)
                 except OSError:
                     pass

@@ -1,0 +1,294 @@
+"""Unit tests for Phase 3: load balancer, union catalog, session affinity, and failover."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from agy_gemini.browser import usage
+from agy_gemini.core import accounts, config
+from agy_gemini.runtime import commands, pool, runner
+from agy_gemini.runtime.acp import config_sync
+
+
+class _CaptureSink(runner.Sink):
+    def __init__(self) -> None:
+        self.progress_lines: list[str] = []
+        self.answers: list[tuple[str, str | None]] = []
+        self.failures: list[tuple[int, str]] = []
+
+    async def progress(self, line: str) -> None:
+        self.progress_lines.append(line)
+
+    async def answer(self, text: str, chat: str | None) -> None:
+        self.answers.append((text, chat))
+
+    async def failed(self, code: int, hint: str, stderr_tail: list[str], partial: str) -> None:
+        self.failures.append((code, hint))
+
+
+class PoolAndRoutingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.state = self.root / "state"
+        self.cache = self.root / "cache"
+        self.home = self.root / "home"
+        self.sess_dir = self.state / "sessions"
+        self.active_dir = self.state / "active"
+        for d in (self.state, self.cache, self.home, self.sess_dir, self.active_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        self.patches = [
+            mock.patch.object(config, "HOME", self.home),
+            mock.patch.object(config, "STATE_DIR", self.state),
+            mock.patch.object(config, "CACHE_DIR", self.cache),
+            mock.patch.object(config, "SESS_DIR", self.sess_dir),
+            mock.patch.object(config, "ACTIVE_DIR", self.active_dir),
+            mock.patch.object(config, "ACTIVE_TABS_DIR", self.state / "active-tabs"),
+            mock.patch.object(config, "ACCOUNTS_REGISTRY", self.state / "accounts.json"),
+            mock.patch.object(config, "ACCOUNT_CACHE", self.cache / "account-cache.json"),
+            mock.patch.object(config, "USAGE_CACHE", self.cache / "usage-cache.json"),
+            mock.patch.object(config, "DELETE_QUEUE_FILE", self.cache / "delete-queue.json"),
+            mock.patch.object(config, "DELETE_FAILED_FILE", self.cache / "delete-failed.json"),
+            mock.patch.object(config, "CONFIG", self.state / "config.env"),
+            mock.patch.object(config, "BROWSER_PROFILE", self.state / "browser-profile"),
+            mock.patch.object(config, "BROWSER_PID", self.cache / "browser.pid"),
+        ]
+        for p in self.patches:
+            p.start()
+        accounts.add_account("work", email="work@example.com", priority=2)
+        accounts.add_account("extra", email="extra@example.com", priority=3)
+        accounts.update_account("primary", email="primary@example.com")
+        self.primary = accounts.resolve_account("primary")
+        self.work = accounts.resolve_account("work")
+        self.extra = accounts.resolve_account("extra")
+
+    def tearDown(self) -> None:
+        for p in reversed(self.patches):
+            p.stop()
+        self._tmp.cleanup()
+
+    def _write_usage(self, ctx: accounts.AccountContext, session_pct: int, weekly_pct: int = 10) -> None:
+        snap = usage.UsageSnapshot(
+            account=ctx.email,
+            account_id=ctx.id,
+            plan="Pro",
+            fetched_at="2026-12-28T00:00:00Z",
+            windows=(
+                usage.UsageWindow(id="session", kind="session", label="Current session", used_percent=float(session_pct)),
+                usage.UsageWindow(id="weekly", kind="weekly", label="Weekly limit", used_percent=float(weekly_pct)),
+            ),
+            source="live",
+        )
+        usage._write_cache(snap, acct=ctx)
+
+    def test_load_balancer_strategies(self) -> None:
+        self._write_usage(self.primary, 60, 20)
+        self._write_usage(self.work, 15, 10)
+        self._write_usage(self.extra, 40, 30)
+
+        with mock.patch.object(pool.chrome, "verification_active", return_value=False):
+            # least_used picks 'work' (15%)
+            self.assertEqual(pool.select_account(strategy="least_used").id, "work")
+            # priority picks 'primary' (priority 1)
+            self.assertEqual(pool.select_account(strategy="priority").id, "primary")
+            # least_busy picks account with 0 active tabs when primary is busy
+            config.register_active_tab("r1", "T1", account_id="primary")
+            try:
+                self.assertEqual(pool.select_account(strategy="least_busy").id, "work")
+            finally:
+                config.unregister_active_tab("r1")
+            # round_robin cycles through primary -> work -> extra -> primary
+            rr = [pool.select_account(strategy="round_robin").id for _ in range(4)]
+            self.assertEqual(rr, ["primary", "work", "extra", "primary"])
+
+    def test_cooldown_verification_and_model_filtering(self) -> None:
+        self._write_usage(self.primary, 10, 10)
+        self._write_usage(self.work, 20, 10)
+        self._write_usage(self.extra, 100, 10)  # exhausted
+
+        # primary has neon cooldown, work is verifying -> model=helium still allows primary, model=neon falls back
+        pool.mark_account_cooldown("primary", reason="usage_limit", seconds=600, model="neon")
+        with mock.patch.object(pool.chrome, "verification_active", side_effect=lambda acct=None: acct.id == "work"):
+            self.assertEqual(pool.select_account(model="helium", strategy="least_used").id, "primary")
+            # For neon: primary is cooled down, work is verifying, extra is 100% -> soft fallback picks primary (non-verifying)
+            chosen = pool.select_account(model="neon", strategy="least_used")
+            self.assertIn(chosen.id, ("primary", "extra"))
+            self.assertNotEqual(chosen.id, "work")
+
+        pool.clear_account_cooldown("primary")
+        self.assertIsNone(pool.get_account_cooldown("primary"))
+
+    def test_union_catalog_and_capability_filtering(self) -> None:
+        # primary: free (no task mode, only auto/helium); work: pro (task mode + carbon)
+        config.ACCOUNT_CACHE.write_text(
+            json.dumps({
+                "primary@example.com": {
+                    "task_mode": False,
+                    "modes_catalog": [
+                        {"id": "auto", "label": "Auto", "locked": False},
+                        {"id": "helium", "label": "Everyday help", "model_name": "Helium", "locked": False},
+                        {"id": "carbon", "label": "Code", "model_name": "Carbon", "locked": True, "has_lock": True},
+                    ],
+                },
+                "work@example.com": {
+                    "task_mode": True,
+                    "modes_catalog": [
+                        {"id": "auto", "label": "Auto", "locked": False},
+                        {"id": "helium", "label": "Everyday help", "model_name": "Helium", "locked": False},
+                        {"id": "carbon", "label": "Code", "model_name": "Carbon", "locked": False},
+                    ],
+                    "task_modes_catalog": [
+                        {"id": "carbon", "label": "Code", "model_name": "Carbon", "locked": False},
+                    ],
+                },
+            }),
+            encoding="utf-8",
+        )
+        # Disable extra so only primary + work are in pool
+        accounts.update_account("extra", enabled=False)
+        modes = config_sync.available_modes()
+        self.assertEqual([m["value"] for m in modes], ["chat", "task"])
+        combined_ids = [m["modelId"] for m in config_sync.available_models(None)]
+        self.assertIn("chat/carbon", combined_ids)
+        self.assertIn("task/carbon", combined_ids)
+
+        # Requesting task/carbon must route to 'work' (primary doesn't support task or carbon)
+        with mock.patch.object(pool.chrome, "verification_active", return_value=False):
+            chosen = pool.select_account(mode="task", model="carbon", strategy="priority")
+            self.assertIsNotNone(chosen)
+            self.assertEqual(chosen.id, "work")
+
+    def test_reap_idle_browsers(self) -> None:
+        now = 10_000.0
+        pool.touch_account_used("work", now=now - 2000.0)  # idle > 1800s
+        pool.touch_account_used("extra", now=now - 100.0)  # recently used
+        stopped: list[str] = []
+        with mock.patch.object(pool.chrome, "verification_active", return_value=False), \
+             mock.patch.object(pool.chrome, "cdp_up", return_value=True), \
+             mock.patch.object(pool.chrome, "stop_browser", side_effect=lambda acct=None: stopped.append(acct.id)):
+            reaped = pool.reap_idle_browsers(ttl=1800, now=now)
+        self.assertEqual(reaped, ["work"])
+        self.assertEqual(stopped, ["work"])
+
+    def test_runner_affinity_and_failover(self) -> None:
+        self._write_usage(self.primary, 50, 10)
+        self._write_usage(self.work, 10, 10)
+        accounts.update_account("extra", enabled=False)
+
+        sess = runner.Session(id="s-multi-1", cwd=str(self.root), mode="chat", model="helium")
+        sink = _CaptureSink()
+        calls: list[tuple[list[str], str]] = []
+
+        async def fake_run(session, argv, start, text, window, sink_arg, **kw):
+            aid = kw.get("account_id", "")
+            calls.append((list(argv), aid))
+            if len(calls) == 1:
+                # First attempt on 'work' hits usage limit (exit 7)
+                return "end_turn", runner.USAGE_LIMIT_EXIT, ["limit reached"], ""
+            # Second attempt fails over to 'primary' and succeeds
+            session.started = True
+            session.chat = "https://gemini.google.com/app/abcdef1234567890"
+            session.chat_account = "primary@example.com"
+            session.chat_account_id = aid
+            session.save()
+            await sink_arg.answer("ok from primary", session.chat)
+            return "end_turn", 0, [], "ok from primary"
+
+        with mock.patch.object(pool.chrome, "verification_active", return_value=False), \
+             mock.patch.object(runner, "_run", side_effect=fake_run), \
+             mock.patch.object(runner, "_post_turn_housekeeping", new=mock.AsyncMock()):
+            status = asyncio.run(runner.run_turn(sess, "hello", sink, persistent_chat=True))
+
+        self.assertEqual(status, "end_turn")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][1], "work")
+        self.assertIn("--account-id", calls[0][0])
+        self.assertEqual(calls[1][1], "primary")
+        self.assertEqual(sess.chat_account_id, "primary")
+        self.assertTrue(any("failing over to 'primary'" in p for p in sink.progress_lines))
+        self.assertIsNotNone(pool.get_account_cooldown("work"))
+
+        # Next turn resumes on 'primary' (sticky affinity even if work cooldown is cleared)
+        pool.clear_account_cooldown("work")
+        calls.clear()
+
+        async def fake_resume(session, argv, start, text, window, sink_arg, **kw):
+            calls.append((list(argv), kw.get("account_id", "")))
+            return "end_turn", 0, [], "resumed"
+
+        with mock.patch.object(pool.chrome, "verification_active", return_value=False), \
+             mock.patch.object(runner, "_run", side_effect=fake_resume), \
+             mock.patch.object(runner, "_post_turn_housekeeping", new=mock.AsyncMock()):
+            status2 = asyncio.run(runner.run_turn(sess, "follow up", sink, persistent_chat=True))
+        self.assertEqual(status2, "end_turn")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], "primary")
+        self.assertIn("--resume-chat", calls[0][0])
+
+        # /status shows bound account and pool info
+        with mock.patch.object(config, "http_health_ok", return_value=True):
+            status_md = asyncio.run(commands._handle_status(sess, ""))
+        self.assertIn("`primary` (primary@example.com)", status_md)
+        self.assertIn("pool `2` enabled", status_md)
+
+    def test_review_regressions(self):
+        from agy_gemini.runtime import bridge
+
+        accounts.update_account("extra", enabled=False)
+        work = accounts.resolve_account("work")
+        # 1. _browser_pid_dead uses acct.browser_pid without AttributeError
+        self.assertFalse(bridge._browser_pid_dead(work))
+
+        # 2. _build_bridge_argv prefers account_email over session.account on failover
+        sess = runner.Session(id="s_reg", cwd=str(self.root), mode="chat", model="helium", account="primary@example.com")
+        argv_fb = runner._build_bridge_argv(
+            sess, "0", "300", persistent_chat=True, resume=None,
+            account_id="work", account_email="work@example.com",
+        )
+        self.assertIn("--account", argv_fb)
+        self.assertEqual(argv_fb[argv_fb.index("--account") + 1], "work@example.com")
+        # Un-emailed secondary account does not inherit session.account
+        argv_unemailed = runner._build_bridge_argv(
+            sess, "0", "300", persistent_chat=True, resume=None,
+            account_id="work", account_email="",
+        )
+        self.assertNotIn("--account", argv_unemailed)
+
+        # 3. Unprobed secondary account does not inherit primary's restricted catalog
+        config.ACCOUNT_CACHE.write_text(json.dumps({
+            "primary@example.com": {
+                "task_mode": False,
+                "modes_catalog": [
+                    {"id": "helium", "label": "Fast", "model_name": "Helium", "locked": False},
+                    {"id": "carbon", "label": "Pro", "model_name": "Carbon", "locked": True, "has_lock": True},
+                ],
+            },
+        }), encoding="utf-8")
+        self.assertFalse(config.account_supports_mode_model("primary@example.com", "task", "helium", strict=True))
+        self.assertTrue(config.account_supports_mode_model("work@example.com", "task", "helium", strict=True))
+        self.assertTrue(config.account_supports_mode_model(None, "chat", "carbon", strict=True))
+
+        # 4. accounts.registry_strategy() is respected by pool.effective_strategy()
+        reg_data = json.loads(config.ACCOUNTS_REGISTRY.read_text(encoding="utf-8"))
+        reg_data["strategy"] = "round_robin"
+        config.ACCOUNTS_REGISTRY.write_text(json.dumps(reg_data), encoding="utf-8")
+        self.assertEqual(pool.effective_strategy(), "round_robin")
+
+        # 5. Soft fallback excludes verification cooldowns, and unknown explicit_account returns None
+        pool.mark_account_cooldown("primary", reason="verification", seconds=600)
+        pool.mark_account_cooldown("work", reason="verification", seconds=600)
+        with mock.patch.object(pool.chrome, "verification_active", return_value=False):
+            self.assertIsNone(pool.select_account(mode="chat", model="helium"))
+        self.assertIsNone(pool.select_account(explicit_account="does-not-exist"))
+
+        # 6. prune_idle_browser returns False for unknown account ID instead of raising KeyError
+        self.assertFalse(runner.prune_idle_browser("does-not-exist"))
+
+
+if __name__ == "__main__":
+    unittest.main()

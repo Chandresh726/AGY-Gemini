@@ -5,18 +5,40 @@ from __future__ import annotations
 import json
 import re
 
-from agy_gemini.core import config
+from agy_gemini.core import accounts, config
 from agy_gemini.runtime.runner import Session
 
 
+def _enabled_account_keys() -> list[str | None] | None:
+    if not accounts.is_multi_account():
+        return None
+    enabled = accounts.enabled_accounts()
+    if not enabled:
+        return None
+    return [ctx.email or None for ctx in enabled]
+
+
+def available_modes() -> list[dict[str, str]]:
+    keys = _enabled_account_keys()
+    if keys is not None:
+        return config.union_modes_for_accounts(keys)
+    return config.available_modes_for_account()
+
+
 def available_models(mode: str | None = None) -> list[dict[str, str]]:
+    keys = _enabled_account_keys()
     if mode is None:
-        return config.combined_models_for_account()
-    return config.available_models_for_mode(mode)
+        return config.union_combined_models(keys) if keys is not None else config.combined_models_for_account()
+    return config.union_models_for_mode(mode, keys) if keys is not None else config.available_models_for_mode(mode)
+
+
+def available_thinking_levels() -> list[dict[str, str]]:
+    keys = _enabled_account_keys()
+    return config.union_thinking_levels(keys) if keys is not None else config.cached_thinking_levels()
 
 
 def _build_config_options(s: Session) -> list[dict]:
-    modes = config.available_modes_for_account()
+    modes = available_modes()
     mode_ids = {m["value"] for m in modes}
     active_mode = s.mode if s.mode in mode_ids else "chat"
     if active_mode != s.mode:
@@ -35,7 +57,7 @@ def _build_config_options(s: Session) -> list[dict]:
     if active_model != s.model:
         s.model = active_model
 
-    combined = config.combined_models_for_account()
+    combined = available_models(None)
     active_qualified = config.format_mode_model_id(active_mode, active_model)
     opts: list[dict] = [
         {
@@ -49,9 +71,11 @@ def _build_config_options(s: Session) -> list[dict]:
         },
     ]
     if config.model_supports_thought_level(active_mode, active_model):
-        levels = config.cached_thinking_levels()
+        levels = available_thinking_levels()
         level_ids = {lvl["value"] for lvl in levels}
         active_level = s.thought_level if s.thought_level in level_ids else config.valid_thought_level(None)
+        if active_level not in level_ids and levels:
+            active_level = levels[0]["value"]
         if active_level != s.thought_level:
             s.thought_level = active_level
         opts.append({
@@ -69,7 +93,7 @@ def _build_config_options(s: Session) -> list[dict]:
 def _session_config_payload(s: Session) -> dict:
     config_options = _build_config_options(s)
     model_opt = config_options[0]
-    levels = config.cached_thinking_levels()
+    levels = available_thinking_levels()
     effort_meta = [{"value": lvl["value"], "label": lvl["name"]} for lvl in levels]
     available_models_payload: list[dict[str, object]] = []
     for o in model_opt["options"]:
@@ -135,7 +159,7 @@ def _apply_config_option(s: Session, config_id: str, raw_value: object) -> list[
     cid = str(config_id or "").strip()
     val = str(raw_value or "").strip()
     if cid == "mode":
-        allowed_modes = {m["value"] for m in config.available_modes_for_account()}
+        allowed_modes = {m["value"] for m in available_modes()}
         norm = val.lower()
         if norm not in allowed_modes:
             raise ValueError(f"unknown mode {raw_value!r}")
@@ -144,7 +168,7 @@ def _apply_config_option(s: Session, config_id: str, raw_value: object) -> list[
     elif cid == "model":
         parsed_mode, parsed_model = config.split_mode_model_id(val)
         if parsed_mode is not None:
-            allowed_modes = {m["value"] for m in config.available_modes_for_account()}
+            allowed_modes = {m["value"] for m in available_modes()}
             if parsed_mode not in allowed_modes:
                 raise ValueError(f"unknown model {raw_value!r}")
             target_mode = parsed_mode
@@ -154,7 +178,7 @@ def _apply_config_option(s: Session, config_id: str, raw_value: object) -> list[
         mode_models = available_models(target_mode)
         allowed_models = {m["modelId"] for m in mode_models}
         if (not norm or norm not in allowed_models) and parsed_mode is None:
-            for alt_mode in (m["value"] for m in config.available_modes_for_account() if m["value"] != target_mode):
+            for alt_mode in (m["value"] for m in available_modes() if m["value"] != target_mode):
                 alt_norm = config.normalize_model_id(parsed_model, mode=alt_mode)
                 if alt_norm and alt_norm in {m["modelId"] for m in available_models(alt_mode)}:
                     target_mode, norm, allowed_models = alt_mode, alt_norm, {alt_norm}
@@ -167,7 +191,7 @@ def _apply_config_option(s: Session, config_id: str, raw_value: object) -> list[
     elif cid == "thought_level":
         if not config.model_supports_thought_level(s.mode, s.model):
             raise ValueError("thought_level is not available for the current mode/model")
-        levels = config.cached_thinking_levels()
+        levels = available_thinking_levels()
         allowed_levels = {lvl["value"] for lvl in levels}
         norm = re.sub(r"[^a-z0-9]+", "_", val.lower()).strip("_")
         if norm not in allowed_levels:

@@ -52,7 +52,7 @@ from agy_gemini.browser.gemini_ui import (
     read_picker_modes,
     read_picker_thinking_levels,
 )
-from agy_gemini.core import config, winplat
+from agy_gemini.core import accounts, config, winplat
 from agy_gemini.core.winplat import utf8_stdio
 from agy_gemini.runtime import chats, inbox, runner, verification
 from agy_gemini.runtime.verification import (  # noqa: F401
@@ -141,10 +141,11 @@ def _is_transient_setup_error(exc: BaseException) -> bool:
     return "cdp wait_fn timed out" in msg or "cdp session is closed" in msg
 
 
-def _browser_pid_dead() -> bool:
-    if not config.BROWSER_PID.exists():
+def _browser_pid_dead(acct: accounts.AccountContext | None = None) -> bool:
+    pid_file = acct.browser_pid if acct is not None else config.BROWSER_PID
+    if not pid_file.exists():
         return False
-    pid = config.read_pid(config.BROWSER_PID)
+    pid = config.read_pid(pid_file)
     return bool(pid) and not winplat.pid_alive(pid)
 
 
@@ -859,38 +860,80 @@ def _extract_attached_images(question: str) -> list[str]:
     return found
 
 
-def _pace_new_tab() -> None:
-    chrome.pace_new_tab()
+def _pace_new_tab(acct: accounts.AccountContext | None = None) -> None:
+    if acct is not None:
+        chrome.pace_new_tab(acct=acct)
+    else:
+        chrome.pace_new_tab()
+
+
+def _resolve_bridge_acct(raw: object) -> accounts.AccountContext | None:
+    if isinstance(raw, accounts.AccountContext):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        return accounts.resolve_account(raw)
+    return None
+
+
+def _browser_acct(br: object) -> accounts.AccountContext | None:
+    val = getattr(br, "acct", None)
+    return val if isinstance(val, accounts.AccountContext) else None
+
+
+def _new_browser(project: Path | None = None, *, session: str | None = None, run_key: str | None = None,
+                 acct: accounts.AccountContext | None = None) -> Browser:
+    if acct is not None:
+        return Browser(project, session=session, run_key=run_key, acct=acct)
+    if session is not None:
+        return Browser(session=session)
+    return Browser(project, run_key=run_key)
 
 
 def start_chat(br: Browser, project: Path, qid: str, question: str, window: float, model: str | None,
                task: bool = False, account: str | None = None, connector: str | None = None,
                *, reuse_tab: bool = False, resume_chat: str | None = None,
                persistent_chat: bool = False, session_id: str = "",
-               thought_level: str | None = None, stop_if_busy: bool = False) -> tuple[str, dict]:
-    account = account_default() if account is None else account
+               thought_level: str | None = None, stop_if_busy: bool = False,
+               acct: accounts.AccountContext | str | None = None) -> tuple[str, dict]:
+    acct_ctx = _resolve_bridge_acct(acct) or _browser_acct(br)
+    if account is None:
+        if acct_ctx is not None and not acct_ctx.is_primary:
+            account = acct_ctx.email
+        else:
+            account = (acct_ctx.email if acct_ctx and acct_ctx.email else "") or account_default()
     connector = connector or connector_name()
     target_url = chrome.with_ui_lang(resume_chat) if resume_chat else gemini_chat_url(account)
     run_owner = config.setting("AGY_GEMINI_RUN_KEY") or f"pid-{os.getpid()}"
-    with config.file_lock(config.CACHE_DIR / "browser-probe.lock", timeout=120):
-        ensure_browser()
+    probe_lock = acct_ctx.lock_path("browser-probe.lock") if acct_ctx is not None else (config.CACHE_DIR / "browser-probe.lock")
+    if acct_ctx is not None:
+        acct_ctx.cache_dir.mkdir(parents=True, exist_ok=True)
+    with config.file_lock(probe_lock, timeout=120):
+        if acct_ctx is not None:
+            ensure_browser(acct=acct_ctx)
+        else:
+            ensure_browser()
         if not reuse_tab:
-            _pace_new_tab()
+            _pace_new_tab(acct_ctx)
             br.run("tab", "new", target_url)
         if br.target_id:
-            config.register_active_tab(run_owner, br.target_id)
+            if acct_ctx is not None:
+                config.register_active_tab(run_owner, br.target_id, account_id=acct_ctx.id)
+            else:
+                config.register_active_tab(run_owner, br.target_id)
     return _start_chat_in_tab(br, project, qid, question, window, model, task=task, account=account,
                               connector=connector, target_url=target_url, reuse_tab=reuse_tab,
                               resume_chat=resume_chat, persistent_chat=persistent_chat,
                               session_id=session_id, run_owner=run_owner,
-                              thought_level=thought_level, stop_if_busy=stop_if_busy)
+                              thought_level=thought_level, stop_if_busy=stop_if_busy, acct=acct_ctx)
 
 
 def _start_chat_in_tab(br: Browser, project: Path, qid: str, question: str, window: float, model: str | None,
                        task: bool = False, account: str = "", connector: str = "", target_url: str = "",
                        *, reuse_tab: bool = False, resume_chat: str | None = None,
                        persistent_chat: bool = False, session_id: str = "", run_owner: str = "",
-                       thought_level: str | None = None, stop_if_busy: bool = False) -> tuple[str, dict]:
+                       thought_level: str | None = None, stop_if_busy: bool = False,
+                       acct: accounts.AccountContext | None = None) -> tuple[str, dict]:
+    acct_ctx = _resolve_bridge_acct(acct) or _browser_acct(br)
     if not reuse_tab:
         try:
             _wait_for_gemini_editor(
@@ -910,7 +953,10 @@ def _start_chat_in_tab(br: Browser, project: Path, qid: str, question: str, wind
             raise GoogleVerificationError(runner.GOOGLE_VERIFICATION_HINT)
         log("reusing open Gemini conversation tab" if resume_chat else "reusing pre-loaded Gemini tab")
     if br.target_id and run_owner:
-        config.register_active_tab(run_owner, br.target_id)
+        if acct_ctx is not None:
+            config.register_active_tab(run_owner, br.target_id, account_id=acct_ctx.id)
+        else:
+            config.register_active_tab(run_owner, br.target_id)
 
     shown_email = check_account(br, account)
     _dismiss_apps_promo(br)
@@ -963,7 +1009,10 @@ def _start_chat_in_tab(br: Browser, project: Path, qid: str, question: str, wind
 
     if re.fullmatch(r"[^\s@]+@[^\s@]+", shown_email):
         log(f"chat account: {shown_email}")
-        _emit_meta(account=shown_email)
+        if acct_ctx is not None:
+            _emit_meta(account=shown_email, account_id=acct_ctx.id)
+        else:
+            _emit_meta(account=shown_email)
     elif persistent_chat:
         raise BridgeError("Could not verify the Google account for this conversation. Check the dedicated Gemini browser profile.")
 
@@ -1025,24 +1074,53 @@ def _start_chat_in_tab(br: Browser, project: Path, qid: str, question: str, wind
         raise
 
 
-def probe_account(account: str | None = None, connector: str | None = None) -> dict:
+def probe_account(
+    account: str | None = None,
+    connector: str | None = None,
+    *,
+    acct: accounts.AccountContext | str | None = None,
+) -> dict:
+    acct_ctx = _resolve_bridge_acct(acct)
+    probe_lock = acct_ctx.lock_path("browser-probe.lock") if acct_ctx is not None else (config.CACHE_DIR / "browser-probe.lock")
+    if acct_ctx is not None:
+        acct_ctx.cache_dir.mkdir(parents=True, exist_ok=True)
     try:
-        with config.file_lock(config.CACHE_DIR / "browser-probe.lock"):
-            return _probe_account(account, connector)
+        with config.file_lock(probe_lock):
+            return _probe_account(account, connector, acct=acct_ctx)
     finally:
-        runner.prune_idle_browser()
+        if acct_ctx is not None:
+            runner.prune_idle_browser(acct=acct_ctx)
+        else:
+            runner.prune_idle_browser()
 
 
-def _probe_account(account: str | None, connector: str | None) -> dict:
-    account = account_default() if account is None else account
+def _probe_account(
+    account: str | None,
+    connector: str | None,
+    *,
+    acct: accounts.AccountContext | None = None,
+) -> dict:
+    if account is None:
+        if acct is not None and not acct.is_primary:
+            account = acct.email
+        else:
+            account = (acct.email if acct and acct.email else "") or account_default()
     connector = connector or connector_name()
-    ensure_browser()
-    br = Browser(session="agyg-probe")
+    if acct is not None:
+        ensure_browser(acct=acct)
+    else:
+        ensure_browser()
+    br = _new_browser(session="agyg-probe", acct=acct)
     br.run("tab", "new", gemini_chat_url(account))
     try:
         _wait_for_gemini_editor(br)
         wait_page_loaded(br)
         shown_account = check_account(br, account)
+        if acct is not None and shown_account and re.fullmatch(r"[^\s@]+@[^\s@]+", shown_account):
+            try:
+                accounts.update_account(acct.id, email=shown_account)
+            except Exception:
+                pass
         url = br.run("get", "url", check=False)
         m_prefix = re.match(r"(https://[^/]+/u/\d+)", url) or re.match(r"(https://[^/]+)", url)
         catalog = read_picker_modes(br)
@@ -1137,20 +1215,37 @@ def _prepare_question(project: Path, question: str, a: argparse.Namespace) -> tu
 def _open_or_reuse_chat(project: Path, qid: str, question: str, a: argparse.Namespace,
                         run_owner: str, sess_key: str | None) -> tuple[Browser, bool, dict]:
     internal_compact = config.setting("AGY_GEMINI_INTERNAL_COMPACT") == "1"
+    acct_ctx = _resolve_bridge_acct(getattr(a, "account_id", ""))
     used_warm = reused_open = False
     if a.resume_chat:
-        br = Browser(project, run_key=sess_key)
-        reused_open = bool((tid := chrome.find_open_chat_target(a.resume_chat)) and br.attach_target(tid))
-    elif not internal_compact and claim_warm_tab(a.account, owner=run_owner):
-        br = Browser(session=WARM_SESSION)
-        warm_tid = chrome.claimed_warm_target_id(run_owner)
+        br = _new_browser(project, run_key=sess_key, acct=acct_ctx)
+        tid = (
+            chrome.find_open_chat_target(a.resume_chat, acct=acct_ctx)
+            if acct_ctx is not None
+            else chrome.find_open_chat_target(a.resume_chat)
+        )
+        reused_open = bool(tid and br.attach_target(tid))
+    elif not internal_compact and (
+        claim_warm_tab(a.account, owner=run_owner, acct=acct_ctx)
+        if acct_ctx is not None
+        else claim_warm_tab(a.account, owner=run_owner)
+    ):
+        br = _new_browser(session=WARM_SESSION, acct=acct_ctx)
+        warm_tid = (
+            chrome.claimed_warm_target_id(run_owner, acct=acct_ctx)
+            if acct_ctx is not None
+            else chrome.claimed_warm_target_id(run_owner)
+        )
         if warm_tid and br.attach_target(warm_tid):
             used_warm = True
         else:
-            release_warm_tab(owner=run_owner, discard=True)
-            br = Browser(project, run_key=sess_key)
+            if acct_ctx is not None:
+                release_warm_tab(owner=run_owner, discard=True, acct=acct_ctx)
+            else:
+                release_warm_tab(owner=run_owner, discard=True)
+            br = _new_browser(project, run_key=sess_key, acct=acct_ctx)
     else:
-        br = Browser(project, run_key=sess_key)
+        br = _new_browser(project, run_key=sess_key, acct=acct_ctx)
     if not a.resume_chat:
         log(f"{qid}: opening a new chat for {project}")
     sid = getattr(a, "session_id", "") or ""
@@ -1161,51 +1256,72 @@ def _open_or_reuse_chat(project: Path, qid: str, question: str, a: argparse.Name
         url, prev = start_chat(br, project, qid, question, a.window, a.model, use_task, a.account,
                                reuse_tab=(used_warm or reused_open), resume_chat=a.resume_chat,
                                persistent_chat=a.persistent_chat, session_id=sid,
-                               thought_level=thought_level, stop_if_busy=stop_if_busy)
+                               thought_level=thought_level, stop_if_busy=stop_if_busy, acct=acct_ctx)
     except GoogleVerificationError:
         br.close(close_target=False)
         if used_warm:
-            release_warm_tab(owner=run_owner, discard=True)
+            if acct_ctx is not None:
+                release_warm_tab(owner=run_owner, discard=True, acct=acct_ctx)
+            else:
+                release_warm_tab(owner=run_owner, discard=True)
         raise
     except Exception as exc:
         close_on_err = config.setting("AGY_GEMINI_INTERNAL_COMPACT") == "1"
         if isinstance(exc, (PlanError, ConnectorError, UsageLimitError, SignedOutError, OutsideSandboxError, ChatBusyError)):
             br.close(close_target=close_on_err)
             if used_warm:
-                release_warm_tab(owner=run_owner, discard=True)
+                if acct_ctx is not None:
+                    release_warm_tab(owner=run_owner, discard=True, acct=acct_ctx)
+                else:
+                    release_warm_tab(owner=run_owner, discard=True)
             raise
         if reused_open:
             br.close(close_target=False)
-            br = Browser(project, run_key=sess_key)
+            br = _new_browser(project, run_key=sess_key, acct=acct_ctx)
             url, prev = start_chat(br, project, qid, question, a.window, a.model, use_task, a.account,
                                    resume_chat=a.resume_chat, persistent_chat=a.persistent_chat,
-                                   session_id=sid, thought_level=thought_level, stop_if_busy=stop_if_busy)
+                                   session_id=sid, thought_level=thought_level, stop_if_busy=stop_if_busy,
+                                   acct=acct_ctx)
         elif not used_warm:
             if not close_on_err and not a.resume_chat and _is_transient_setup_error(exc):
                 log(f"{qid}: transient setup error ({exc}); retrying once on a fresh tab")
                 br.close(close_target=True)
-                br = Browser(project, run_key=sess_key)
+                br = _new_browser(project, run_key=sess_key, acct=acct_ctx)
                 url, prev = start_chat(br, project, qid, question, a.window, a.model, use_task, a.account,
                                        persistent_chat=a.persistent_chat, session_id=sid,
-                                       thought_level=thought_level)
+                                       thought_level=thought_level, acct=acct_ctx)
             else:
                 if close_on_err:
                     br.close(close_target=True)
                 raise
         else:
-            release_warm_tab(owner=run_owner, discard=True)
-            used_warm, br = False, Browser(project, run_key=sess_key)
+            if acct_ctx is not None:
+                release_warm_tab(owner=run_owner, discard=True, acct=acct_ctx)
+            else:
+                release_warm_tab(owner=run_owner, discard=True)
+            used_warm, br = False, _new_browser(project, run_key=sess_key, acct=acct_ctx)
             url, prev = start_chat(br, project, qid, question, a.window, a.model, use_task, a.account,
-                                   persistent_chat=a.persistent_chat, session_id=sid, thought_level=thought_level)
+                                   persistent_chat=a.persistent_chat, session_id=sid, thought_level=thought_level,
+                                   acct=acct_ctx)
     _record_chat_url(project, qid, url, a.window)
     if not internal_compact and a.persistent_chat and config.keep_session_tab_enabled() and br.target_id and chrome.conversation_id(url):
-        chrome.record_session_tab(url, br.target_id)
+        if acct_ctx is not None:
+            chrome.record_session_tab(url, br.target_id, acct=acct_ctx)
+        else:
+            chrome.record_session_tab(url, br.target_id)
     if used_warm:
         # Detach the consumed warm slot now that this tab is an active chat, then replenish asynchronously.
-        release_warm_tab(owner=run_owner, discard=False)
+        if acct_ctx is not None:
+            release_warm_tab(owner=run_owner, discard=False, acct=acct_ctx)
+        else:
+            release_warm_tab(owner=run_owner, discard=False)
         used_warm = False
-        if not internal_compact and config.warm_tab_enabled() and not chrome.verification_active():
-            prewarm_tab(account=a.account, sync=False)
+        verifying = chrome.verification_active(acct=acct_ctx) if acct_ctx is not None else chrome.verification_active()
+        if not internal_compact and config.warm_tab_enabled() and not verifying:
+            if acct_ctx is not None:
+                prewarm_tab(account=a.account, sync=False, acct=acct_ctx)
+            else:
+                prewarm_tab(account=a.account, sync=False)
     log(f"chat: {url}")
     _emit_meta(chat=url, qid=qid)
     return br, used_warm, prev
@@ -1274,7 +1390,11 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                         if attempt < 2:
                             time.sleep(0.5)
                 if not internal_compact and a.persistent_chat and config.keep_session_tab_enabled() and br.target_id and chrome.conversation_id(cur_chat):
-                    chrome.record_session_tab(cur_chat, br.target_id)
+                    acct_ctx = _resolve_bridge_acct(getattr(a, "account_id", ""))
+                    if acct_ctx is not None:
+                        chrome.record_session_tab(cur_chat, br.target_id, acct=acct_ctx)
+                    else:
+                        chrome.record_session_tab(cur_chat, br.target_id)
             log(f"{qid}: answered after {time.time() - t0:.0f}s")
             if not a.queue_only and not internal_compact:
                 dom_fn = getattr(br, "dom_chars", None)
@@ -1287,7 +1407,11 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                         log(f"{qid}: dom_chars={dom_n}")
                         _emit_meta(qid=qid, dom_chars=dom_n)
             if used_warm:
-                release_warm_tab(owner=run_owner, discard=internal_compact)
+                acct_ctx = _resolve_bridge_acct(getattr(a, "account_id", ""))
+                if acct_ctx is not None:
+                    release_warm_tab(owner=run_owner, discard=internal_compact, acct=acct_ctx)
+                else:
+                    release_warm_tab(owner=run_owner, discard=internal_compact)
             sys.stdout.write(text if text.endswith("\n") else text + "\n")
             sys.stdout.flush()
             return 0
@@ -1383,14 +1507,20 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                     if not lost_tab_reattached and s.get("chat"):
                         lost_tab_reattached = True
                         try:
-                            re_tid = chrome.find_open_chat_target(str(s.get("chat") or ""))
+                            acct_ctx = _resolve_bridge_acct(getattr(a, "account_id", ""))
+                            re_tid = (
+                                chrome.find_open_chat_target(str(s.get("chat") or ""), acct=acct_ctx)
+                                if acct_ctx is not None
+                                else chrome.find_open_chat_target(str(s.get("chat") or ""))
+                            )
                             if re_tid and (re_tid != getattr(br, "target_id", "") or cdp_err) and br.attach_target(re_tid):
                                 log(f"{qid}: re-attached to Gemini tab target {re_tid}")
                                 poll_interval = 3.0
                                 continue
                         except Exception as exc:
                             log(f"{qid}: Gemini tab re-attach failed: {exc}")
-                    chrome_exited = _browser_pid_dead()
+                    acct_ctx = _resolve_bridge_acct(getattr(a, "account_id", ""))
+                    chrome_exited = _browser_pid_dead(acct_ctx) if acct_ctx is not None else _browser_pid_dead()
                 if not url and (delivered or seen_mcp_activity):
                     if not lost_tab_since:
                         lost_tab_since = now
@@ -1458,15 +1588,20 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                         _new_session_entry(st, qid, a.window)
                         inbox.write_state(project, st)
                     log(f"{qid}: the session has ended; opening a new chat")
+                    acct_ctx = _resolve_bridge_acct(getattr(a, "account_id", ""))
                     if used_warm:
                         br.close(close_target=False)
-                        release_warm_tab(owner=run_owner, discard=True)
-                        used_warm, br = False, Browser(project, run_key=sess_key)
+                        if acct_ctx is not None:
+                            release_warm_tab(owner=run_owner, discard=True, acct=acct_ctx)
+                        else:
+                            release_warm_tab(owner=run_owner, discard=True)
+                        used_warm, br = False, _new_browser(project, run_key=sess_key, acct=acct_ctx)
                     else:
                         br.run("tab", "close", check=False)
                     use_task = (a.mode == "task") if getattr(a, "mode", None) else bool(a.task)
                     url, _ = start_chat(br, project, qid, question, a.window, a.model, use_task, a.account,
-                                        session_id=turn_sid, thought_level=getattr(a, "thought_level", None))
+                                        session_id=turn_sid, thought_level=getattr(a, "thought_level", None),
+                                        acct=acct_ctx)
                     _record_chat_url(project, qid, url, a.window)
                     log(f"chat: {url}")
                     _emit_meta(chat=url, qid=qid)
@@ -1478,7 +1613,11 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
         time.sleep(0.12)
 
     if used_warm:
-        release_warm_tab(owner=run_owner, discard=True)
+        acct_ctx = _resolve_bridge_acct(getattr(a, "account_id", ""))
+        if acct_ctx is not None:
+            release_warm_tab(owner=run_owner, discard=True, acct=acct_ctx)
+        else:
+            release_warm_tab(owner=run_owner, discard=True)
     log(f"{qid}: no answer within {a.timeout}s; it may still arrive at {inbox.state_dir(project) / 'answers' / f'{qid}.md'}")
     return 1
 
@@ -1499,7 +1638,7 @@ def _main(argv: list[str] | None = None) -> int:
     ap.add_argument("--task", action="store_true")
     ap.add_argument("--window", type=float, default=10)
     ap.add_argument("--timeout", type=int, default=_env_int("AGY_GEMINI_TIMEOUT", 900))
-    ap.add_argument("--account", default=account_default())
+    ap.add_argument("--account", default=None)
     ap.add_argument("--account-id", dest="account_id", default="", help=argparse.SUPPRESS)
     ap.add_argument("--print-prompt", action="store_true")
     ap.add_argument("--probe", action="store_true")
@@ -1507,24 +1646,44 @@ def _main(argv: list[str] | None = None) -> int:
     ap.add_argument("--drain-delete-queue", action="store_true")
     ap.add_argument("--max-items", type=int, default=None)
     a = ap.parse_args(argv)
+    cli_acct = _resolve_bridge_acct(a.account_id) if a.account_id else None
+    if a.account is None:
+        if cli_acct is not None and not cli_acct.is_primary:
+            a.account = cli_acct.email
+        else:
+            a.account = (cli_acct.email if cli_acct is not None and cli_acct.email else "") or account_default()
     if a.resume_chat:
         if not chrome.conversation_id(a.resume_chat) or not a.account or a.window != 0 or a.queue_only:
             ap.error("--resume-chat requires a Gemini conversation URL, --account, and --window 0")
         a.new = a.persistent_chat = True
     if a.drain_delete_queue:
+        if cli_acct is not None:
+            from agy_gemini.runtime import pool
+            pool.touch_account_used(cli_acct.id)
+
         def _log_delete_item(cid: str, ok: bool, status: str) -> None:
             log(f"delete {cid}: {'ok' if ok else 'failed'} ({status})")
 
-        summary = chats.drain_delete_queue(max_items=a.max_items, on_item=_log_delete_item)
+        summary = chats.drain_delete_queue(
+            max_items=a.max_items,
+            on_item=_log_delete_item,
+            account_id=a.account_id,
+        )
         log(
             f"drain summary: deleted={summary['deleted']} already_gone={summary['already_gone']} "
             f"failed={summary['failed']} dropped={summary['dropped']} "
             f"remaining={summary['remaining']} yielded={summary['yielded']}"
         )
-        runner.prune_idle_browser()
+        if a.account_id:
+            runner.prune_idle_browser(acct=a.account_id)
+        else:
+            runner.prune_idle_browser()
         return 0
     if a.prewarm:
         if a.account_id:
+            if cli_acct is not None:
+                from agy_gemini.runtime import pool
+                pool.touch_account_used(cli_acct.id)
             prewarm_tab(account=a.account, sync=True, acct=a.account_id)
             chrome.prune_idle_tabs(acct=a.account_id)
         else:
@@ -1532,6 +1691,9 @@ def _main(argv: list[str] | None = None) -> int:
             runner.prune_idle_browser()
         return 0
     if a.probe:
+        if cli_acct is not None:
+            from agy_gemini.runtime import pool
+            pool.touch_account_used(cli_acct.id)
         info = (
             probe_account(account=a.account, connector=connector_name(), acct=a.account_id)
             if a.account_id
@@ -1566,9 +1728,15 @@ def _main(argv: list[str] | None = None) -> int:
     if fresh:
         br, used_warm, prev = _open_or_reuse_chat(project, qid, question, a, run_owner, sess_key)
     else:
-        used_warm, prev, br = False, {}, Browser(project, run_key=sess_key)
+        acct_ctx = _resolve_bridge_acct(getattr(a, "account_id", ""))
+        used_warm, prev, br = False, {}, _new_browser(project, run_key=sess_key, acct=acct_ctx)
         open_chat = str((st.get("session") or {}).get("chat") or "")
-        if (tid := chrome.find_open_chat_target(open_chat)):
+        tid = (
+            chrome.find_open_chat_target(open_chat, acct=acct_ctx)
+            if acct_ctx is not None
+            else chrome.find_open_chat_target(open_chat)
+        )
+        if tid:
             br.attach_target(tid)
         log(f"{qid}: queued for the open session ({open_chat})")
     try:

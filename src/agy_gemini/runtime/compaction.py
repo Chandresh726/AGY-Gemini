@@ -676,15 +676,40 @@ async def run_compaction(
                 qids=uncomp,
                 focus=focus,
             )
-            fallback_argv = build_argv_fn(
-                session,
-                "0",
-                timeout_s,
-                persistent_chat=False,
-                resume=None,
-                mode_override=c_mode,
-                model_override=c_model,
-            )
+            c_acct_id, c_acct_email = "", ""
+            from agy_gemini.core import accounts as _accounts
+
+            if _accounts.is_multi_account():
+                from agy_gemini.runtime import pool as _pool
+
+                chosen = _pool.select_account(
+                    mode=c_mode,
+                    model=c_model,
+                    explicit_account=session.account or "",
+                )
+                if chosen is not None:
+                    c_acct_id, c_acct_email = chosen.id, chosen.email
+            argv_kwargs: dict = {
+                "persistent_chat": False,
+                "resume": None,
+                "mode_override": c_mode,
+                "model_override": c_model,
+            }
+            if c_acct_id:
+                argv_kwargs["account_id"] = c_acct_id
+                argv_kwargs["account_email"] = c_acct_email
+            fallback_argv = build_argv_fn(session, "0", timeout_s, **argv_kwargs)
+            run_kwargs: dict = {
+                "persistent_chat": False,
+                "resume": None,
+                "skip_history": True,
+                "defer_failure": True,
+                "defer_housekeeping": defer_housekeeping,
+                "skip_local_health": skip_local_health,
+                "internal": True,
+            }
+            if c_acct_id:
+                run_kwargs["account_id"] = c_acct_id
             status, code, _err, raw = await run_turn_fn(
                 session,
                 fallback_argv,
@@ -692,13 +717,7 @@ async def run_compaction(
                 transcript_prompt,
                 "0",
                 quiet,
-                persistent_chat=False,
-                resume=None,
-                skip_history=True,
-                defer_failure=True,
-                defer_housekeeping=defer_housekeeping,
-                skip_local_health=skip_local_health,
-                internal=True,
+                **run_kwargs,
             )
             if (result := await _finalize_attempt(2, status, code, raw)) is not None:
                 return result

@@ -99,6 +99,14 @@ _SETTINGS_SPEC: tuple[_SettingSpec, ...] = (
     _SettingSpec("AGY_GEMINI_SKILLS_DIRS", "str", ""),
     _SettingSpec("AGY_GEMINI_USAGE_CACHE_TTL", "int", 30, doc_default="30", minimum=0),
     _SettingSpec("AGY_GEMINI_USAGE_PROVIDER_ID", "str", ""),
+    _SettingSpec(
+        "AGY_GEMINI_LB_STRATEGY",
+        "choice",
+        "least_used",
+        doc_default="least_used",
+        choices=("least_used", "priority", "round_robin", "least_busy"),
+    ),
+    _SettingSpec("AGY_GEMINI_IDLE_BROWSER_TTL", "int", 1800, doc_default="1800", minimum=0),
     _SettingSpec("AGY_GEMINI_CACHE", "str", "", doc_default=lambda: str(_paths.CACHE_DIR)),
     _SettingSpec("AGY_GEMINI_STATE", "str", "", doc_default=lambda: str(_paths.STATE_DIR)),
     _SettingSpec("AGY_GEMINI_ACTIVITY", "str", ""),
@@ -278,6 +286,14 @@ def verify_wait_seconds() -> int:
 
 def verify_visible_cooldown_seconds() -> int:
     return int(_get_spec_value("AGY_GEMINI_VERIFY_VISIBLE_COOLDOWN"))
+
+
+def lb_strategy() -> str:
+    return str(_get_spec_value("AGY_GEMINI_LB_STRATEGY"))
+
+
+def idle_browser_ttl() -> int:
+    return int(_get_spec_value("AGY_GEMINI_IDLE_BROWSER_TTL"))
 
 
 def auto_delete_chats_enabled() -> bool:

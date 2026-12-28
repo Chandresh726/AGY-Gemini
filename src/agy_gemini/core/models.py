@@ -50,8 +50,11 @@ def account_cache_data() -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _pick_account_entry(account: str | None = None) -> dict:
+def _pick_account_entry(account: str | None = None, *, strict: bool = False) -> dict:
     data = account_cache_data()
+    if strict:
+        acct = (account or "").strip().lower()
+        return data[acct] if acct and isinstance(data.get(acct), dict) else {}
     acct = (account if account is not None else (_settings.effective_setting("AGY_GEMINI_ACCOUNT", "")[0] or "")).strip().lower()
     if acct and isinstance(data.get(acct), dict):
         return data[acct]
@@ -102,9 +105,9 @@ def _normalize_catalog_entry(raw: dict) -> dict | None:
     return entry
 
 
-def cached_modes_catalog(account: str | None = None) -> list[dict]:
+def cached_modes_catalog(account: str | None = None, *, strict: bool = False) -> list[dict]:
     """Return cached live Gemini mode picker entries for ``account``."""
-    raw = _pick_account_entry(account).get("modes_catalog")
+    raw = _pick_account_entry(account, strict=strict).get("modes_catalog")
     if not isinstance(raw, list):
         return []
     out: list[dict] = []
@@ -179,17 +182,17 @@ def mode_quota_message(entry: dict) -> str:
     return message if _MODE_QUOTA_SOFT.search(message) and not _MODE_PLAN_LOCK.search(message) else ""
 
 
-def task_mode_enabled(account: str | None = None) -> bool:
+def task_mode_enabled(account: str | None = None, *, strict: bool = False) -> bool:
     """Return True unless the cached account explicitly recorded ``task_mode: false``."""
-    entry = _pick_account_entry(account)
+    entry = _pick_account_entry(account, strict=strict)
     if isinstance(entry.get("task_mode"), bool):
         return entry["task_mode"]
     return True
 
 
-def cached_task_modes_catalog(account: str | None = None) -> list[dict]:
+def cached_task_modes_catalog(account: str | None = None, *, strict: bool = False) -> list[dict]:
     """Return cached live Gemini Task-mode picker entries for ``account``."""
-    raw = _pick_account_entry(account).get("task_modes_catalog")
+    raw = _pick_account_entry(account, strict=strict).get("task_modes_catalog")
     if not isinstance(raw, list):
         return []
     out: list[dict] = []
@@ -202,9 +205,9 @@ def cached_task_modes_catalog(account: str | None = None) -> list[dict]:
     return out
 
 
-def cached_task_mode_ids(account: str | None = None) -> list[str]:
+def cached_task_mode_ids(account: str | None = None, *, strict: bool = False) -> list[str]:
     """Return canonical model IDs available in Task mode (if probed), else empty list."""
-    raw = _pick_account_entry(account).get("task_mode_ids")
+    raw = _pick_account_entry(account, strict=strict).get("task_mode_ids")
     if not isinstance(raw, list):
         return []
     out: list[str] = []
@@ -217,9 +220,9 @@ def cached_task_mode_ids(account: str | None = None) -> list[str]:
     return out
 
 
-def cached_thinking_levels(account: str | None = None) -> list[dict[str, str]]:
+def cached_thinking_levels(account: str | None = None, *, strict: bool = False) -> list[dict[str, str]]:
     """Return cached Thinking level choices for Chat mode, falling back to defaults."""
-    raw = _pick_account_entry(account).get("thinking_levels")
+    raw = _pick_account_entry(account, strict=strict).get("thinking_levels")
     if isinstance(raw, list):
         out: list[dict[str, str]] = []
         seen: set[str] = set()
@@ -255,11 +258,17 @@ def valid_mode(raw: str | None, account: str | None = None) -> str:
     return "chat"
 
 
-def available_models_for_mode(mode: str, account: str | None = None, *, include_quota: bool = True) -> list[dict[str, str]]:
+def available_models_for_mode(
+    mode: str,
+    account: str | None = None,
+    *,
+    include_quota: bool = True,
+    strict: bool = False,
+) -> list[dict[str, str]]:
     """Return unlocked model choices for ``mode`` ('chat' or 'task') in Gemini Web order."""
     norm_mode = "task" if str(mode or "").strip().lower() == "task" else "chat"
     if norm_mode == "task":
-        task_catalog = cached_task_modes_catalog(account)
+        task_catalog = cached_task_modes_catalog(account, strict=strict)
         if task_catalog:
             choices = [
                 m for m in task_catalog
@@ -268,13 +277,13 @@ def available_models_for_mode(mode: str, account: str | None = None, *, include_
             if not choices:
                 return [{"modelId": "helium", "name": MODEL_DESCRIPTIONS["helium"]}]
             return [{"modelId": str(m["id"]), "name": str(m["display_name"])} for m in choices]
-    catalog = cached_modes_catalog(account)
+    catalog = cached_modes_catalog(account, strict=strict)
     if not catalog:
         ids = ("helium", "neon", "carbon") if norm_mode == "task" else ("auto", "helium", "neon", "carbon")
         return [{"modelId": mid, "name": MODEL_DESCRIPTIONS[mid]} for mid in ids]
     choices = [m for m in catalog if not m.get("locked") or (include_quota and mode_quota_message(m))]
     if norm_mode == "task":
-        task_ids = cached_task_mode_ids(account)
+        task_ids = cached_task_mode_ids(account, strict=strict)
         if task_ids:
             by_id = {str(m["id"]): m for m in choices}
             ordered = [by_id[mid] for mid in task_ids if mid in by_id]
@@ -378,3 +387,110 @@ def current_default_model(*, mode: str | None = None, account: str | None = None
 
 def current_default_thought_level(account: str | None = None) -> str:
     return valid_thought_level(_settings._setting_str("AGY_GEMINI_THOUGHT_LEVEL") or "", account)
+
+
+def account_supports_mode_model(
+    account: str | None,
+    mode: str,
+    model_id: str,
+    *,
+    include_quota: bool = False,
+    strict: bool = False,
+) -> bool:
+    """Return True when ``account`` can serve ``(mode, model_id)`` based on cached probe data.
+
+    Unprobed accounts (no cached catalog yet) return True optimistically unless
+    ``mode == 'task'`` is explicitly recorded as ``task_mode: false``.
+    """
+    norm_mode = "task" if str(mode or "").strip().lower() == "task" else "chat"
+    if norm_mode == "task" and not task_mode_enabled(account, strict=strict):
+        return False
+    norm_model = normalize_model_id(model_id, account, mode=norm_mode)
+    if not norm_model:
+        return True
+    if norm_mode == "task" and norm_model == "auto":
+        return False
+    if norm_mode == "task":
+        catalog = cached_task_modes_catalog(account, strict=strict) or cached_modes_catalog(account, strict=strict)
+    else:
+        catalog = cached_modes_catalog(account, strict=strict)
+    if not catalog:
+        return True
+    available = available_models_for_mode(norm_mode, account, include_quota=include_quota, strict=strict)
+    return norm_model in {m["modelId"] for m in available}
+
+
+def union_modes_for_accounts(account_keys: list[str | None]) -> list[dict[str, str]]:
+    """Return union of ACP mode choices across ``account_keys``."""
+    if not account_keys:
+        return available_modes_for_account()
+    modes = [{"value": "chat", "name": "Chat", "description": "Standard Gemini chat with optional thinking level"}]
+    if any(task_mode_enabled(k, strict=True) for k in account_keys):
+        modes.append({"value": "task", "name": "Task", "description": "Gemini Task mode for multi-step work"})
+    return modes
+
+
+def union_models_for_mode(
+    mode: str,
+    account_keys: list[str | None],
+    *,
+    include_quota: bool = True,
+) -> list[dict[str, str]]:
+    """Return deduplicated union of available models for ``mode`` across ``account_keys``."""
+    if not account_keys:
+        return available_models_for_mode(mode, include_quota=include_quota)
+    norm_mode = "task" if str(mode or "").strip().lower() == "task" else "chat"
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for key in account_keys:
+        if norm_mode == "task" and not task_mode_enabled(key, strict=True):
+            continue
+        for m in available_models_for_mode(norm_mode, key, include_quota=include_quota, strict=True):
+            mid = str(m["modelId"])
+            if mid not in seen:
+                seen.add(mid)
+                out.append(dict(m))
+    if not out:
+        return available_models_for_mode(norm_mode, include_quota=include_quota)
+    return out
+
+
+def union_thinking_levels(account_keys: list[str | None]) -> list[dict[str, str]]:
+    """Return deduplicated union of cached thinking levels across ``account_keys``."""
+    if not account_keys:
+        return cached_thinking_levels()
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for key in account_keys:
+        entry = _pick_account_entry(key, strict=True)
+        if not isinstance(entry.get("thinking_levels"), list):
+            continue
+        for lvl in cached_thinking_levels(key, strict=True):
+            val = str(lvl["value"])
+            if val not in seen:
+                seen.add(val)
+                out.append(dict(lvl))
+    return out if out else cached_thinking_levels()
+
+
+def union_combined_models(
+    account_keys: list[str | None],
+    *,
+    include_quota: bool = True,
+) -> list[dict[str, str]]:
+    """Return union of mode-qualified model choices (``chat/<id>`` and ``task/<id>``) across ``account_keys``."""
+    if not account_keys:
+        return combined_models_for_account(include_quota=include_quota)
+    out: list[dict[str, str]] = []
+    has_task = any(task_mode_enabled(k, strict=True) for k in account_keys)
+    for mode, label in (("chat", "Chat"), ("task", "Task")):
+        if mode == "task" and not has_task:
+            continue
+        for m in union_models_for_mode(mode, account_keys, include_quota=include_quota):
+            mid = str(m["modelId"])
+            name = str(m["name"])
+            out.append({
+                "modelId": format_mode_model_id(mode, mid),
+                "name": f"{name} ({label})",
+            })
+    return out
