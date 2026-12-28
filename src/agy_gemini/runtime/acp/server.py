@@ -713,8 +713,9 @@ class ACPServer:
             # Run the live usage fallback outside turn.lock so we don't block other turns or hold the lock.
             if turn_sink.error_code == ACP_QUOTA_EXCEEDED and "resetsAt" not in err_data:
                 try:
+                    pinned_acct = (s.account or "").strip() or None
                     resets_at = await asyncio.wait_for(
-                        asyncio.to_thread(sink._resolve_quota_reset_at, turn_sink.error_message),
+                        asyncio.to_thread(sink._resolve_quota_reset_at, turn_sink.error_message, acct=pinned_acct),
                         timeout=10.0,
                     )
                 except TimeoutError:

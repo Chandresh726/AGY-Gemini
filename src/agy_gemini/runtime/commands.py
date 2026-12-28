@@ -104,6 +104,7 @@ async def _handle_usage(session: Any, args: str) -> str:
                 force_refresh=force_refresh,
                 ensure_running=force_refresh,
                 allow_stale=not force_refresh,
+                smart_launch=True,
                 acct=ctx,
             )
         except usage.UsageError as exc:
@@ -119,6 +120,7 @@ async def _handle_usage(session: Any, args: str) -> str:
                 force_refresh=force_refresh,
                 ensure_running=force_refresh,
                 allow_stale=not force_refresh,
+                smart_launch=True,
             )
         except Exception as exc:
             return f"**Could not read Gemini usage limits:** {type(exc).__name__}: {exc}"

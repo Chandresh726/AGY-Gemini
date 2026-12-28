@@ -104,7 +104,7 @@ async def tail_activity(
 
 
 def _session_acct(session: Session, account_id: str | None = None) -> accounts.AccountContext | None:
-    aid = str(account_id or session.chat_account_id or "").strip()
+    aid = str(account_id or getattr(session, "_active_account_id", "") or session.chat_account_id or "").strip()
     return accounts.find_account(aid) if aid else None
 
 
@@ -165,8 +165,12 @@ def prune_idle_browser(acct: accounts.AccountContext | str | None = None) -> boo
         acct_ctx.cache_dir.mkdir(parents=True, exist_ok=True)
     try:
         with config.file_lock(tabs_lock):
-            if acct_ctx is not None and not acct_ctx.is_primary:
+            if acct_ctx is not None:
                 if config.active_tab_targets(account_id=acct_ctx.id):
+                    return False
+                if any(aid == acct_ctx.id for aid in activity.active_run_accounts().values()):
+                    return False
+                if not accounts.is_multi_account() and active_runs():
                     return False
             elif active_runs():
                 return False
@@ -720,6 +724,15 @@ async def run_turn(
                     _rollover_chat(session, resume)
                     await sink.usage_update(compaction.compute_pressure(session))
                     resume = None
+                    if multi and not explicit_acct:
+                        ok, chosen = await _acquire_pool_slot(
+                            session, marker, sink,
+                            mode=session.mode, model=session.model,
+                        )
+                        if not ok:
+                            return "cancelled"
+                        if chosen is not None:
+                            selected_acct_id, selected_acct_email = chosen.id, chosen.email
             elif should_trigger and trigger_reason.startswith("hard_"):
                 config.debug(
                     f"rollover sid={session.id} reason={trigger_reason} {compaction.format_pressure_log(pressure)}"
@@ -730,6 +743,15 @@ async def run_turn(
                 _rollover_chat(session, resume)
                 await sink.usage_update(compaction.compute_pressure(session))
                 resume = None
+                if multi and not explicit_acct:
+                    ok, chosen = await _acquire_pool_slot(
+                        session, marker, sink,
+                        mode=session.mode, model=session.model,
+                    )
+                    if not ok:
+                        return "cancelled"
+                    if chosen is not None:
+                        selected_acct_id, selected_acct_email = chosen.id, chosen.email
         elif persistent_chat and session.started and not resume and not forced_new:
             outcome, _ = await _compact("missing_chat_fallback", allow_in_place=False)
             if outcome == "cancelled":
@@ -767,6 +789,8 @@ async def run_turn(
                 account_id=selected_acct_id,
             )
             if status == "cancelled" or code == 0:
+                if code == 0 and selected_acct_id:
+                    pool.clear_account_cooldown(selected_acct_id)
                 break
             if code in (USAGE_LIMIT_EXIT, GOOGLE_VERIFICATION_EXIT) and can_failover:
                 fail_reason = "usage_limit" if code == USAGE_LIMIT_EXIT else "verification"
@@ -907,6 +931,7 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
         session._stop_abort.set()
         session._stop_abort = None
     session.proc, session._stop_sent, session._stop_thread = proc, False, None
+    session._active_account_id = str(account_id or session.chat_account_id or "").strip().lower()
     stop = asyncio.Event()
     turn_stats: dict[str, int] = {"tool_calls": 0, "tool_chars": 0}
     saved_chat = session.chat
@@ -1029,6 +1054,7 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     stop.set()
     await tailer
     session.proc = None
+    session._active_account_id = ""
     elapsed_s = time.monotonic() - t0
     err_summary = (err_tail[-1][:180] if err_tail else "")
     config.debug(
@@ -1211,6 +1237,8 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
                 await asyncio.to_thread(chrome.release_warm_tab, owner=session.run_key, discard=False)
         return "cancelled", code, err_tail, answer
     if code == 0:
+        if run_acct_id:
+            pool.clear_account_cooldown(run_acct_id)
         session.started = True
         session.last_turn_cancelled = False
         session.chat_turns = (session.chat_turns + 1) if resume else 1

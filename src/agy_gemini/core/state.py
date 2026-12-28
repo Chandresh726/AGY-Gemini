@@ -130,6 +130,8 @@ def active_tab_targets(*, exclude_run_key: str = "", account_id: str = "") -> se
     except OSError:
         return targets
     for f in entries:
+        if f.name.startswith(".") or f.name.endswith(".tmp"):
+            continue
         if exclude and f.name == exclude:
             continue
         try:
@@ -149,8 +151,10 @@ def active_tab_targets(*, exclude_run_key: str = "", account_id: str = "") -> se
                     continue
             if (tid := tid.strip()):
                 targets.add(tid)
-        except (ValueError, OSError):
+        except ValueError:
             f.unlink(missing_ok=True)
+        except OSError:
+            continue
     return targets
 
 

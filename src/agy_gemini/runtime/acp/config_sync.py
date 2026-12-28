@@ -15,7 +15,7 @@ def _enabled_account_keys() -> list[str | None] | None:
     enabled = accounts.enabled_accounts()
     if not enabled:
         return None
-    return [ctx.email or None for ctx in enabled]
+    return [ctx.account_key for ctx in enabled]
 
 
 def available_modes() -> list[dict[str, str]]:

@@ -223,6 +223,7 @@ class Session:
     proc: asyncio.subprocess.Process | None = field(default=None, init=False, repr=False)
     cancelled: bool = field(default=False, init=False)
     _stop_sent: bool = field(default=False, init=False, repr=False)
+    _active_account_id: str = field(default="", init=False, repr=False)
     _stop_thread: threading.Thread | None = field(default=None, init=False, repr=False)
     _stop_abort: threading.Event | None = field(default=None, init=False, repr=False)
     run_key: str = field(default="", init=False)

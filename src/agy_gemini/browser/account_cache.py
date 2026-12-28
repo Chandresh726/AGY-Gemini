@@ -59,6 +59,31 @@ def remember_picker_catalog(account: str, catalog: list[dict]) -> None:
         pass
 
 
+def _catalog_entry_matches(entry: dict, key_norm: str) -> bool:
+    norm_entry = config._normalize_catalog_entry(entry)
+    candidates = {
+        config._norm_mode_key(entry.get("id") or ""),
+        config._norm_mode_key(entry.get("model_name") or ""),
+        config._norm_mode_key(entry.get("label") or ""),
+    }
+    if norm_entry:
+        candidates.update({
+            config._norm_mode_key(norm_entry.get("id") or ""),
+            config._norm_mode_key(norm_entry.get("legacy_id") or ""),
+        })
+    return key_norm in candidates
+
+
+def _resolve_cache_acct_key(data: dict, account: str) -> str:
+    acct_key = (account or "").strip().lower()
+    if acct_key and isinstance(data.get(acct_key), dict):
+        return acct_key
+    if isinstance(data.get("default"), dict):
+        return "default"
+    candidates = [k for k, v in data.items() if isinstance(v, dict) and isinstance(v.get("modes_catalog"), list)]
+    return candidates[0] if len(candidates) == 1 else ""
+
+
 def mark_mode_quota_limited(account: str, model: str, message: str) -> None:
     key_norm = config._norm_mode_key(config.normalize_model_id(model, account) or model)
     msg = str(message or "").strip() or "Gemini usage limit reached."
@@ -67,39 +92,53 @@ def mark_mode_quota_limited(account: str, model: str, message: str) -> None:
     try:
         with config.file_lock(config.ACCOUNT_CACHE.with_suffix(".lock")):
             data = config.account_cache_data()
-            acct_key = (account or "").strip().lower()
-            if not acct_key or not isinstance(data.get(acct_key), dict):
-                if isinstance(data.get("default"), dict):
-                    acct_key = "default"
-                else:
-                    candidates = [k for k, v in data.items() if isinstance(v, dict) and isinstance(v.get("modes_catalog"), list)]
-                    acct_key = candidates[0] if len(candidates) == 1 else ""
+            acct_key = _resolve_cache_acct_key(data, account)
             if not acct_key:
                 return
             acct_entry = data[acct_key]
-            catalog = acct_entry.get("modes_catalog")
-            if not isinstance(catalog, list):
-                return
             updated = False
-            for entry in catalog:
-                if not isinstance(entry, dict):
+            for cat_key in ("modes_catalog", "task_modes_catalog"):
+                catalog = acct_entry.get(cat_key)
+                if not isinstance(catalog, list):
                     continue
-                norm_entry = config._normalize_catalog_entry(entry)
-                candidates = {
-                    config._norm_mode_key(entry.get("id") or ""),
-                    config._norm_mode_key(entry.get("model_name") or ""),
-                    config._norm_mode_key(entry.get("label") or ""),
-                }
-                if norm_entry:
-                    candidates.update({
-                        config._norm_mode_key(norm_entry.get("id") or ""),
-                        config._norm_mode_key(norm_entry.get("legacy_id") or ""),
-                    })
-                if key_norm in candidates:
-                    entry["locked"] = True
-                    entry["quota_message"] = msg
-                    updated = True
-                    break
+                for entry in catalog:
+                    if isinstance(entry, dict) and _catalog_entry_matches(entry, key_norm):
+                        entry["locked"] = True
+                        entry["quota_message"] = msg
+                        updated = True
+                        break
+            if updated:
+                acct_entry["modes_checked"] = int(time.time())
+                config.write_json(config.ACCOUNT_CACHE, data)
+    except OSError:
+        pass
+
+
+def clear_mode_quota_limited(account: str, model: str) -> None:
+    """Clear a stale temporary quota lock for ``model`` when it is confirmed unlocked."""
+    key_norm = config._norm_mode_key(config.normalize_model_id(model, account) or model)
+    if not key_norm:
+        return
+    try:
+        with config.file_lock(config.ACCOUNT_CACHE.with_suffix(".lock")):
+            data = config.account_cache_data()
+            acct_key = _resolve_cache_acct_key(data, account)
+            if not acct_key:
+                return
+            acct_entry = data[acct_key]
+            updated = False
+            for cat_key in ("modes_catalog", "task_modes_catalog"):
+                catalog = acct_entry.get(cat_key)
+                if not isinstance(catalog, list):
+                    continue
+                for entry in catalog:
+                    if not isinstance(entry, dict) or not _catalog_entry_matches(entry, key_norm):
+                        continue
+                    if entry.get("quota_message") or (entry.get("locked") and not config.mode_is_plan_locked(entry)):
+                        entry["locked"] = False
+                        entry.pop("quota_message", None)
+                        updated = True
+                        break
             if updated:
                 acct_entry["modes_checked"] = int(time.time())
                 config.write_json(config.ACCOUNT_CACHE, data)

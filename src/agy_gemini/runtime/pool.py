@@ -296,9 +296,11 @@ def inspect_pool(
             or cd_model == norm_model
         )
 
-        acct_key = ctx.email or None
+        acct_key = ctx.account_key
+        # Check plan entitlement only (include_quota=True); temporary quota limits are
+        # enforced dynamically via reset-aware cooldowns, snapshot_usage_pcts, and runtime failover.
         supports = config.account_supports_mode_model(
-            acct_key, mode, norm_model, include_quota=False, strict=True,
+            acct_key, mode, norm_model, include_quota=True, strict=True,
         )
         s_pct, w_pct = _snapshot_pcts(ctx, now=cur_now)
 

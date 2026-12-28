@@ -373,6 +373,8 @@ def _select_mode(br: Browser, want: str, alias: str | None = None, account: str 
             br.run("press", "Escape", check=False)
             raise UsageLimitError(f"{selected['display_name']} has reached its Gemini usage limit. {quota}")
     if already_selected and selected and not selected.get("locked"):
+        if prior and config.mode_quota_message(prior):
+            _clear_mode_quota_limited(account, model_id or want)
         br.run("press", "Escape", check=False)
         return True, current, False
 
@@ -400,6 +402,8 @@ def _select_mode(br: Browser, want: str, alias: str | None = None, account: str 
         snap = br.run("snapshot", "-i")
         picked = _read_picker_mode(snap)
         if not re.search(r"\bmenuitemradio\b", snap) and picked and _mode_matches(picked, want, alias):
+            if prior and config.mode_quota_message(prior):
+                _clear_mode_quota_limited(account, model_id or want)
             return True, picked, False
         is_upgrade, not_now_ref = _detect_upgrade_modal(snap, _visible_dialog(br))
         if is_upgrade:
@@ -670,52 +674,17 @@ def _remember_picker_catalog(account: str, catalog: list[dict]) -> None:
 
 
 def _mark_mode_quota_limited(account: str, model: str, message: str) -> None:
-    key_norm = config._norm_mode_key(config.normalize_model_id(model, account) or model)
+    from agy_gemini.browser import account_cache
+
     msg = str(message or "").strip() or "Gemini usage limit reached."
     _emit_meta(quota=msg, model=model or None, account=account or None)
-    if not key_norm:
-        return
-    try:
-        with config.file_lock(config.ACCOUNT_CACHE.with_suffix(".lock")):
-            data = config.account_cache_data()
-            acct_key = (account or "").strip().lower()
-            if not acct_key or not isinstance(data.get(acct_key), dict):
-                if isinstance(data.get("default"), dict):
-                    acct_key = "default"
-                else:
-                    candidates = [k for k, v in data.items() if isinstance(v, dict) and isinstance(v.get("modes_catalog"), list)]
-                    acct_key = candidates[0] if len(candidates) == 1 else ""
-            if not acct_key:
-                return
-            acct_entry = data[acct_key]
-            catalog = acct_entry.get("modes_catalog")
-            if not isinstance(catalog, list):
-                return
-            updated = False
-            for entry in catalog:
-                if not isinstance(entry, dict):
-                    continue
-                norm_entry = config._normalize_catalog_entry(entry)
-                candidates = {
-                    config._norm_mode_key(entry.get("id") or ""),
-                    config._norm_mode_key(entry.get("model_name") or ""),
-                    config._norm_mode_key(entry.get("label") or ""),
-                }
-                if norm_entry:
-                    candidates.update({
-                        config._norm_mode_key(norm_entry.get("id") or ""),
-                        config._norm_mode_key(norm_entry.get("legacy_id") or ""),
-                    })
-                if key_norm in candidates:
-                    entry["locked"] = True
-                    entry["quota_message"] = msg
-                    updated = True
-                    break
-            if updated:
-                acct_entry["modes_checked"] = int(time.time())
-                config.write_json(config.ACCOUNT_CACHE, data)
-    except OSError:
-        pass
+    account_cache.mark_mode_quota_limited(account, model, msg)
+
+
+def _clear_mode_quota_limited(account: str, model: str) -> None:
+    from agy_gemini.browser import account_cache
+
+    account_cache.clear_mode_quota_limited(account, model)
 
 
 def _task_mode_known(account: str) -> bool | None:
@@ -903,7 +872,7 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: floa
             account = acct_ctx.email
         else:
             account = (acct_ctx.email if acct_ctx and acct_ctx.email else "") or account_default()
-    connector = connector or connector_name()
+    connector = connector or (acct_ctx.effective_connector() if acct_ctx is not None else connector_name())
     target_url = chrome.with_ui_lang(resume_chat) if resume_chat else gemini_chat_url(account)
     run_owner = config.setting("AGY_GEMINI_RUN_KEY") or f"pid-{os.getpid()}"
     probe_lock = acct_ctx.lock_path("browser-probe.lock") if acct_ctx is not None else (config.CACHE_DIR / "browser-probe.lock")
@@ -1107,7 +1076,7 @@ def _probe_account(
             account = acct.email
         else:
             account = (acct.email if acct and acct.email else "") or account_default()
-    connector = connector or connector_name()
+    connector = connector or (acct.effective_connector() if acct is not None else connector_name())
     if acct is not None:
         ensure_browser(acct=acct)
     else:
@@ -1696,10 +1665,11 @@ def _main(argv: list[str] | None = None) -> int:
         if cli_acct is not None:
             from agy_gemini.runtime import pool
             pool.touch_account_used(cli_acct.id)
+        probe_conn = cli_acct.effective_connector() if cli_acct is not None else connector_name()
         info = (
-            probe_account(account=a.account, connector=connector_name(), acct=a.account_id)
+            probe_account(account=a.account, connector=probe_conn, acct=a.account_id)
             if a.account_id
-            else probe_account(account=a.account, connector=connector_name())
+            else probe_account(account=a.account, connector=probe_conn)
         )
         print(json.dumps(info))
         return 0

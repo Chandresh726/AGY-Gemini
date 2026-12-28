@@ -117,30 +117,9 @@ def _parse_quota_reset_from_message(message: str, *, now: datetime.datetime | No
     return _future_iso_utc(parsed, now=ref_utc)
 
 
-def _resolve_quota_reset_at(message: str, *, now: datetime.datetime | None = None) -> str | None:
-    """Resolve the future UTC ISO-8601 reset timestamp for a Gemini usage limit error."""
-    from agy_gemini.browser import usage
-
-    ref_utc = now if now is not None else datetime.datetime.now(datetime.UTC)
-    if ref_utc.tzinfo is None:
-        ref_utc = ref_utc.replace(tzinfo=datetime.UTC)
-
-    # 1. Fast path: parse directly from the Gemini limit message/sublabel.
-    if (iso := _parse_quota_reset_from_message(message, now=ref_utc)):
-        return iso
-
-    # 2. Fallback: force a fresh live read from gemini.google.com/usage so a 90s cache
-    # from before the limit hit doesn't hide the newly spent window; fall back to cached
-    # data only if the live read fails.
-    try:
-        snap = usage.fetch_usage(force_refresh=True, timeout=8.0, ensure_running=False, allow_stale=False)
-    except Exception:
-        try:
-            snap = usage.fetch_usage(force_refresh=False, timeout=1.0, ensure_running=False, allow_stale=True)
-        except Exception:
-            return None
+def _spent_reset_from_snapshot(snap: object, *, ref_utc: datetime.datetime) -> str | None:
     candidates: list[tuple[datetime.datetime, str]] = []
-    for win in snap.windows:
+    for win in getattr(snap, "windows", ()) or ():
         if win.used_percent is None or win.used_percent < 100.0:
             continue
         if (win_iso := _future_iso_utc(win.resets_at, now=ref_utc)):
@@ -151,6 +130,53 @@ def _resolve_quota_reset_at(message: str, *, now: datetime.datetime | None = Non
     # When multiple windows are spent (e.g. session and weekly), the account unblocks at the latest reset.
     candidates.sort(key=lambda pair: pair[0])
     return candidates[-1][1]
+
+
+def _resolve_quota_reset_at(
+    message: str,
+    *,
+    now: datetime.datetime | None = None,
+    acct: str | None = None,
+) -> str | None:
+    """Resolve the future UTC ISO-8601 reset timestamp for a Gemini usage limit error."""
+    from agy_gemini.browser import usage
+    from agy_gemini.core import accounts
+    from agy_gemini.runtime import pool
+
+    ref_utc = now if now is not None else datetime.datetime.now(datetime.UTC)
+    if ref_utc.tzinfo is None:
+        ref_utc = ref_utc.replace(tzinfo=datetime.UTC)
+
+    # 1. Fast path: parse directly from the Gemini limit message/sublabel.
+    if (iso := _parse_quota_reset_from_message(message, now=ref_utc)):
+        return iso
+
+    pinned_acct = (acct or "").strip()
+    if not pinned_acct and accounts.is_multi_account():
+        # Refresh running enabled accounts first so pool.earliest_pool_reset_iso() has fresh caches.
+        try:
+            results = usage.fetch_all_usage(force_refresh=True, timeout=8.0, ensure_running=False, allow_stale=True)
+        except Exception:
+            results = []
+        pool_iso = pool.earliest_pool_reset_iso(now=ref_utc)
+        per_acct_isos = [
+            iso for _ctx, snap, _err in results
+            if snap is not None and (iso := _spent_reset_from_snapshot(snap, ref_utc=ref_utc))
+        ]
+        all_isos = [*([pool_iso] if pool_iso else []), *per_acct_isos]
+        return min(all_isos) if all_isos else None
+
+    # 2. Single-account or pinned-account fallback: force a fresh live read from gemini.google.com/usage
+    # so a cache from before the limit hit doesn't hide the newly spent window.
+    fetch_kw: dict[str, object] = {"acct": pinned_acct} if pinned_acct else {}
+    try:
+        snap = usage.fetch_usage(force_refresh=True, timeout=8.0, ensure_running=False, allow_stale=False, **fetch_kw)
+    except Exception:
+        try:
+            snap = usage.fetch_usage(force_refresh=False, timeout=1.0, ensure_running=False, allow_stale=True, **fetch_kw)
+        except Exception:
+            return None
+    return _spent_reset_from_snapshot(snap, ref_utc=ref_utc)
 
 
 class ACPSink(Sink):

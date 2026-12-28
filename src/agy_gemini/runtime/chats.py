@@ -311,6 +311,10 @@ def can_auto_drain(*, acct: accounts.AccountContext | str | None = None) -> bool
         return False
     if config.active_tab_targets(account_id=ctx.id):
         return False
+    from agy_gemini.runtime import activity
+
+    if any(aid == ctx.id for aid in activity.active_run_accounts().values()):
+        return False
     if chrome.verification_active(acct=ctx):
         return False
     if chrome.cdp_up(acct=ctx) and chrome.open_gemini_tab_count(exclude_warm=True, acct=ctx) > config.auto_delete_max_tabs():

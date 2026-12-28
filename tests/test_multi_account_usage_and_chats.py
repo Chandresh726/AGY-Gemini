@@ -118,8 +118,11 @@ class MultiAccountUsageAndChatsTests(unittest.TestCase):
     def test_slash_usage_multi_account_and_partial_failure(self) -> None:
         snap_p = usage.parse_usage_text(SAMPLE_USAGE_TEXT, account="primary@example.com", source="live")
         usage._write_cache(snap_p, acct=self.primary)
-        # work has no cache and browser is down
-        with mock.patch.object(usage.chrome, "cdp_up", return_value=False):
+        # work has no cache and browser is down (smart_launch fails cleanly)
+        with (
+            mock.patch.object(usage.chrome, "cdp_up", return_value=False),
+            mock.patch.object(usage.chrome, "ensure_browser", side_effect=RuntimeError("browser down")),
+        ):
             md = asyncio.run(commands._handle_usage(SimpleNamespace(), ""))
         self.assertIn("Gemini Usage Limits (All Accounts)", md)
         self.assertIn("`primary`", md)

@@ -851,6 +851,165 @@ class PoolAndRoutingTests(unittest.TestCase):
         )
         self.assertEqual(sent, [("Browser.setWindowBounds", {"windowId": 7, "bounds": {"left": 1120, "top": 440}})])
 
+    def test_stale_quota_lock_does_not_mark_unsupported_model_and_clears_on_selection(self) -> None:
+        from agy_gemini.browser import account_cache
+
+        config.ACCOUNT_CACHE.write_text(
+            json.dumps({
+                self.primary.email: {
+                    "task_mode": True,
+                    "modes_catalog": [
+                        {"id": "neon", "label": "Pro", "locked": True, "quota_message": "Limit resets 28 Dec, 7:38 pm"},
+                        {"id": "carbon", "label": "Carbon", "locked": True, "has_lock": True},
+                    ],
+                    "task_modes_catalog": [
+                        {"id": "neon", "label": "Pro", "locked": True, "quota_message": "Limit resets 28 Dec, 7:38 pm"},
+                        {"id": "carbon", "label": "Carbon", "locked": True, "has_lock": True},
+                    ],
+                },
+            }),
+            encoding="utf-8",
+        )
+        self._write_usage(self.primary, 0, 10)
+        self._write_usage(self.work, 50, 20)
+
+        with mock.patch.object(pool.chrome, "verification_active", return_value=False):
+            neon_healths = {h.ctx.id: h for h in pool.inspect_pool(mode="task", model="neon")}
+            carbon_healths = {h.ctx.id: h for h in pool.inspect_pool(mode="task", model="carbon")}
+
+        # Temporary quota lock in accounts.json must NOT permanently mark primary unsupported_model
+        self.assertTrue(neon_healths["primary"].eligible)
+        self.assertEqual(neon_healths["primary"].skip_reason, "")
+        # Genuine plan lock (has_lock=True) MUST still mark primary unsupported_model
+        self.assertFalse(carbon_healths["primary"].eligible)
+        self.assertEqual(carbon_healths["primary"].skip_reason, "unsupported_model")
+
+        # clear_mode_quota_limited clears both catalogs without touching plan-locked carbon
+        account_cache.clear_mode_quota_limited(self.primary.email, "neon")
+        info = json.loads(config.ACCOUNT_CACHE.read_text(encoding="utf-8"))[self.primary.email]
+        for key in ("modes_catalog", "task_modes_catalog"):
+            by_id = {m["id"]: m for m in info[key]}
+            self.assertFalse(by_id["neon"].get("locked"))
+            self.assertNotIn("quota_message", by_id["neon"])
+            self.assertTrue(by_id["carbon"].get("locked"))
+            self.assertTrue(by_id["carbon"].get("has_lock"))
+
+        # mark_mode_quota_limited updates both catalogs consistently
+        account_cache.mark_mode_quota_limited(self.primary.email, "neon", "Limit resets 29 Dec, 9:00 pm")
+        info2 = json.loads(config.ACCOUNT_CACHE.read_text(encoding="utf-8"))[self.primary.email]
+        for key in ("modes_catalog", "task_modes_catalog"):
+            by_id = {m["id"]: m for m in info2[key]}
+            self.assertTrue(by_id["neon"].get("locked"))
+            self.assertEqual(by_id["neon"].get("quota_message"), "Limit resets 29 Dec, 9:00 pm")
+
+    def test_cancel_targets_active_account_before_chat_persisted(self) -> None:
+        sess = runner.Session(id="s-active-acct", cwd=str(self.root))
+        sess._active_account_id = "work"
+        acct = runner._session_acct(sess)
+        self.assertIsNotNone(acct)
+        assert acct is not None
+        self.assertEqual(acct.id, "work")
+
+        # Clearing _active_account_id falls back to None (no bound account yet)
+        sess._active_account_id = ""
+        self.assertIsNone(runner._session_acct(sess))
+
+    def test_prune_idle_browser_and_auto_drain_are_per_account_scoped(self) -> None:
+        from agy_gemini.runtime import chats
+
+        # work has an active run marker, primary does not -> primary CAN be pruned, work CANNOT
+        with (
+            mock.patch.object(runner.activity, "active_run_accounts", return_value={"run-1": "work"}),
+            mock.patch.object(runner.config, "active_tab_targets", return_value=[]),
+            mock.patch.object(runner.chrome, "prune_idle_tabs") as m_prune_tabs,
+            mock.patch.object(runner.pool, "reap_idle_browsers"),
+            mock.patch.object(usage, "refresh_usage_if_stale"),
+        ):
+            self.assertFalse(runner.prune_idle_browser(self.work))
+            m_prune_tabs.assert_not_called()
+            self.assertTrue(runner.prune_idle_browser(self.primary))
+            m_prune_tabs.assert_called_once_with(acct=self.primary)
+
+        # can_auto_drain also respects active_run_accounts for the target account
+        with (
+            mock.patch.object(runner.activity, "active_run_accounts", return_value={"run-1": "work"}),
+            mock.patch.object(chats.config, "active_tab_targets", return_value=set()),
+            mock.patch.object(chats.chrome, "cdp_up", return_value=True),
+            mock.patch.object(chats.chrome, "verification_active", return_value=False),
+        ):
+            self.assertFalse(chats.can_auto_drain(acct=self.work))
+
+    def test_success_clears_cooldown_and_active_tab_targets_ignores_tmp(self) -> None:
+        pool.mark_account_cooldown("primary", reason="usage_limit", seconds=120)
+        self.assertIsNotNone(pool.get_account_cooldown("primary"))
+
+        # Successful turn on primary clears its cooldown
+        accounts.update_account("extra", enabled=False)
+        sess = runner.Session(id="s-clear-cd", cwd=str(self.root), account="primary")
+        sink = _CaptureSink()
+
+        async def fake_ok(session, argv, start, text, window, sink_arg, **kw):
+            await sink_arg.answer("done", None)
+            return "end_turn", 0, [], "done"
+
+        with (
+            mock.patch.object(runner, "_run", side_effect=fake_ok),
+            mock.patch.object(runner, "_post_turn_housekeeping", new=mock.AsyncMock()),
+            mock.patch.object(config, "auto_compact_enabled", return_value=False),
+        ):
+            status = asyncio.run(runner.run_turn(sess, "hello", sink, persistent_chat=False))
+        self.assertEqual(status, "end_turn")
+        self.assertIsNone(pool.get_account_cooldown("primary"))
+
+        # active_tab_targets ignores dotfiles and .tmp files without unlinking them
+        tdir = config.ACTIVE_TABS_DIR
+        tdir.mkdir(parents=True, exist_ok=True)
+        tmp_file = tdir / "active.tmp"
+        dot_file = tdir / ".hidden"
+        tmp_file.write_text("{", encoding="utf-8")
+        dot_file.write_text("{", encoding="utf-8")
+        targets = config.active_tab_targets()
+        self.assertEqual(targets, set())
+        self.assertTrue(tmp_file.exists())
+        self.assertTrue(dot_file.exists())
+
+    def test_resolve_quota_reset_at_multi_account_and_pinned(self) -> None:
+        from agy_gemini.runtime.acp import sink as acp_sink
+
+        now = datetime.datetime(2026, 12, 28, 12, 0, 0, tzinfo=datetime.UTC)
+        # Pinned to work: calls fetch_usage(acct="work") rather than pool earliest
+        fake_snap = usage.UsageSnapshot(
+            account=self.work.email,
+            account_id=self.work.id,
+            plan="PRO",
+            fetched_at=now.isoformat().replace("+00:00", "Z"),
+            windows=(
+                usage.UsageWindow(
+                    id="session",
+                    kind="session",
+                    label="Current usage",
+                    used_percent=100.0,
+                    resets_at="2026-12-28T15:00:00Z",
+                ),
+            ),
+        )
+        with (
+            mock.patch.object(usage, "fetch_usage", return_value=fake_snap) as m_fetch,
+            mock.patch.object(pool, "earliest_pool_reset_iso", return_value="2026-12-28T13:00:00Z"),
+        ):
+            got = acp_sink._resolve_quota_reset_at("usage limit", now=now, acct="work")
+        self.assertEqual(got, "2026-12-28T15:00:00Z")
+        m_fetch.assert_called_once()
+        self.assertEqual(m_fetch.call_args.kwargs.get("acct"), "work")
+
+        # Unpinned multi-account: picks earliest between pool reset and refreshed usage
+        with (
+            mock.patch.object(usage, "fetch_all_usage", return_value=[]),
+            mock.patch.object(pool, "earliest_pool_reset_iso", return_value="2026-12-28T13:00:00Z"),
+        ):
+            got_multi = acp_sink._resolve_quota_reset_at("usage limit", now=now, acct=None)
+        self.assertEqual(got_multi, "2026-12-28T13:00:00Z")
+
 
 if __name__ == "__main__":
     unittest.main()
