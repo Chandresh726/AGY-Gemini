@@ -336,6 +336,34 @@ class CliAccountsTests(unittest.TestCase):
         self.assertEqual(rc_rm, 0)
         self.assertIn("no profile directory existed", out_rm)
 
+    def test_doctor_multi_account_checks(self) -> None:
+        from agy_gemini.cli import doctor as doctor_cmd
+
+        accounts.add_account("work", email="work@example.com", priority=2)
+        fake_srv = {
+            "health": {"mode": "full", "workspace": "/", "network": True},
+            "pid": 1234, "pid_alive": True, "port": 8791,
+            "public_url": "http://127.0.0.1:8791", "log": "server.log",
+        }
+        fake_ts = {"exe": None, "backend": "", "dns_name": "", "funnel_ports": []}
+        with (
+            mock.patch.object(doctor_cmd.commands, "server_info", return_value=fake_srv),
+            mock.patch.object(doctor_cmd.commands, "tailscale_status", return_value=fake_ts),
+            mock.patch.object(doctor_cmd.chrome, "browser_binary", return_value="chrome.exe"),
+            mock.patch.object(doctor_cmd.chrome, "cdp_version", side_effect=lambda acct=None: (True, f"Chrome/{acct.id if acct else 'single'}")),
+            mock.patch.object(bridge, "detect_signed_in_account", side_effect=lambda acct=None: f"{acct.id}@example.com" if acct else "single@example.com"),
+        ):
+            results = doctor_cmd.run_checks(live=False)
+        by_name = {r.name: r for r in results}
+        self.assertIn("Accounts", by_name)
+        self.assertTrue(by_name["Accounts"].ok)
+        self.assertIn("2/2 enabled", by_name["Accounts"].detail)
+        self.assertIn("Browser (primary)", by_name)
+        self.assertIn("Browser (work)", by_name)
+        self.assertIn("Google sign-in (primary)", by_name)
+        self.assertIn("Google sign-in (work)", by_name)
+        self.assertIn("work@example.com", by_name["Google sign-in (work)"].detail)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,7 +12,7 @@ from agy_gemini import VERSION
 from agy_gemini.browser import chrome
 from agy_gemini.cli import commands
 from agy_gemini.cli._args import parse_args
-from agy_gemini.core import config
+from agy_gemini.core import accounts, config
 
 
 class Result:
@@ -108,16 +108,47 @@ def run_checks(*, live: bool = False) -> list[Result]:
 
     configured = config.setting("AGY_GEMINI_BROWSER").strip()
     binary = chrome.browser_binary()
-    cdp_run, cdp_label = chrome.cdp_version()
-    profile = chrome.profile_dir()
-    if binary:
-        state = (f"running ({cdp_label or 'Chromium'}) on CDP port {config.cdp_port()}"
-                 if cdp_run else f"not running (CDP port {config.cdp_port()})")
-        add("Browser", True, f"{binary} ({'configured' if configured else 'auto-detected'}); {state}; profile {profile}")
-    elif configured:
-        add("Browser", False, f"configured browser {configured!r} not found; run `agy-gemini browser list`")
+    multi = accounts.is_multi_account()
+    all_accts = accounts.list_accounts() if multi else []
+    enabled_accts = [a for a in all_accts if a.enabled] if multi else []
+    if multi:
+        names = ", ".join(a.id for a in enabled_accts) or "none"
+        add(
+            "Accounts",
+            bool(enabled_accts),
+            f"{len(enabled_accts)}/{len(all_accts)} enabled (strategy={accounts.registry_strategy()}): {names}",
+        )
+
+    cdp_states: dict[str, bool] = {}
+    if not binary:
+        if configured:
+            add("Browser", False, f"configured browser {configured!r} not found; run `agy-gemini browser list`")
+        else:
+            add("Browser", False, "no Chrome/Edge/Brave/Vivaldi found; install one or run `agy-gemini browser use PATH`")
+    elif multi:
+        for ctx in enabled_accts:
+            cdp_run_a, cdp_label_a = chrome.cdp_version(acct=ctx)
+            cdp_states[ctx.id] = cdp_run_a
+            state = (
+                f"running ({cdp_label_a or 'Chromium'}) on CDP port {ctx.cdp_port}"
+                if cdp_run_a
+                else f"not running (CDP port {ctx.cdp_port})"
+            )
+            add(
+                f"Browser ({ctx.id})",
+                True,
+                f"{binary} ({'configured' if configured else 'auto-detected'}); {state}; profile {ctx.profile_dir}",
+            )
     else:
-        add("Browser", False, "no Chrome/Edge/Brave/Vivaldi found; install one or run `agy-gemini browser use PATH`")
+        cdp_run, cdp_label = chrome.cdp_version()
+        cdp_states["primary"] = cdp_run
+        profile = chrome.profile_dir()
+        state = (
+            f"running ({cdp_label or 'Chromium'}) on CDP port {config.cdp_port()}"
+            if cdp_run
+            else f"not running (CDP port {config.cdp_port()})"
+        )
+        add("Browser", True, f"{binary} ({'configured' if configured else 'auto-detected'}); {state}; profile {profile}")
 
     pfile = Path(settings["STATE_DIR"]).expanduser() / "passphrase"
     try:
@@ -128,7 +159,26 @@ def run_checks(*, live: bool = False) -> list[Result]:
         f"present in {pfile} (view with `agy-gemini server passphrase`)" if has_pass
         else f"missing at {pfile}; it is created when the server first starts")
 
-    if cdp_run:
+    if multi:
+        for ctx in enabled_accts:
+            if cdp_states.get(ctx.id):
+                try:
+                    who = bridge.detect_signed_in_account(acct=ctx)
+                except Exception:
+                    who = None
+                add(
+                    f"Google sign-in ({ctx.id})",
+                    True if who else None,
+                    f"browser shows {who}" if who
+                    else f"could not see a signed-in Gemini tab; run `agy-gemini browser open --account {ctx.id}` and sign in",
+                )
+            else:
+                add(
+                    f"Google sign-in ({ctx.id})",
+                    None,
+                    f"browser not running; run `agy-gemini browser open --account {ctx.id}` and sign in",
+                )
+    elif cdp_states.get("primary"):
         try:
             who = bridge.detect_signed_in_account()
         except Exception:
@@ -141,17 +191,33 @@ def run_checks(*, live: bool = False) -> list[Result]:
     add("ACP command", True, f"`{commands.self_command()} acp` (run `agy-gemini config acp` for setup snippet)")
 
     if live:
-        try:
-            res = bridge.probe_account(connector=config.effective_setting(
-                "AGY_GEMINI_CONNECTOR", config.DEFAULT_CONNECTOR)[0])
-            modes = res.get("modes") or {}
-            add("Live Gemini probe", True,
-                f"account={res.get('account')}, modes={json.dumps(modes)}, "
-                f"task_mode={res.get('task_mode')}, connector={res.get('connector')}")
-            if res.get("account"):
-                bridge.remember_plan(str(res["account"]), bool(modes.get("neon") or modes.get("deep")))
-        except Exception as e:
-            add("Live Gemini probe", False, f"{type(e).__name__}: {e}")
+        if multi:
+            for ctx in enabled_accts:
+                try:
+                    res = bridge.probe_account(connector=ctx.effective_connector(), acct=ctx)
+                    modes = res.get("modes") or {}
+                    add(
+                        f"Live Gemini probe ({ctx.id})",
+                        True,
+                        f"account={res.get('account')}, modes={json.dumps(modes)}, "
+                        f"task_mode={res.get('task_mode')}, connector={res.get('connector')}",
+                    )
+                    if res.get("account"):
+                        bridge.remember_plan(str(res["account"]), bool(modes.get("neon") or modes.get("deep")))
+                except Exception as e:
+                    add(f"Live Gemini probe ({ctx.id})", False, f"{type(e).__name__}: {e}")
+        else:
+            try:
+                res = bridge.probe_account(connector=config.effective_setting(
+                    "AGY_GEMINI_CONNECTOR", config.DEFAULT_CONNECTOR)[0])
+                modes = res.get("modes") or {}
+                add("Live Gemini probe", True,
+                    f"account={res.get('account')}, modes={json.dumps(modes)}, "
+                    f"task_mode={res.get('task_mode')}, connector={res.get('connector')}")
+                if res.get("account"):
+                    bridge.remember_plan(str(res["account"]), bool(modes.get("neon") or modes.get("deep")))
+            except Exception as e:
+                add("Live Gemini probe", False, f"{type(e).__name__}: {e}")
 
     return results
 
