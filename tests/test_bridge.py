@@ -2063,7 +2063,7 @@ class TestBridge(unittest.TestCase):
             (qdir / "q1.md").write_text("steer", encoding="utf-8")
             with inbox.lock(tmp):
                 inbox.write_state(tmp, {
-                    "delivered": [],
+                    "delivered": ["q1"],
                     "session": {"id": "s1", "chat": app_url, "started": 1000.0, "hb": 1000.0},
                 })
             args = SimpleNamespace(

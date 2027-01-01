@@ -885,6 +885,57 @@ class TestRunner(unittest.TestCase):
         self.assertEqual(sink.answers[-1][0].strip(), "Recovered on fresh chat")
         self.assertEqual(s.chat, "https://gemini.google.com/app/cafe22223333")
 
+    def test_failed_resume_then_fresh_no_tools_retries_third_attempt_single_account(self) -> None:
+        s = runner.Session(
+            id="agyg-resume-notools-ok",
+            cwd=str(self.ws),
+            account="u@example.com",
+            chat="https://gemini.google.com/app/aaaa11112222",
+            chat_account="u@example.com",
+            chat_mode="task",
+            mode="task",
+            started=True,
+        )
+        s.save()
+        sink = RecordingSink()
+        calls: list[int] = []
+
+        async def _fake_exec(*_a, **_kw):
+            calls.append(1)
+            if len(calls) == 1:
+                return FakeProc(stderr_lines=[b""], rc=1, pid=77792)
+            if len(calls) == 2:
+                return FakeProc(
+                    stderr_lines=[b'[agyg-meta] {"chat":"https://gemini.google.com/app/bbbb33334444"}\n', b""],
+                    rc=3,
+                    pid=77793,
+                )
+            return FakeProc(
+                stdout=b"Third attempt succeeded\n",
+                stderr_lines=[b'[agyg-meta] {"chat":"https://gemini.google.com/app/cccc55556666"}\n', b""],
+                rc=0,
+                pid=77794,
+            )
+
+        async def _fake_tail(*_a, **_kw):
+            return None
+
+        async def _fake_compact(*_a, **_kw):
+            return "skipped", ""
+
+        with mock.patch.object(runner.asyncio, "create_subprocess_exec", side_effect=_fake_exec), \
+             mock.patch.object(runner, "tail_activity", side_effect=_fake_tail), \
+             mock.patch.object(runner, "close_tab"), \
+             mock.patch.object(runner, "compact_session", side_effect=_fake_compact):
+            status = asyncio.run(
+                runner.run_turn(s, "Follow-up task", sink, persistent_chat=True, defer_housekeeping=True)
+            )
+        self.assertEqual(status, "end_turn")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(sink.failures), 0)
+        self.assertEqual(sink.answers[-1][0].strip(), "Third attempt succeeded")
+        self.assertEqual(s.chat, "https://gemini.google.com/app/cccc55556666")
+
 
 if __name__ == "__main__":
     unittest.main()

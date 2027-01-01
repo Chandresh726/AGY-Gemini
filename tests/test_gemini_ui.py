@@ -251,9 +251,10 @@ class ConnectorAndSubmitStateTests(unittest.TestCase):
         self.assertEqual(ref, "@e9")
         self.assertEqual(activated, [True])
 
-        self.assertIs(ui._composer_has_connector(_FakeBrowser(evals=[{"text": "", "hasChip": True}]), "AGY-Gemini"), True)
-        self.assertIs(ui._composer_has_connector(_FakeBrowser(evals=[{"text": "@AGY-Gemini", "hasChip": False}]), "AGY-Gemini"), True)
-        self.assertIs(ui._composer_has_connector(_FakeBrowser(evals=[{"text": "", "hasChip": False}]), "AGY-Gemini"), False)
+        self.assertIs(ui._composer_has_connector(_FakeBrowser(evals=[{"hasChip": True, "chipText": "@AGY-Gemini"}]), "AGY-Gemini"), True)
+        self.assertIs(ui._composer_has_connector(_FakeBrowser(evals=[{"hasChip": True, "chipText": ""}]), "AGY-Gemini"), True)
+        self.assertIs(ui._composer_has_connector(_FakeBrowser(evals=[{"hasChip": False, "chipText": "@AGY-Gemini"}]), "AGY-Gemini"), False)
+        self.assertIs(ui._composer_has_connector(_FakeBrowser(evals=[{"hasChip": True, "chipText": "@Docs"}]), "AGY-Gemini"), False)
         self.assertIsNone(ui._composer_has_connector(_FakeBrowser(evals=["bad"]), "AGY-Gemini"))
 
     def test_submit_state_normalization(self) -> None:

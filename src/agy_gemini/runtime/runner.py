@@ -763,7 +763,7 @@ async def run_turn(
             return "cancelled"
 
         tried_accounts: set[str] = set()
-        max_attempts = (len(accounts.enabled_accounts()) + 2) if multi else 2
+        max_attempts = (len(accounts.enabled_accounts()) + 3) if multi else 3
         resume_retried = False
         no_tools_retried = False
         status = "end_turn"

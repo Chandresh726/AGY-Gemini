@@ -1044,6 +1044,8 @@ def _start_chat_in_tab(br: Browser, project: Path, qid: str, question: str, wind
                 retry_ref, _ = _type_connector(br, box, connector, tries=5, delay=0.5)
                 if retry_ref:
                     br.run("click", retry_ref)
+                    if _composer_has_connector(br, connector) is False:
+                        log(f"{qid}: connector chip still not detected after retry; continuing")
     _paste_prompt(br, _prepare_paste_text(project, qid, question, window, session_id=session_id))
     if (attached_imgs := _extract_attached_images(question)):
         if br.upload_files(attached_imgs):
@@ -1476,19 +1478,18 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                         inbox.touch_heartbeat(project, s.get("id"), qid=qid)
                         last_hb = now
                 idle_checks = 0 if (generating or active_mcp) else idle_checks + 1
-                idle_threshold = 6 if delivered else 3
+                wedged_post_cancel = bool(
+                    getattr(a, "stop_if_busy", False)
+                    and not seen_mcp_activity
+                    and not state["reply"].strip()
+                )
+                idle_threshold = 3 if wedged_post_cancel else (6 if delivered else 3)
                 ended = False
                 if idle_checks >= idle_threshold:
                     elapsed_turn = now - float(s.get("started", 0))
                     if elapsed_turn > 60:
                         ended = True
-                    elif (
-                        getattr(a, "stop_if_busy", False)
-                        and not delivered
-                        and not seen_mcp_activity
-                        and not state["reply"].strip()
-                        and elapsed_turn > 25
-                    ):
+                    elif wedged_post_cancel and elapsed_turn > 25:
                         log(f"{qid}: resumed chat after cancel stayed idle with no new reply; ending early to roll over")
                         ended = True
                     elif internal_compact and state["reply"].strip():
