@@ -708,11 +708,11 @@ class TestServerMCP(unittest.TestCase):
             proc_cap = subprocess.Popen(
                 [sys.executable, "-c",
                  "import sys, time; sys.stdout.buffer.write(b'HEAD_MARK' + b'x' * 50000); sys.stdout.buffer.flush(); "
-                 "time.sleep(0.1); sys.stdout.buffer.write(b'TAIL_MARK'); sys.stdout.buffer.flush(); time.sleep(0.05)"],
+                 "time.sleep(0.15); sys.stdout.buffer.write(b'TAIL_MARK'); sys.stdout.buffer.flush(); time.sleep(0.25)"],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
             )
             with mock.patch.object(server, "_MAX_STREAM_BYTES", 1024), \
-                 mock.patch.object(server, "_RUN_PROGRESS_INTERVAL_S", 0.03):
+                 mock.patch.object(server, "_RUN_PROGRESS_INTERVAL_S", 0.02):
                 out_cap, status_cap = server._run_popen_streaming(proc_cap, timeout=10, call_id="cap1")
             self.assertEqual(status_cap, "exit code 0")
             self.assertIn(b"HEAD_MARK", out_cap)
@@ -729,12 +729,12 @@ class TestServerMCP(unittest.TestCase):
             self.assertEqual(status_eof, "killed after 1s timeout")
 
             # 5. Multi-byte UTF-8 boundary across tail slice does not emit leading replacement char.
-            script_utf8 = "import sys, time; sys.stdout.buffer.write(b'a' + ('\u2603' * 3000).encode('utf-8')); sys.stdout.buffer.flush(); time.sleep(0.1)"
+            script_utf8 = "import sys, time; sys.stdout.buffer.write(b'a' + ('\u2603' * 3000).encode('utf-8')); sys.stdout.buffer.flush(); time.sleep(0.2)"
             proc_u = subprocess.Popen(
                 [sys.executable, "-c", script_utf8],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
             )
-            with mock.patch.object(server, "_RUN_PROGRESS_INTERVAL_S", 0.03):
+            with mock.patch.object(server, "_RUN_PROGRESS_INTERVAL_S", 0.02):
                 _, status_u = server._run_popen_streaming(proc_u, timeout=10, call_id="utf8_1")
             self.assertEqual(status_u, "exit code 0")
 
