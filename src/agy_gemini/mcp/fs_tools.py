@@ -226,6 +226,7 @@ def search_python(
     walker_fn: Callable[[str], Iterable[tuple[str, list[str], list[str]]]],
 ) -> str:
     include_globs = expand_brace_globs(file_glob)
+    real_base = os.path.realpath(base)
     is_file = os.path.isfile(base)
     walker = [(os.path.dirname(base), [], [os.path.basename(base)])] if is_file else walker_fn(base)
     hits: list[str] = []
@@ -238,7 +239,7 @@ def search_python(
                 if config.is_junction_or_symlink(fp) or os.path.getsize(fp) > 2_000_000:
                     continue
                 real = os.path.realpath(fp)
-                if not config.is_under(real, base) or not allowed_fn(real):
+                if not config.is_under(real, real_base) or not allowed_fn(real):
                     continue
                 with open(fp, encoding="utf-8", errors="strict") as f:
                     lines = f.read().splitlines()
@@ -297,6 +298,8 @@ def glob_python(
     allowed_fn: Callable[[str], bool],
     walker_fn: Callable[[str], Iterable[tuple[str, list[str], list[str]]]],
 ) -> str:
+    real_base = os.path.realpath(base)
+    real_rel_base = os.path.realpath(rel_base)
     hits: list[str] = []
     for dirpath, _, filenames in walker_fn(base):
         for name in filenames:
@@ -307,8 +310,8 @@ def glob_python(
             if not any(Path(rel).match(g) or (g.startswith("**/") and Path(rel).match(g[3:])) or ("/" not in g and Path(name).match(g)) for g in globs):
                 continue
             real = os.path.realpath(fp)
-            if config.is_under(real, base) and allowed_fn(real):
-                hits.append(fp if full else os.path.relpath(real, rel_base).replace(os.sep, "/"))
+            if config.is_under(real, real_base) and allowed_fn(real):
+                hits.append(fp if full else os.path.relpath(real, real_rel_base).replace(os.sep, "/"))
                 if len(hits) >= cap:
                     return "\n".join([*hits, f"... (max_results {cap} reached)"])
     return "\n".join(hits) or "No matches"
