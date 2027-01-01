@@ -242,6 +242,20 @@ class ConnectorAndSubmitStateTests(unittest.TestCase):
         self.assertEqual(seen2, ["Docs", "Drive"])
         self.assertIn(("type", "@box", "@AGY-Gemini"), br_miss.commands)
 
+    @patch("agy_gemini.browser.gemini_ui.time.sleep", return_value=None)
+    def test_type_connector_activates_composer_and_checks_chip(self, _sleep) -> None:
+        br = _FakeBrowser(snapshots=['option "AGY-Gemini" [ref=e9]'])
+        activated: list[bool] = []
+        br.activate_composer = lambda: activated.append(True)
+        ref, _ = ui._type_connector(br, "@box", "AGY-Gemini", tries=1, delay=0.0)
+        self.assertEqual(ref, "@e9")
+        self.assertEqual(activated, [True])
+
+        self.assertIs(ui._composer_has_connector(_FakeBrowser(evals=[{"text": "", "hasChip": True}]), "AGY-Gemini"), True)
+        self.assertIs(ui._composer_has_connector(_FakeBrowser(evals=[{"text": "@AGY-Gemini", "hasChip": False}]), "AGY-Gemini"), True)
+        self.assertIs(ui._composer_has_connector(_FakeBrowser(evals=[{"text": "", "hasChip": False}]), "AGY-Gemini"), False)
+        self.assertIsNone(ui._composer_has_connector(_FakeBrowser(evals=["bad"]), "AGY-Gemini"))
+
     def test_submit_state_normalization(self) -> None:
         br_bad = _FakeBrowser(evals=["not-a-dict"])
         self.assertEqual(

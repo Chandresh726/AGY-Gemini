@@ -585,6 +585,7 @@ async def run_turn(
     selected_acct_email = ""
     proactive_rollover_reason = ""
 
+    queue_t0 = time.monotonic()
     if not multi:
         if not await _acquire_concurrency_slot(session, marker, sink):
             return "cancelled"
@@ -636,6 +637,7 @@ async def run_turn(
         else:
             if not await _acquire_concurrency_slot(session, marker, sink):
                 return "cancelled"
+    queue_wait_s = time.monotonic() - queue_t0
 
     async def _compact(
         reason: str,
@@ -763,6 +765,7 @@ async def run_turn(
         tried_accounts: set[str] = set()
         max_attempts = (len(accounts.enabled_accounts()) + 2) if multi else 2
         resume_retried = False
+        no_tools_retried = False
         status = "end_turn"
         code = 0
         err_tail: list[str] = []
@@ -775,18 +778,19 @@ async def run_turn(
                 last_acct_email = selected_acct_email
             can_failover = bool(multi and selected_acct_id and not explicit_acct)
             can_resume_retry = bool(persistent_chat and resume and not resume_retried)
+            can_no_tools_retry = bool(persistent_chat and not resume and not no_tools_retried)
             argv = _build_bridge_argv(
                 session, window, timeout, persistent_chat=persistent_chat, resume=resume,
                 account_id=selected_acct_id, account_email=selected_acct_email,
             )
             start = _activity_offset()
-            defer_fail = bool(can_resume_retry or can_failover)
+            defer_fail = bool(can_resume_retry or can_failover or can_no_tools_retry)
             last_deferred = defer_fail
             status, code, err_tail, answer = await _run(
                 session, argv, start, text, window, sink, persistent_chat=persistent_chat, resume=resume,
                 skip_history=forced_new, defer_failure=defer_fail,
                 defer_housekeeping=defer_housekeeping, skip_local_health=skip_local_health,
-                account_id=selected_acct_id,
+                account_id=selected_acct_id, queue_wait_s=queue_wait_s if _attempt == 0 else 0.0,
             )
             if status == "cancelled" or code == 0:
                 if code == 0 and selected_acct_id:
@@ -849,6 +853,12 @@ async def run_turn(
                     if chosen is None:
                         break
                     selected_acct_id, selected_acct_email = chosen.id, chosen.email
+                continue
+            if code == 3 and can_no_tools_retry:
+                no_tools_retried = True
+                if session.chat:
+                    _rollover_chat(session, session.chat)
+                await sink.progress("[agy-gemini] Gemini started without AGY-Gemini tools attached; retrying in a fresh chat")
                 continue
             break
 
@@ -915,7 +925,7 @@ def _parse_meta_line(line: str) -> dict | None:
 async def _run(session: Session, argv: list[str], start: int, text: str, window: str, sink: Sink, *,
                persistent_chat: bool, resume: str | None, skip_history: bool = False,
                defer_failure: bool = False, defer_housekeeping: bool = False, skip_local_health: bool = False,
-               internal: bool = False, account_id: str = "") -> tuple[str, int, list[str], str]:
+               internal: bool = False, account_id: str = "", queue_wait_s: float = 0.0) -> tuple[str, int, list[str], str]:
     if session.cancelled:
         return "cancelled", 0, [], ""
     t0 = time.monotonic()
@@ -1060,6 +1070,7 @@ async def _run(session: Session, argv: list[str], start: int, text: str, window:
     config.debug(
         f"turn sid={session.id} qid={','.join(run_qids) or '-'} code={code} "
         f"cancelled={session.cancelled} internal={internal} elapsed={elapsed_s:.1f}s"
+        + (f" queue={queue_wait_s:.1f}s" if queue_wait_s >= 1.0 else "")
         + (f" err={err_summary}" if code != 0 and err_summary else "")
     )
 
