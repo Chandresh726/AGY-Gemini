@@ -33,6 +33,7 @@ from agy_gemini.browser.gemini_dom import (  # noqa: F401
     _accepted,
     _canonical_mode_id,
     _clean,
+    _composer_has_connector,
     _detect_upgrade_modal,
     _dismiss_upgrade_modal,
     _find_connector_item,

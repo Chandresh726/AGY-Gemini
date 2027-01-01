@@ -284,7 +284,7 @@ class SandboxSkillsAccessTests(unittest.TestCase):
 
     def test_sandbox_virtual_cwd_translates_for_project_skills(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(os.path.realpath(tmp))
             ws = root / "workspace"
             sub = ws / "subproj"
             sk_file = _write_skill(

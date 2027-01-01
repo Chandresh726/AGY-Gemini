@@ -32,6 +32,7 @@ from agy_gemini.browser.gemini_ui import (
     _TASK_SELECTED_JS,
     _THINKING_LEVEL_MENU_RE,
     _accepted,
+    _composer_has_connector,
     _detect_upgrade_modal,
     _dismiss_upgrade_modal,
     _find_connector_item,  # noqa: F401
@@ -154,9 +155,13 @@ def no_tools_re(name: str | None = None) -> re.Pattern:
     conn = "|".join(dict.fromkeys([*(["[\\s_-]+".join(re.escape(w) for w in words)] if words else []), "mcp"]))
     return re.compile(
         r"tool calls? remaining|no (\S+ ){0,3}tool( call)?s? (are |is )?(available|accessible)"
-        r"|(tool execution|tools?\b[^.]{0,80}?) (isn't|is not|aren't|are not) available"
-        rf"|(can't|cannot|can not|unable to) (access|reach|use) (the )?(vm|({conn})(.?mcp)?|workspace|project|tools)"
-        rf"|don't have access to (a |the )?(vm|{conn}|tools)"
+        r"|(tool execution|(?:\S+\s+){0,2}tools?\b[^.\n]{0,80}?) "
+        r"(?:(?:isn't|is not|aren't|are not) (?:currently )?(?:available|accessible|connected)"
+        r"|(?:is|are) (?:currently )?(?:unavailable|inaccessible|disconnected))"
+        rf"|(can't|cannot|can not|unable to) (access|reach|use) (the |your )?(local )?(windows )?"
+        rf"(vm|({conn})(.?mcp)?|workspace|worktree|project|repo|repository|filesystem|files|directory|tools)"
+        rf"|(?:don't|do not) have access to (?:a |the |your )?(?:local )?(?:windows )?"
+        rf"(?:vm|{conn}|tools|workspace|worktree|project|repo|repository|filesystem|files|directory|[a-z]:[/\\])"
         rf"|({conn})[ \t]+session[ \t]+(?:with[ \t]+server[ \t]+)?(?:terminated|expired|disconnected)\b"
         rf"|({conn})[ \t]+session\b[^.\n]{{0,40}}?(?:was|has[ \t]+been|got)[ \t]+(?:terminated|expired|closed|disconnected|lost)\b"
         rf"|terminated[ \t]+(?:this|the|your)[ \t]+(?:thread's[ \t]+|conversation's[ \t]+|chat's[ \t]+)?(?:active[ \t]+|current[ \t]+)?({conn})[ \t]+session\b",
@@ -1020,11 +1025,27 @@ def _start_chat_in_tab(br: Browser, project: Path, qid: str, question: str, wind
         raise RuntimeError(f"A dialog is covering the Gemini page: {f'{h}: {b}' if h and not b.startswith(h) else (b or h or 'unknown dialog')}")
 
     box = br.ref(_PROMPT_BOX_RE)
-    conn_ref, seen_items = _type_connector(br, box, connector, tries=10, delay=0.8)
-    if not conn_ref:
-        extra = f" Available menu items: {', '.join(seen_items)}" if seen_items else " No menu items appeared."
-        raise ConnectorError(f'No connector named "{connector}" in this account\'s Gemini. Add it with "agy-gemini setup", or set AGY_GEMINI_CONNECTOR.{extra}')
-    br.run("click", conn_ref)
+    internal_compact = config.setting("AGY_GEMINI_INTERNAL_COMPACT") == "1"
+    if internal_compact:
+        activate = getattr(br, "activate_composer", None)
+        if callable(activate):
+            activate()
+        br.run("click", box)
+    else:
+        conn_ref, seen_items = _type_connector(br, box, connector, tries=10, delay=0.8)
+        if not conn_ref:
+            extra = f" Available menu items: {', '.join(seen_items)}" if seen_items else " No menu items appeared."
+            raise ConnectorError(f'No connector named "{connector}" in this account\'s Gemini. Add it with "agy-gemini setup", or set AGY_GEMINI_CONNECTOR.{extra}')
+        br.run("click", conn_ref)
+        if _composer_has_connector(br, connector) is False:
+            time.sleep(0.15)
+            if _composer_has_connector(br, connector) is False:
+                log(f"{qid}: connector chip did not appear after click; retrying mention selection")
+                retry_ref, _ = _type_connector(br, box, connector, tries=5, delay=0.5)
+                if retry_ref:
+                    br.run("click", retry_ref)
+                    if _composer_has_connector(br, connector) is False:
+                        log(f"{qid}: connector chip still not detected after retry; continuing")
     _paste_prompt(br, _prepare_paste_text(project, qid, question, window, session_id=session_id))
     if (attached_imgs := _extract_attached_images(question)):
         if br.upload_files(attached_imgs):
@@ -1325,7 +1346,7 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
     last_mcp_ts = 0.0
     lost_tab_since = 0.0
     lost_tab_logged = False
-    lost_tab_reattached = False
+    last_reattach_attempt = 0.0
     last_lost_err = ""
     chrome_exited = False
     lost_tab_grace_s = float(_env_int("AGY_GEMINI_LOST_TAB_GRACE", 300))
@@ -1420,7 +1441,7 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
             if chat_norm and url_norm == chat_norm:
                 off_chat_checks = 0
                 lost_tab_since = 0.0
-                lost_tab_reattached = False
+                last_reattach_attempt = 0.0
                 last_lost_err = ""
                 chrome_exited = False
                 if state["allowed"]:
@@ -1457,10 +1478,19 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                         inbox.touch_heartbeat(project, s.get("id"), qid=qid)
                         last_hb = now
                 idle_checks = 0 if (generating or active_mcp) else idle_checks + 1
-                idle_threshold = 6 if delivered else 3
+                wedged_post_cancel = bool(
+                    getattr(a, "stop_if_busy", False)
+                    and not seen_mcp_activity
+                    and not state["reply"].strip()
+                )
+                idle_threshold = 3 if wedged_post_cancel else (6 if delivered else 3)
                 ended = False
                 if idle_checks >= idle_threshold:
-                    if now - float(s.get("started", 0)) > 60:
+                    elapsed_turn = now - float(s.get("started", 0))
+                    if elapsed_turn > 60:
+                        ended = True
+                    elif wedged_post_cancel and elapsed_turn > 25:
+                        log(f"{qid}: resumed chat after cancel stayed idle with no new reply; ending early to roll over")
                         ended = True
                     elif internal_compact and state["reply"].strip():
                         from agy_gemini.runtime import compaction
@@ -1475,8 +1505,8 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                     if cdp_err and cdp_err != last_lost_err:
                         last_lost_err = cdp_err
                         log(f"{qid}: Gemini tab poll error: {cdp_err}")
-                    if not lost_tab_reattached and s.get("chat"):
-                        lost_tab_reattached = True
+                    if (now - last_reattach_attempt) >= 30.0 and s.get("chat"):
+                        last_reattach_attempt = now
                         try:
                             acct_ctx = _resolve_bridge_acct(getattr(a, "account_id", ""))
                             re_tid = (
@@ -1546,6 +1576,9 @@ def _poll_until_done(project: Path, qid: str, question: str, a: argparse.Namespa
                 if a.resume_chat:
                     raise BridgeError("Gemini did not submit an answer in the saved conversation. Open that chat to inspect the turn.")
                 if a.persistent_chat:
+                    if no_tools:
+                        log(f"{qid}: Gemini reports it has no tools in this persistent chat.")
+                        return 3
                     raise BridgeError("Gemini stopped without submitting an answer. Open the saved chat to inspect the turn.")
                 if restarted and no_tools:
                     log(f"{qid}: Gemini reports it has no tools in this chat even after a retry.")

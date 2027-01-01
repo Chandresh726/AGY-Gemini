@@ -1581,8 +1581,9 @@ class TestBridge(unittest.TestCase):
             with mock.patch.object(bridge, "_recent_mcp_activity", return_value=False), \
                  mock.patch.object(bridge.time, "time", side_effect=lambda: t_now2[0]), \
                  mock.patch.object(bridge.time, "sleep", side_effect=lambda _s: t_now2.__setitem__(0, t_now2[0] + 10.0)):
-                with self.assertRaises(bridge.BridgeError):
-                    bridge._poll_until_done(tmp, "q2", "hi", args, br_nt, False, "own1", "s2", 1000.0, {})
+                rc_nt = bridge._poll_until_done(tmp, "q2", "hi", args, br_nt, False, "own1", "s2", 1000.0, {})
+            self.assertEqual(rc_nt, 3)
+            self.assertIsNone(inbox.read_answer(tmp, "q2"))
 
     def test_permission_prompt_share_info_not_treated_as_reply(self) -> None:
         card = (
@@ -1992,6 +1993,101 @@ class TestBridge(unittest.TestCase):
                     self.assertIsNone(inbox.read_answer(tmp, "q1"))
                 finally:
                     shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_no_tools_re_covers_workspace_and_unavailable_phrasings(self) -> None:
+        pat = bridge.no_tools_re("AGY-Gemini")
+        positives = [
+            "I do not have access to C:/Users/kchan/Developer/Switchy in this turn.",
+            "I don't have access to the local Windows worktree to inspect files.",
+            "The AGY-Gemini workspace tools are currently unavailable in this turn.",
+            "My bridge tools are disconnected right now.",
+            "I cannot access the local repo or filesystem.",
+        ]
+        for msg in positives:
+            with self.subTest(msg=msg):
+                self.assertIsNotNone(pat.search(msg))
+        negatives = [
+            "All tests passed and the local repo is clean.",
+            "Fixed the disconnected tools bug in bridge.py.",
+            "Checked C:/Users/kchan/Developer/Switchy and verified the build.",
+        ]
+        for msg in negatives:
+            with self.subTest(msg=msg):
+                self.assertIsNone(pat.search(msg))
+
+    def test_start_chat_skips_connector_on_internal_compact_and_retries_missing_chip(self) -> None:
+        br = mock.Mock(target_id="T1")
+        br.run.return_value = "https://gemini.google.com/app/compact1234"
+        br.ref.return_value = "@box"
+        br.eval.return_value = None
+
+        with mock.patch.dict(os.environ, {"AGY_GEMINI_INTERNAL_COMPACT": "1"}), \
+             mock.patch.object(bridge, "_wait_for_gemini_editor"), \
+             mock.patch.object(bridge, "wait_page_loaded"), \
+             mock.patch.object(bridge, "check_account", return_value="u@example.com"), \
+             mock.patch.object(bridge, "_dismiss_apps_promo", return_value=None), \
+             mock.patch.object(bridge, "_type_connector") as m_tc, \
+             mock.patch.object(bridge, "_prepare_paste_text", return_value="compact"), \
+             mock.patch.object(bridge, "_paste_prompt"), \
+             mock.patch.object(bridge, "_submit_prompt", return_value="https://gemini.google.com/app/compact1234"):
+            url, _ = bridge.start_chat(br, Path("."), "q1", "compact", 0.0, None, False, "u@example.com", reuse_tab=True)
+        self.assertEqual(url, "https://gemini.google.com/app/compact1234")
+        m_tc.assert_not_called()
+        br.run.assert_any_call("click", "@box")
+
+        # Non-compact: if _composer_has_connector returns False twice, retry _type_connector once.
+        br2 = mock.Mock(target_id="T2")
+        br2.run.return_value = "https://gemini.google.com/app/chip1234"
+        br2.ref.return_value = "@box"
+        with mock.patch.object(bridge, "_wait_for_gemini_editor"), \
+             mock.patch.object(bridge, "wait_page_loaded"), \
+             mock.patch.object(bridge, "check_account", return_value="u@example.com"), \
+             mock.patch.object(bridge, "_dismiss_apps_promo", return_value=None), \
+             mock.patch.object(bridge, "_type_connector", side_effect=[("@c1", []), ("@c2", [])]) as m_tc2, \
+             mock.patch.object(bridge, "_composer_has_connector", return_value=False), \
+             mock.patch.object(bridge.time, "sleep"), \
+             mock.patch.object(bridge, "_prepare_paste_text", return_value="hello"), \
+             mock.patch.object(bridge, "_paste_prompt"), \
+             mock.patch.object(bridge, "_submit_prompt", return_value="https://gemini.google.com/app/chip1234"):
+            bridge.start_chat(br2, Path("."), "q2", "hello", 0.0, None, False, "u@example.com", reuse_tab=True)
+        self.assertEqual(m_tc2.call_count, 2)
+        br2.run.assert_any_call("click", "@c1")
+        br2.run.assert_any_call("click", "@c2")
+
+    def test_poll_stop_if_busy_ends_early_when_wedged_and_periodic_reattach(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            qdir = inbox.state_dir(tmp) / "questions"
+            qdir.mkdir(parents=True, exist_ok=True)
+            app_url = "https://gemini.google.com/app/wedged123456"
+            (qdir / "q1.md").write_text("steer", encoding="utf-8")
+            with inbox.lock(tmp):
+                inbox.write_state(tmp, {
+                    "delivered": ["q1"],
+                    "session": {"id": "s1", "chat": app_url, "started": 1000.0, "hb": 1000.0},
+                })
+            args = SimpleNamespace(
+                queue_only=False, timeout=300.0, window=0.0, session_id="agyg-w1",
+                persistent_chat=True, resume_chat=app_url, mode="task", task=True, model="neon",
+                account="", stop_if_busy=True,
+            )
+            br = mock.Mock(target_id="T1")
+            br.run.return_value = app_url
+            br.poll_state.return_value = {
+                "url": app_url, "allowed": "", "generating": False, "thought": "",
+                "reply": "stale reply", "status": "", "thoughtCount": 0, "replyCount": 1, "responseCount": 1, "banners": [],
+            }
+            t_now = [1005.0]
+            with mock.patch.object(bridge, "_recent_mcp_activity", return_value=False), \
+                 mock.patch.object(bridge.time, "time", side_effect=lambda: t_now[0]), \
+                 mock.patch.object(bridge.time, "sleep", side_effect=lambda _s: t_now.__setitem__(0, t_now[0] + 10.0)):
+                with self.assertRaises(bridge.BridgeError):
+                    bridge._poll_until_done(
+                        tmp, "q1", "steer", args, br, False, "own1", "s1", 1000.0,
+                        {"reply": "stale reply", "replyCount": 1},
+                    )
+            # Ended after >25s instead of waiting >60s.
+            self.assertLess(t_now[0] - 1000.0, 60.0)
 
 
 if __name__ == "__main__":

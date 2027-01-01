@@ -440,7 +440,10 @@ def _find_connector_item(br, connector: str, tries: int = 12, delay: float = 0.2
 def _type_connector(br, box: str, connector: str, *, tries: int = 12, delay: float = 0.25) -> tuple[str | None, list[str]]:
     typed = "@" + (connector.split()[0] if connector.split() else connector)
     last_seen: list[str] = []
+    activate = getattr(br, "activate_composer", None)
     for attempt in range(3):
+        if callable(activate):
+            activate()
         br.run("click", box)
         br.run("press", "Control+a")
         br.run("press", "Backspace")
@@ -456,6 +459,28 @@ def _type_connector(br, box: str, connector: str, *, tries: int = 12, delay: flo
             br.run("press", "Escape", check=False)
             time.sleep(1.2 if not seen else 0.8)
     return None, last_seen
+
+
+def _composer_has_connector(br, connector: str) -> bool | None:
+    """Return True if composer contains a selected connector chip, False if missing, None if indeterminate."""
+    eval_fn = getattr(br, "eval", None)
+    if not callable(eval_fn):
+        return None
+    try:
+        res = eval_fn(
+            '(()=>{const e=document.querySelector(".ql-editor,[role=\\"textbox\\"],[contenteditable=\\"true\\"]");'
+            'if(!e)return null;'
+            'const chip=e.querySelector("[contenteditable=\\"false\\"],[data-mention],[class*=\\"mention\\"],[class*=\\"chip\\"]");'
+            'return {hasChip:!!chip,chipText:chip?(chip.innerText||chip.textContent||"").trim():""};})()'
+        )
+    except Exception:
+        return None
+    if not isinstance(res, dict):
+        return None
+    if not bool(res.get("hasChip")):
+        return False
+    chip_text = str(res.get("chipText") or "").strip()
+    return not chip_text or connector.casefold() in chip_text.casefold()
 
 
 def _submit_state(br) -> dict:

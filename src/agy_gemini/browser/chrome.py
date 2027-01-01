@@ -301,7 +301,7 @@ class Browser:
 
     def dom_chars(self) -> int:
         """Measure total conversation text length once (avoids per-poll string allocations)."""
-        res = self.eval(_gemini_dom.DOM_CHARS_JS, retry=False)
+        res = self.eval(_gemini_dom.DOM_CHARS_JS, retry=True)
         return int(res) if isinstance(res, int) and not isinstance(res, bool) and res > 0 else 0
 
     def upload_files(self, paths: list[str]) -> bool:
